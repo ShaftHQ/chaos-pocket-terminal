@@ -1,0 +1,26 @@
+# Build outputs
+target/
+build/
+.gradle/
+local.properties
+*.class
+*.dex
+*.ap_
+*.idsig
+
+# Private hardware lock secrets & generated mTLS keystores (NEVER commit live device keys!)
+*.p12
+*.jks
+*.keystore
+rogterm-lock.properties
+android-app/src/main/assets/rogterm-client.p12
+android-app/src/main/assets/rogterm-lock.properties
+rog-server/src/main/resources/rogterm-server.p12
+rog-server/src/main/resources/rogterm-lock.properties
+lock-bundle.json
+
+# IDE / OS
+.idea/
+*.iml
+.DS_Store
+__pycache__/

@@ -1,0 +1,183 @@
+name: Chaos Pocket Terminal CI & Cryptographic Parity Gate
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  security-governance-and-provisioning-parity:
+    name: Supply-Chain SHA Audit, Zero-PII Hygiene & Crypto Parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.11"
+
+      - name: Set up Temurin JDK 17
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: "temurin"
+          java-version: "17"
+          cache: "maven"
+
+      - name: Enforce 40-char Action SHA Pinning & Zero-PII / Secret-Leak Hygiene (CWE-798)
+        run: |
+          python3 - << 'EOF'
+          import pathlib, re, subprocess, sys
+
+          # 1. Verify every GitHub Action `uses:` across all workflows is pinned to a 40-char commit SHA.
+          unpinned = []
+          for wf in sorted(pathlib.Path(".github/workflows").glob("*.y*ml")):
+              for lineno, line in enumerate(wf.read_text(encoding="utf-8").splitlines(), start=1):
+                  stripped = line.strip()
+                  if stripped.startswith("#"):
+                      continue
+                  m = re.match(r"^(?:-\s*)?uses:\s*([^\s#]+)", stripped)
+                  if m:
+                      target = m.group(1).strip("'\"")
+                      if target.startswith("./"):
+                          continue
+                      if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}", target):
+                          unpinned.append(f"{wf}:{lineno} -> {target}")
+          if unpinned:
+              print("ERROR: Unpinned GitHub Action reference(s) detected:", file=sys.stderr)
+              print("\n".join(unpinned), file=sys.stderr)
+              sys.exit(1)
+
+          # 2. Verify zero committed keystores, sealed lock files, or local pairing configs in Git index.
+          if pathlib.Path(".git").exists():
+              tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+              forbidden_paths = [
+                  p for p in tracked
+                  if p.endswith((
+                      ".p12",
+                      ".pfx",
+                      ".jks",
+                      ".keystore",
+                      "rogterm-lock.properties",
+                      "lock-bundle.json",
+                      "pairing.yaml",
+                      "devices.json",
+                  ))
+                  or p.startswith(".rogterm-secrets/")
+              ]
+              if forbidden_paths:
+                  print("ERROR: Committed secret/keystore/pairing artifact(s) detected in Git index:", file=sys.stderr)
+                  print("\n".join(forbidden_paths), file=sys.stderr)
+                  sys.exit(1)
+
+              # 3. Scan tracked text files (excluding unit test fixtures) for private keys or live OAuth IDs.
+              pem_key_re = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+              live_oauth_re = re.compile(r"\b[0-9]{10,14}-[a-z0-9]{20,40}\.apps\.googleusercontent\.com\b")
+              leaks = []
+              for rel in tracked:
+                  if "/src/test/" in rel or rel.endswith("test_provisioning_parity.py"):
+                      continue
+                  path = pathlib.Path(rel)
+                  if not path.is_file() or path.stat().st_size > 1_000_000:
+                      continue
+                  try:
+                      content = path.read_text(encoding="utf-8")
+                  except UnicodeDecodeError:
+                      continue
+                  for lineno, line in enumerate(content.splitlines(), start=1):
+                      if pem_key_re.search(line):
+                          leaks.append(f"{rel}:{lineno} -> PEM private key header")
+                      if live_oauth_re.search(line):
+                          leaks.append(f"{rel}:{lineno} -> Google OAuth Client ID")
+              if leaks:
+                  print("ERROR: Potential secret/PII leak(s) detected in tracked files:", file=sys.stderr)
+                  print("\n".join(leaks), file=sys.stderr)
+                  sys.exit(1)
+
+          print("Supply-chain 40-char SHA governance and zero-PII/secret-hygiene checks PASSED.")
+          EOF
+
+      - name: Compile & Execute Python + Java PBKDF2 / SPKI / TLSv1.3 mTLS Parity Suite
+        run: |
+          python3 -m py_compile \
+            scripts/rog_phone_fingerprint.py \
+            scripts/provision_and_lock.py \
+            scripts/test_provisioning_parity.py
+          python3 scripts/test_provisioning_parity.py
+
+  jvm-protocol-and-rog-server:
+    name: Build & Test protocol-core and Workstation Daemon Fat JAR
+    needs: security-governance-and-provisioning-parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Temurin JDK 17
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: "temurin"
+          java-version: "17"
+          cache: "maven"
+
+      - name: Run Maven TestNG Suites & Package Shaded Daemon JAR
+        run: |
+          mvn -B clean test package
+          java -jar rog-server/target/rog-pocket-term-daemon.jar --version
+
+  android-apk-verification:
+    name: Build & Verify Android API 35 APK (Zero Private Secrets)
+    needs: jvm-protocol-and-rog-server
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Temurin JDK 17
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: "temurin"
+          java-version: "17"
+          cache: "maven"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3.2.2
+
+      - name: Install Android Platform 35 & Build-Tools 35.0.0
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Package protocol-core & Build Native Android API 35 APK
+        run: |
+          mvn -B -pl protocol-core package -DskipTests
+          ANDROID_SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}" bash android-app/build-apk.sh
+
+      - name: Upload Verified CI APK Artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: chaos-pocket-terminal-ci-verified-apk
+          path: android-app/build/standalone/rogterm-android-release-signed.apk
+          if-no-files-found: error
+          retention-days: 7

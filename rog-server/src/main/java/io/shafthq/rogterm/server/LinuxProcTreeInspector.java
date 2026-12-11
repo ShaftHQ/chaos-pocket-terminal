@@ -1,0 +1,730 @@
+package io.shafthq.rogterm.server;
+
+import io.shafthq.rogterm.core.TerminalAgentStateDetector.AgentKind;
+import io.shafthq.rogterm.core.TerminalAgentStateDetector.ProcSnapshot;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
+
+/**
+ * Bounded, zero-subprocess Linux {@code /proc} process-tree inspector resolving AI CLI agent
+ * entrypoints ({@code agy}, {@code claude}, {@code codex}), manual {@code ?1049h} editors/pagers,
+ * MCP/LSP persistent sidecars, and 15-second 0-jiffy idle child graduation.
+ */
+public final class LinuxProcTreeInspector {
+
+    public static final int MAX_PROC_NODES = 128;
+    public static final int MAX_TREE_DEPTH = 12;
+    public static final long SIDECAR_IDLE_GRADUATION_MS = 15_000L;
+    public static final long SIDECAR_REWAKE_MIN_JIFFIES = 5L;
+
+    private static final Set<String> INTERPRETER_WRAPPERS = Set.of(
+            "node", "nodejs", "bun", "deno",
+            "python", "python3",
+            "npx", "pnpm", "yarn", "uv", "uvx", "env");
+
+    private static final Set<String> WRAPPER_SUBCOMMANDS = Set.of(
+            "tool", "run", "dlx", "exec", "x");
+
+    private static final Set<String> WRAPPER_ARG_FLAGS = Set.of(
+            "-p", "--package", "-r", "--require", "--import", "--loader",
+            "--from", "--with", "--python", "-C", "--dir", "--prefix");
+
+    private static final Pattern PYTHON_VERSIONED_PATTERN = Pattern.compile("^python3\\.[0-9]+$");
+
+    private static final Set<String> MANUAL_ALT_TUI_BINS = Set.of(
+            "vim", "nvim", "vi", "view", "vimdiff", "nano", "emacs", "emacsclient",
+            "hx", "helix", "micro", "joe", "kak",
+            "less", "more", "most", "man", "info", "pinfo",
+            "top", "htop", "btop", "atop", "nvtop", "iotop", "iftop", "nethogs", "watch",
+            "mc", "ranger", "yazi", "nnn", "lf", "ncdu",
+            "lazygit", "tig", "gitui", "k9s", "alsamixer", "pulsemixer", "nmtui", "tmux");
+
+    private static final Set<String> SIDECAR_EXACT_BINS = Set.of(
+            "rust-analyzer", "pyright", "pyright-langserver", "tsserver",
+            "typescript-language-server", "jdtls", "clangd", "gopls",
+            "eslint_d", "watchman", "gradle-daemon", "kotlin-compiler-daemon",
+            "pylsp", "lua-language-server", "bash-language-server",
+            "gitstatusd", "ssh-agent", "gpg-agent", "dbus-daemon",
+            "fswatch", "inotifywait", "copilot-language-server");
+
+    private static final Pattern SIDECAR_TOKEN_PATH_PATTERN = Pattern.compile(
+            "(?i)(?:@modelcontextprotocol/|modelcontextprotocol|"
+                    + "(?:^|[/\\\\._\\-])(mcp|lsp|language-server|langserver)(?:$|[/\\\\._\\-]))");
+
+    private static final Set<String> OTHER_AGENT_BINS = Set.of(
+            "gemini", "opencode", "aider", "goose", "cline", "amp", "qwen");
+
+    private static final Pattern AGY_PATH_SEGMENT = Pattern.compile(
+            "(?i)(?:^|[/\\\\])(agy|antigravity)(?:-cli)?(?:[/\\\\]|$|\\.(?:js|mjs|cjs|py)$)");
+    private static final Pattern CLAUDE_PATH_SEGMENT = Pattern.compile(
+            "(?i)(?:@anthropic-ai/claude-code|(?:^|[/\\\\])(claude|claude-code)(?:[/\\\\]|$|\\.(?:js|mjs|cjs)$))");
+    private static final Pattern CODEX_PATH_SEGMENT = Pattern.compile(
+            "(?i)(?:@openai/codex|(?:^|[/\\\\])(codex|codex-cli|codex-(?:[a-z0-9_]+-)*linux(?:-[a-z0-9_]+)*)(?:[/\\\\]|$|\\.(?:js|mjs|cjs)$))");
+
+    private static final Pattern CODEX_BINARY_BASENAME = Pattern.compile(
+            "(?i)^codex(?:-(?:cli|(?:[a-z0-9_]+-)*linux(?:-[a-z0-9_]+)*))?$");
+
+    public record ClassifiedCommand(
+            AgentKind agentKind,
+            String normalizedName,
+            boolean manualAltTui,
+            boolean persistentSidecar) {}
+
+    private record RawProcStat(
+            long pid,
+            String comm,
+            char state,
+            long ppid,
+            long pgrp,
+            long tpgid,
+            long cpuJiffies) {}
+
+    private static final class ProcNode {
+        final RawProcStat stat;
+        final List<String> argv;
+        final ClassifiedCommand classified;
+        final int depth;
+
+        ProcNode(RawProcStat stat, List<String> argv, ClassifiedCommand classified, int depth) {
+            this.stat = stat;
+            this.argv = argv;
+            this.classified = classified;
+            this.depth = depth;
+        }
+    }
+
+    private static final class ChildCpuState {
+        long lastJiffies;
+        long zeroDeltaSinceMs;
+        boolean graduatedIdle;
+
+        ChildCpuState(long jiffies, long nowMillis) {
+            this.lastJiffies = jiffies;
+            this.zeroDeltaSinceMs = nowMillis;
+            this.graduatedIdle = false;
+        }
+    }
+
+    private final Path procRoot;
+    private final ConcurrentHashMap<String, Map<Long, ChildCpuState>> sessionChildCpuByPid =
+            new ConcurrentHashMap<>();
+
+    public LinuxProcTreeInspector() {
+        this(Path.of("/proc"));
+    }
+
+    public LinuxProcTreeInspector(Path procRoot) {
+        this.procRoot = Objects.requireNonNull(procRoot, "procRoot must not be null");
+    }
+
+    public void forgetSession(String sessionId) {
+        if (sessionId != null) {
+            sessionChildCpuByPid.remove(sessionId);
+        }
+    }
+
+    public long resolveDirectPtyShellChildPid(long bridgePid) {
+        if (bridgePid <= 0L || !Files.isDirectory(procRoot)) {
+            return 0L;
+        }
+        Path childrenFile = procRoot
+                .resolve(Long.toString(bridgePid))
+                .resolve("task")
+                .resolve(Long.toString(bridgePid))
+                .resolve("children");
+        if (Files.isReadable(childrenFile)) {
+            try {
+                String text = Files.readString(childrenFile, StandardCharsets.UTF_8).trim();
+                if (!text.isEmpty()) {
+                    for (String tok : text.split("\\s+")) {
+                        long cpid = parsePositiveLong(tok);
+                        if (cpid > 0L) {
+                            return cpid;
+                        }
+                    }
+                }
+            } catch (IOException ignored) {
+            }
+        }
+        try (DirectoryStream<Path> dirs = Files.newDirectoryStream(procRoot)) {
+            for (Path entry : dirs) {
+                long pid = parsePositiveLong(entry.getFileName().toString());
+                if (pid <= 0L || pid == bridgePid) {
+                    continue;
+                }
+                RawProcStat st = readStat(pid);
+                if (st != null && st.ppid == bridgePid && st.state != 'Z') {
+                    return pid;
+                }
+            }
+        } catch (IOException ignored) {
+        }
+        return 0L;
+    }
+
+    public ProcSnapshot inspectSessionTree(String sessionId, long rootShellPid, long nowMillis) {
+        if (rootShellPid <= 0L || !Files.isDirectory(procRoot)) {
+            return ProcSnapshot.empty(nowMillis);
+        }
+        RawProcStat rootStat = readStat(rootShellPid);
+        if (rootStat == null) {
+            return ProcSnapshot.empty(nowMillis);
+        }
+
+        List<ProcNode> treeNodes = collectSubtree(rootStat);
+        if (treeNodes.isEmpty()) {
+            return ProcSnapshot.empty(nowMillis);
+        }
+
+        long fgPgid = rootStat.tpgid > 0L ? rootStat.tpgid : rootStat.pgrp;
+        ProcNode rootNode = treeNodes.get(0);
+        ProcNode agentNode = null;
+        ProcNode fgLeafNode = rootNode;
+
+        for (ProcNode node : treeNodes) {
+            if (node.stat.state == 'Z') {
+                continue;
+            }
+            if (node.classified.agentKind() != AgentKind.NONE && !node.classified.persistentSidecar()) {
+                if (agentNode == null) {
+                    agentNode = node;
+                } else if (node.classified.agentKind() == agentNode.classified.agentKind()
+                        && node.stat.ppid == agentNode.stat.pid) {
+                    agentNode = node;
+                }
+            }
+            if (fgPgid > 0L && node.stat.pgrp == fgPgid && node.depth >= fgLeafNode.depth) {
+                fgLeafNode = node;
+            }
+        }
+        if (fgLeafNode == rootNode && treeNodes.size() > 1) {
+            for (ProcNode node : treeNodes) {
+                if (node.stat.state != 'Z' && !node.classified.persistentSidecar() && node.depth > fgLeafNode.depth) {
+                    fgLeafNode = node;
+                }
+            }
+        }
+
+        boolean manualAltTuiActive = false;
+        for (ProcNode node : treeNodes) {
+            if (node.stat.pid == rootShellPid || node.stat.state == 'Z') {
+                continue;
+            }
+            boolean ownsForeground = (fgPgid > 0L && node.stat.pgrp == fgPgid)
+                    || (agentNode != null && node.depth > agentNode.depth);
+            if (ownsForeground && node.classified.manualAltTui()) {
+                manualAltTuiActive = true;
+                fgLeafNode = node;
+                break;
+            }
+        }
+
+        long toolParentAnchorPid = (agentNode != null) ? agentNode.stat.pid : rootShellPid;
+        Set<Long> toolSubtreePids = computeDescendantsOf(toolParentAnchorPid, treeNodes);
+
+        String sidKey = (sessionId == null || sessionId.isEmpty()) ? ("pid-" + rootShellPid) : sessionId;
+        Map<Long, ChildCpuState> cpuMap = sessionChildCpuByPid.computeIfAbsent(sidKey, k -> new HashMap<>());
+
+        int activeToolChildCount = 0;
+        String activeToolCommand = "";
+        int bestToolDepth = -1;
+        Set<Long> liveTrackedPids = new HashSet<>();
+
+        synchronized (cpuMap) {
+            for (ProcNode node : treeNodes) {
+                long pid = node.stat.pid;
+                if (!toolSubtreePids.contains(pid) || node.stat.state == 'Z') {
+                    continue;
+                }
+                if (node.classified.persistentSidecar()) {
+                    continue;
+                }
+                if (agentNode != null && node.classified.agentKind() == agentNode.classified.agentKind()) {
+                    continue;
+                }
+                liveTrackedPids.add(pid);
+                ChildCpuState tracker = cpuMap.get(pid);
+                if (tracker == null) {
+                    tracker = new ChildCpuState(node.stat.cpuJiffies, nowMillis);
+                    cpuMap.put(pid, tracker);
+                } else if (node.stat.cpuJiffies > tracker.lastJiffies) {
+                    long deltaJiffies = node.stat.cpuJiffies - tracker.lastJiffies;
+                    tracker.lastJiffies = node.stat.cpuJiffies;
+                    if (!tracker.graduatedIdle || deltaJiffies >= SIDECAR_REWAKE_MIN_JIFFIES) {
+                        tracker.zeroDeltaSinceMs = nowMillis;
+                        tracker.graduatedIdle = false;
+                    }
+                } else if ((nowMillis - tracker.zeroDeltaSinceMs) >= SIDECAR_IDLE_GRADUATION_MS) {
+                    tracker.graduatedIdle = true;
+                }
+
+                if (!tracker.graduatedIdle) {
+                    activeToolChildCount++;
+                    if (node.depth >= bestToolDepth) {
+                        bestToolDepth = node.depth;
+                        activeToolCommand = node.classified.normalizedName();
+                    }
+                }
+            }
+            cpuMap.keySet().retainAll(liveTrackedPids);
+        }
+
+        AgentKind agentKind = (agentNode != null) ? agentNode.classified.agentKind() : AgentKind.NONE;
+        String agentCmd = (agentNode != null) ? agentNode.classified.normalizedName() : "";
+        String fgCmd = fgLeafNode.classified.normalizedName();
+
+        return new ProcSnapshot(
+                rootShellPid,
+                fgPgid,
+                fgCmd,
+                agentKind,
+                agentCmd,
+                activeToolChildCount,
+                activeToolCommand,
+                manualAltTuiActive,
+                nowMillis);
+    }
+
+    public static ClassifiedCommand classifyArgv(String comm, List<String> argv) {
+        String safeComm = comm == null ? "" : comm.trim();
+        String arg0 = (argv != null && !argv.isEmpty() && argv.get(0) != null && !argv.get(0).isBlank())
+                ? argv.get(0).trim()
+                : safeComm;
+        String base0 = stripLoginDash(basename(arg0));
+        String base0Low = base0.toLowerCase(Locale.ROOT);
+
+        boolean isManualTui = MANUAL_ALT_TUI_BINS.contains(base0Low);
+        if (isManualTui) {
+            return new ClassifiedCommand(AgentKind.NONE, base0Low, true, false);
+        }
+
+        // 1. Evaluate direct agent binary match BEFORE sidecar checks so flags like `--mcp-config`
+        //    or prompts mentioning "mcp"/"lsp" never blind agent detection.
+        AgentMatch directMatch = matchAgentToken(arg0, base0Low);
+        if (directMatch != null) {
+            return new ClassifiedCommand(directMatch.kind, directMatch.label, false, false);
+        }
+
+        boolean directSidecar = isExecutableOrScriptSidecar(arg0, base0Low, argv);
+
+        if (isInterpreterWrapper(base0Low)) {
+            int idx = 1;
+            String effectiveRunnerLow = base0Low;
+            String targetToken = null;
+
+            if ("env".equals(base0Low) && argv != null) {
+                while (idx < argv.size()) {
+                    String t = argv.get(idx);
+                    if (t == null || t.isBlank() || t.startsWith("-") || t.indexOf('=') > 0) {
+                        idx++;
+                        continue;
+                    }
+                    String envBinBase = stripLoginDash(basename(t)).toLowerCase(Locale.ROOT);
+                    if (MANUAL_ALT_TUI_BINS.contains(envBinBase)) {
+                        return new ClassifiedCommand(AgentKind.NONE, envBinBase, true, false);
+                    }
+                    AgentMatch envDirect = matchAgentToken(t, envBinBase);
+                    if (envDirect != null) {
+                        return new ClassifiedCommand(envDirect.kind, envDirect.label, false, false);
+                    }
+                    if (isExecutableOrScriptSidecar(t, envBinBase, argv.subList(idx, argv.size()))) {
+                        return new ClassifiedCommand(AgentKind.NONE, envBinBase, false, true);
+                    }
+                    effectiveRunnerLow = envBinBase;
+                    idx++;
+                    break;
+                }
+            }
+
+            if (isInterpreterWrapper(effectiveRunnerLow) && argv != null) {
+                while (idx < argv.size()) {
+                    String tok = argv.get(idx);
+                    idx++;
+                    if (tok == null || tok.isBlank()) {
+                        continue;
+                    }
+                    if ("-e".equals(tok) || "-c".equals(tok) || "--eval".equals(tok)) {
+                        break;
+                    }
+                    if (tok.startsWith("-")) {
+                        if (tok.indexOf('=') < 0 && WRAPPER_ARG_FLAGS.contains(tok) && idx < argv.size()) {
+                            String flagVal = argv.get(idx++);
+                            if (flagVal != null && ("-p".equals(tok) || "--package".equals(tok) || "--from".equals(tok))) {
+                                String pkgBase = stripScriptExt(basename(flagVal).toLowerCase(Locale.ROOT));
+                                AgentMatch pkgAgent = matchAgentToken(flagVal, pkgBase);
+                                if (pkgAgent != null) {
+                                    return new ClassifiedCommand(pkgAgent.kind, pkgAgent.label, false, false);
+                                }
+                                if (isSidecarScriptOrPackageToken(flagVal, pkgBase)) {
+                                    directSidecar = true;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    String tokLow = tok.trim().toLowerCase(Locale.ROOT);
+                    if (WRAPPER_SUBCOMMANDS.contains(tokLow)) {
+                        continue;
+                    }
+                    targetToken = tok;
+                    String tokBaseLow = stripScriptExt(basename(tok).toLowerCase(Locale.ROOT));
+                    if (MANUAL_ALT_TUI_BINS.contains(tokBaseLow)) {
+                        return new ClassifiedCommand(AgentKind.NONE, tokBaseLow, true, false);
+                    }
+                    AgentMatch scriptMatch = matchAgentToken(tok, tokBaseLow);
+                    if (scriptMatch != null) {
+                        return new ClassifiedCommand(scriptMatch.kind, scriptMatch.label, false, false);
+                    }
+                    if (isSidecarScriptOrPackageToken(tok, tokBaseLow)) {
+                        directSidecar = true;
+                    }
+                    break;
+                }
+            }
+
+            if (!directSidecar && !safeComm.isEmpty()) {
+                String commLow = safeComm.toLowerCase(Locale.ROOT);
+                if (commLow.contains("claude")) {
+                    return new ClassifiedCommand(AgentKind.CLAUDE, "claude", false, false);
+                }
+                if (commLow.contains("codex")) {
+                    return new ClassifiedCommand(AgentKind.CODEX, "codex", false, false);
+                }
+                if (commLow.contains("antigravity") || commLow.equals("agy") || commLow.equals("agy-cli")) {
+                    return new ClassifiedCommand(AgentKind.AGY, "agy", false, false);
+                }
+            }
+            String resolvedName = effectiveRunnerLow;
+            if (targetToken != null && !isInterpreterWrapper(effectiveRunnerLow)) {
+                resolvedName = stripScriptExt(basename(targetToken).toLowerCase(Locale.ROOT));
+            }
+            return new ClassifiedCommand(AgentKind.NONE, resolvedName, false, directSidecar);
+        }
+
+        String norm = base0Low.isEmpty() ? "shell" : base0Low;
+        return new ClassifiedCommand(AgentKind.NONE, norm, false, directSidecar);
+    }
+
+    private record AgentMatch(AgentKind kind, String label) {}
+
+    private static AgentMatch matchAgentToken(String fullToken, String baseLowerNoLogin) {
+        String cleanBase = stripScriptExt(stripNpmVersionSuffix(baseLowerNoLogin));
+        if ("agy".equals(cleanBase) || "agy-cli".equals(cleanBase)
+                || "antigravity".equals(cleanBase) || "antigravity-cli".equals(cleanBase)
+                || (fullToken != null && AGY_PATH_SEGMENT.matcher(fullToken).find())) {
+            return new AgentMatch(AgentKind.AGY, "agy");
+        }
+        if ("claude".equals(cleanBase) || "claude-code".equals(cleanBase)
+                || (fullToken != null && CLAUDE_PATH_SEGMENT.matcher(fullToken).find())) {
+            return new AgentMatch(AgentKind.CLAUDE, "claude");
+        }
+        if (CODEX_BINARY_BASENAME.matcher(cleanBase).matches()
+                || (fullToken != null && CODEX_PATH_SEGMENT.matcher(fullToken).find())) {
+            return new AgentMatch(AgentKind.CODEX, "codex");
+        }
+        if (OTHER_AGENT_BINS.contains(cleanBase)) {
+            return new AgentMatch(AgentKind.OTHER_AGENT, cleanBase);
+        }
+        return null;
+    }
+
+    private static String stripNpmVersionSuffix(String tokenBase) {
+        if (tokenBase == null || tokenBase.isEmpty()) {
+            return "";
+        }
+        int at = tokenBase.indexOf('@', 1);
+        return at > 0 ? tokenBase.substring(0, at) : tokenBase;
+    }
+
+    private static boolean isInterpreterWrapper(String baseLow) {
+        return INTERPRETER_WRAPPERS.contains(baseLow) || PYTHON_VERSIONED_PATTERN.matcher(baseLow).matches();
+    }
+
+    private static boolean isExecutableOrScriptSidecar(String execPath, String base0Low, List<String> argv) {
+        String cleanBase = stripScriptExt(base0Low);
+        if (SIDECAR_EXACT_BINS.contains(cleanBase)
+                || SIDECAR_EXACT_BINS.contains(base0Low)
+                || cleanBase.startsWith("gitstatusd")) {
+            return true;
+        }
+        if ("esbuild".equals(cleanBase) && argv != null) {
+            for (String a : argv) {
+                if ("--service".equals(a)) {
+                    return true;
+                }
+            }
+        }
+        return isSidecarScriptOrPackageToken(execPath, cleanBase);
+    }
+
+    private static boolean isSidecarScriptOrPackageToken(String tokenPath, String cleanBaseLow) {
+        if (cleanBaseLow != null && SIDECAR_EXACT_BINS.contains(cleanBaseLow)) {
+            return true;
+        }
+        if (cleanBaseLow != null && SIDECAR_TOKEN_PATH_PATTERN.matcher(cleanBaseLow).find()) {
+            return true;
+        }
+        return tokenPath != null && SIDECAR_TOKEN_PATH_PATTERN.matcher(tokenPath).find();
+    }
+
+    private List<ProcNode> collectSubtree(RawProcStat rootStat) {
+        Path rootChildren = procRoot
+                .resolve(Long.toString(rootStat.pid))
+                .resolve("task")
+                .resolve(Long.toString(rootStat.pid))
+                .resolve("children");
+        if (Files.isReadable(rootChildren)) {
+            List<ProcNode> fast = collectSubtreeViaTaskChildren(rootStat);
+            if (fast != null) {
+                return fast;
+            }
+        }
+        return collectSubtreeViaProcScan(rootStat);
+    }
+
+    private List<ProcNode> collectSubtreeViaTaskChildren(RawProcStat rootStat) {
+        List<ProcNode> result = new ArrayList<>(16);
+        Set<Long> visited = new HashSet<>(16);
+        ArrayDeque<Map.Entry<RawProcStat, Integer>> queue = new ArrayDeque<>();
+        queue.add(Map.entry(rootStat, 0));
+        visited.add(rootStat.pid);
+
+        while (!queue.isEmpty() && result.size() < MAX_PROC_NODES) {
+            Map.Entry<RawProcStat, Integer> cur = queue.pollFirst();
+            RawProcStat st = cur.getKey();
+            int depth = cur.getValue();
+            List<String> argv = readCmdline(st.pid, st.comm);
+            result.add(new ProcNode(st, argv, classifyArgv(st.comm, argv), depth));
+            if (depth >= MAX_TREE_DEPTH) {
+                continue;
+            }
+            Path procDir = procRoot.resolve(Long.toString(st.pid));
+            Path chPath = procDir
+                    .resolve("task")
+                    .resolve(Long.toString(st.pid))
+                    .resolve("children");
+            if (!Files.isReadable(chPath)) {
+                if (Files.exists(procDir)) {
+                    return null;
+                }
+                continue;
+            }
+            try {
+                String raw = Files.readString(chPath, StandardCharsets.UTF_8).trim();
+                if (!raw.isEmpty()) {
+                    for (String tok : raw.split("\\s+")) {
+                        long cpid = parsePositiveLong(tok);
+                        if (cpid > 0L && visited.add(cpid)) {
+                            RawProcStat childStat = readStat(cpid);
+                            if (childStat != null) {
+                                queue.addLast(Map.entry(childStat, depth + 1));
+                            }
+                        }
+                    }
+                }
+            } catch (IOException e) {
+                if (Files.exists(procDir)) {
+                    return null;
+                }
+            }
+        }
+        return result;
+    }
+
+    private List<ProcNode> collectSubtreeViaProcScan(RawProcStat rootStat) {
+        Map<Long, List<RawProcStat>> childrenByPpid = new HashMap<>(64);
+        try (DirectoryStream<Path> dirs = Files.newDirectoryStream(procRoot)) {
+            for (Path entry : dirs) {
+                long pid = parsePositiveLong(entry.getFileName().toString());
+                if (pid <= 0L || pid == rootStat.pid) {
+                    continue;
+                }
+                RawProcStat st = readStat(pid);
+                if (st != null) {
+                    childrenByPpid.computeIfAbsent(st.ppid, k -> new ArrayList<>(4)).add(st);
+                }
+            }
+        } catch (IOException ignored) {
+        }
+
+        List<ProcNode> result = new ArrayList<>(16);
+        Set<Long> visited = new HashSet<>(16);
+        ArrayDeque<Map.Entry<RawProcStat, Integer>> queue = new ArrayDeque<>();
+        queue.add(Map.entry(rootStat, 0));
+        visited.add(rootStat.pid);
+
+        while (!queue.isEmpty() && result.size() < MAX_PROC_NODES) {
+            Map.Entry<RawProcStat, Integer> cur = queue.pollFirst();
+            RawProcStat st = cur.getKey();
+            int depth = cur.getValue();
+            List<String> argv = readCmdline(st.pid, st.comm);
+            result.add(new ProcNode(st, argv, classifyArgv(st.comm, argv), depth));
+            if (depth >= MAX_TREE_DEPTH) {
+                continue;
+            }
+            List<RawProcStat> kids = childrenByPpid.get(st.pid);
+            if (kids != null) {
+                for (RawProcStat kid : kids) {
+                    if (visited.add(kid.pid)) {
+                        queue.addLast(Map.entry(kid, depth + 1));
+                    }
+                }
+            }
+        }
+        return result;
+    }
+
+    private static Set<Long> computeDescendantsOf(long anchorPid, List<ProcNode> treeNodes) {
+        Map<Long, List<Long>> kidsByPpid = new HashMap<>();
+        for (ProcNode n : treeNodes) {
+            if (n.stat.pid != anchorPid) {
+                kidsByPpid.computeIfAbsent(n.stat.ppid, k -> new ArrayList<>(4)).add(n.stat.pid);
+            }
+        }
+        Set<Long> desc = new HashSet<>();
+        ArrayDeque<Long> q = new ArrayDeque<>();
+        List<Long> direct = kidsByPpid.get(anchorPid);
+        if (direct != null) {
+            for (Long d : direct) {
+                if (desc.add(d)) {
+                    q.addLast(d);
+                }
+            }
+        }
+        while (!q.isEmpty()) {
+            long cur = q.pollFirst();
+            List<Long> next = kidsByPpid.get(cur);
+            if (next != null) {
+                for (Long c : next) {
+                    if (desc.add(c)) {
+                        q.addLast(c);
+                    }
+                }
+            }
+        }
+        return desc;
+    }
+
+    private RawProcStat readStat(long pid) {
+        Path statPath = procRoot.resolve(Long.toString(pid)).resolve("stat");
+        if (!Files.isReadable(statPath)) {
+            return null;
+        }
+        try {
+            String line = Files.readString(statPath, StandardCharsets.UTF_8).trim();
+            int openParen = line.indexOf('(');
+            int closeParen = line.lastIndexOf(')');
+            if (openParen < 0 || closeParen <= openParen || closeParen + 2 >= line.length()) {
+                return null;
+            }
+            String comm = line.substring(openParen + 1, closeParen);
+            String after = line.substring(closeParen + 1).trim();
+            String[] f = after.split("\\s+");
+            if (f.length < 13) {
+                return null;
+            }
+            char state = f[0].isEmpty() ? 'S' : f[0].charAt(0);
+            long ppid = parseSignedLong(f[1], 0L);
+            long pgrp = parseSignedLong(f[2], 0L);
+            long tpgid = parseSignedLong(f[5], -1L);
+            long utime = parseSignedLong(f[11], 0L);
+            long stime = parseSignedLong(f[12], 0L);
+            return new RawProcStat(pid, comm, state, ppid, pgrp, tpgid, Math.max(0L, utime + stime));
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private List<String> readCmdline(long pid, String fallbackComm) {
+        Path cmdPath = procRoot.resolve(Long.toString(pid)).resolve("cmdline");
+        if (!Files.isReadable(cmdPath)) {
+            return fallbackComm.isEmpty() ? Collections.emptyList() : List.of(fallbackComm);
+        }
+        try {
+            byte[] raw = Files.readAllBytes(cmdPath);
+            if (raw.length == 0) {
+                return fallbackComm.isEmpty() ? Collections.emptyList() : List.of(fallbackComm);
+            }
+            List<String> args = new ArrayList<>(6);
+            int start = 0;
+            for (int i = 0; i < raw.length; i++) {
+                if (raw[i] == 0) {
+                    if (i > start) {
+                        args.add(new String(raw, start, i - start, StandardCharsets.UTF_8));
+                    }
+                    start = i + 1;
+                }
+            }
+            if (start < raw.length) {
+                args.add(new String(raw, start, raw.length - start, StandardCharsets.UTF_8));
+            }
+            return args.isEmpty()
+                    ? (fallbackComm.isEmpty() ? Collections.emptyList() : List.of(fallbackComm))
+                    : args;
+        } catch (IOException e) {
+            return fallbackComm.isEmpty() ? Collections.emptyList() : List.of(fallbackComm);
+        }
+    }
+
+    private static String basename(String path) {
+        if (path == null || path.isEmpty()) {
+            return "";
+        }
+        int slash = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+        return (slash >= 0 && slash + 1 < path.length()) ? path.substring(slash + 1) : path;
+    }
+
+    private static String stripLoginDash(String name) {
+        return (name.length() > 1 && name.charAt(0) == '-') ? name.substring(1) : name;
+    }
+
+    private static String stripScriptExt(String name) {
+        for (String ext : List.of(".mjs", ".cjs", ".js", ".py", ".sh")) {
+            if (name.length() > ext.length() && name.endsWith(ext)) {
+                return name.substring(0, name.length() - ext.length());
+            }
+        }
+        return name;
+    }
+
+    private static long parsePositiveLong(String s) {
+        if (s == null || s.isEmpty()) {
+            return -1L;
+        }
+        long acc = 0L;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < '0' || c > '9') {
+                return -1L;
+            }
+            acc = acc * 10L + (c - '0');
+        }
+        return acc;
+    }
+
+    private static long parseSignedLong(String s, long fallback) {
+        if (s == null || s.isEmpty()) {
+            return fallback;
+        }
+        try {
+            return Long.parseLong(s);
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+}

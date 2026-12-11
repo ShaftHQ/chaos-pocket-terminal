@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.RogTerm.QuantumMandate" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/qm_void</item>
+        <item name="android:colorBackground">@color/qm_void</item>
+        <item name="android:colorPrimary">@color/qm_ion_blue</item>
+        <item name="android:colorAccent">@color/qm_electric_cyan</item>
+        <item name="android:textColorPrimary">@color/qm_optical_white</item>
+        <item name="android:textColorSecondary">@color/qm_muted</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+    </style>
+</resources>

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="qm_void">#06080D</color>
+    <color name="qm_carbon">#10141C</color>
+    <color name="qm_elevated">#161C28</color>
+    <color name="qm_border">#232C3D</color>
+    <color name="qm_optical_white">#F2F7FF</color>
+    <color name="qm_muted">#94A3B8</color>
+    <color name="qm_ion_blue">#2F7DFF</color>
+    <color name="qm_electric_cyan">#61D4FF</color>
+    <color name="qm_emerald">#22C55E</color>
+    <color name="qm_cybernetic_red">#FF3B4D</color>
+</resources>

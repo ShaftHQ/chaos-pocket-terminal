@@ -1,0 +1,51 @@
+plugins {
+    id 'com.android.application' version '8.7.2'
+}
+
+android {
+    namespace = 'io.shafthq.rogterm.android'
+    compileSdk = 35
+
+    defaultConfig {
+        applicationId = 'io.shafthq.rogterm.android'
+        minSdk = 29
+        targetSdk = 35
+        versionCode = 1
+        versionName = '1.0.0'
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled = false
+            shrinkResources = false
+        }
+        debug {
+            minifyEnabled = false
+        }
+    }
+
+    sourceSets {
+        main {
+            manifest.srcFile 'src/main/AndroidManifest.xml'
+            java.srcDirs = ['src/main/java']
+            res.srcDirs = ['src/main/res']
+            assets.srcDirs = ['src/main/assets']
+            if (findProject(':rogterm-core') == null && file('stubs/src/main/java').exists()) {
+                java.srcDir 'stubs/src/main/java'
+            }
+        }
+    }
+}
+
+dependencies {
+    // Zero third-party AAR runtime dependencies (zero CVE surface, < 500 KB APK).
+    // Links against :rogterm-core when part of multi-project build, or standalone core stubs otherwise.
+    if (findProject(':rogterm-core') != null) {
+        implementation project(':rogterm-core')
+    }
+}

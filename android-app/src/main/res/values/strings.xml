@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Chaos Pocket Terminal</string>
+    <string name="composer_hint">Command or prompt…</string>
+    <string name="rog_sessions_header">CHAOS SESSIONS</string>
+    <string name="mtls_badge">🔒 mTLS 1.3</string>
+</resources>

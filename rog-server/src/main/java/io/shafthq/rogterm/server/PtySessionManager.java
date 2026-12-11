@@ -1338,6 +1338,7 @@ public final class PtySessionManager implements AutoCloseable {
     private final CopyOnWriteArrayList<SessionAlertListener> sessionAlertListeners =
             new CopyOnWriteArrayList<>();
     private final LinuxProcTreeInspector procInspector;
+    private final HookSignalReader hookSignalReader;
     private final AtomicLong alertSequenceGenerator = new AtomicLong(0L);
     private final Object discoveryLock = new Object();
     private final Object spawnLock = new Object();
@@ -1361,6 +1362,14 @@ public final class PtySessionManager implements AutoCloseable {
             boolean enableTmuxDiscovery,
             String tmuxSocketName,
             LinuxProcTreeInspector procInspector) {
+        this(enableTmuxDiscovery, tmuxSocketName, procInspector, HookSignalReader.fromEnvironment());
+    }
+
+    public PtySessionManager(
+            boolean enableTmuxDiscovery,
+            String tmuxSocketName,
+            LinuxProcTreeInspector procInspector,
+            HookSignalReader hookSignalReader) {
         this.windowsFallbackMode = System.getProperty("os.name", "")
                 .toLowerCase(Locale.ROOT)
                 .contains("win");
@@ -1369,6 +1378,7 @@ public final class PtySessionManager implements AutoCloseable {
                 ? null
                 : tmuxSocketName.trim();
         this.procInspector = Objects.requireNonNull(procInspector, "procInspector must not be null");
+        this.hookSignalReader = Objects.requireNonNull(hookSignalReader, "hookSignalReader must not be null");
         this.scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "rogterm-tmux-poller");
             t.setDaemon(true);
@@ -2190,6 +2200,8 @@ public final class PtySessionManager implements AutoCloseable {
         Map<String, String> env = pb.environment();
         env.put("TERM", "xterm-256color");
         env.put("COLORTERM", "truecolor");
+        env.put("CHAOS_TERM_SESSION_ID", sessionId);
+        env.put(HookSignalReader.ENV_SIGNALS_DIR, hookSignalReader.signalsDirectory().toString());
         if (windowsFallbackMode) {
             pb.redirectErrorStream(true);
         }
@@ -2809,11 +2821,16 @@ public final class PtySessionManager implements AutoCloseable {
         }
 
         WsEnvelope evaluateStateDetectorTick(long nowMillis) {
+            TerminalAgentStateDetector.HookSignal hookSignal = hookSignalReader.readSignal(this.sessionId, nowMillis);
+            if (!hookSignal.isPresent() && this.tmuxSessionName != null) {
+                hookSignal = hookSignalReader.readSignal(this.tmuxSessionName, nowMillis);
+            }
             long shellPid = resolveRootShellPid();
             boolean recentWalkThrottle = this.lastProcWalkMillis > 0L
                     && (nowMillis - this.lastProcWalkMillis) >= 0L
                     && (nowMillis - this.lastProcWalkMillis) < PROC_WALK_MIN_INTERVAL_MS;
-            boolean idleThrottle = SessionSummary.STATE_IDLE.equals(this.activityState)
+            boolean idleThrottle = !hookSignal.isPresent()
+                    && SessionSummary.STATE_IDLE.equals(this.activityState)
                     && (nowMillis - this.lastOutputAtMillis) > 2_000L
                     && this.lastProcWalkMillis > 0L
                     && (nowMillis - this.lastProcWalkMillis) < 2_000L;
@@ -2826,7 +2843,7 @@ public final class PtySessionManager implements AutoCloseable {
                 this.lastProcWalkMillis = nowMillis;
             }
 
-            TerminalAgentStateDetector.StepEvaluation step = stateDetector.evaluate(procSnap, nowMillis);
+            TerminalAgentStateDetector.StepEvaluation step = stateDetector.evaluate(procSnap, hookSignal, nowMillis);
             String nextState = step.currentState().name();
             String nextCmd = step.activeCommand();
             if (!Objects.equals(this.activityState, nextState)) {
@@ -2951,6 +2968,7 @@ public final class PtySessionManager implements AutoCloseable {
                     long now = System.currentTimeMillis();
                     this.lastOutputAtMillis = now;
                     long oscSeqBefore = shadowBuffer.latestOscNotificationSequence();
+                    long oscMarkBefore = shadowBuffer.latestOscShellMarkSequence();
                     synchronized (outputLock) {
                         scrollback.append(chunk);
                         for (SessionOutputListener sub : subscribers) {
@@ -2959,7 +2977,8 @@ public final class PtySessionManager implements AutoCloseable {
                     }
                     stateDetector.onPtyOutput(chunk, 0, chunk.length, now);
                     long oscSeqAfter = shadowBuffer.latestOscNotificationSequence();
-                    if (oscSeqAfter > oscSeqBefore) {
+                    long oscMarkAfter = shadowBuffer.latestOscShellMarkSequence();
+                    if (oscSeqAfter > oscSeqBefore || oscMarkAfter > oscMarkBefore) {
                         for (int oscStep = 0; oscStep < AnsiTerminalBuffer.MAX_RECENT_OSC_NOTIFICATIONS; oscStep++) {
                             WsEnvelope immediateOscAlert = evaluateStateDetectorTick(now);
                             if (consumeSummaryDirtyFlag()) {
@@ -2989,6 +3008,7 @@ public final class PtySessionManager implements AutoCloseable {
                 } catch (IllegalThreadStateException ignored) {
                 }
                 procInspector.forgetSession(sessionId);
+                hookSignalReader.forgetSession(sessionId);
                 if (tmuxSessionName != null) {
                     attachedTmuxSessionIds.remove(tmuxSessionName, sessionId);
                     detachTmuxPipePaneQuietly(tmuxSessionName);

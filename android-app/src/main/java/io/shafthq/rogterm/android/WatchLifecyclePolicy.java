@@ -1,11 +1,17 @@
 package io.shafthq.rogterm.android;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.LongSupplier;
 
 /**
@@ -97,6 +103,8 @@ final class WatchLifecyclePolicy {
     private long postAlertShutdownAtElapsedMs = -1L;
     private long safetyFuseDeadlineElapsedMs = -1L;
     private final Map<String, Long> lastAlertElapsedBySessionKind = new LinkedHashMap<>();
+    private final Set<String> serverAlertedTurnKeys = new HashSet<>();
+    private final Map<String, String> activeNeedsInputPreviewHashBySession = new HashMap<>();
 
     private final LinkedHashMap<String, Boolean> seenAlertKeysLru =
             new LinkedHashMap<>(32, 0.75f, true) {
@@ -123,10 +131,11 @@ final class WatchLifecyclePolicy {
             this.observedAlertWhileBackgrounded = false;
             this.safetyFuseDeadlineElapsedMs = -1L;
             this.postAlertShutdownAtElapsedMs = -1L;
-            if (this.quietWatchActive) {
-                this.quietWatchActive = false;
-                actions.setQuietWatchMode(false, Collections.emptyList());
-            }
+            this.serverAlertedTurnKeys.clear();
+            this.activeNeedsInputPreviewHashBySession.clear();
+            this.quietWatchActive = false;
+            // Always send explicit WATCH_MODE_SET with watchedSessionIds=[] so server mutes alerts
+            actions.setQuietWatchMode(false, Collections.emptyList());
             if (this.fgsRunning) {
                 this.fgsRunning = false;
                 actions.stopWatchFgsRemoveStatusOnly();
@@ -235,6 +244,43 @@ final class WatchLifecyclePolicy {
         return safeSid + "|" + safeKind + ":" + timestampMs;
     }
 
+    static String computePreviewHash(String rawPreview) {
+        if (rawPreview == null) {
+            return "empty";
+        }
+        String normalized = rawPreview.trim().replaceAll("\s+", " ");
+        if (normalized.isEmpty()) {
+            return "empty";
+        }
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(normalized.getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder(16);
+            for (int i = 0; i < 8 && i < digest.length; i++) {
+                int v = digest[i] & 0xFF;
+                if (v < 0x10) {
+                    hex.append('0');
+                }
+                hex.append(Integer.toHexString(v));
+            }
+            return hex.toString();
+        } catch (NoSuchAlgorithmException e) {
+            return Integer.toHexString(normalized.hashCode());
+        }
+    }
+
+    boolean hasServerAlertedTurn(String sessionId, String alertKind) {
+        if (sessionId == null || alertKind == null) {
+            return false;
+        }
+        String safeSid = sessionId.trim();
+        String safeKind = alertKind.trim();
+        if (safeSid.isEmpty() || safeKind.isEmpty()) {
+            return false;
+        }
+        return serverAlertedTurnKeys.contains(safeSid + "|" + safeKind);
+    }
+
     void clearSyntheticStateDedupForSession(String sessionId) {
         if (sessionId == null) {
             return;
@@ -243,8 +289,11 @@ final class WatchLifecyclePolicy {
         if (safeSid.isEmpty()) {
             return;
         }
-        seenAlertKeysLru.remove(safeSid + "|state-" + safeSid + "-NEEDS_INPUT");
-        seenAlertKeysLru.remove(safeSid + "|state-" + safeSid + "-TASK_FINISHED");
+        String sidPrefix = safeSid + "|";
+        seenAlertKeysLru.keySet().removeIf(k -> k.startsWith(sidPrefix));
+        serverAlertedTurnKeys.removeIf(k -> k.startsWith(sidPrefix));
+        activeNeedsInputPreviewHashBySession.remove(safeSid);
+        lastAlertElapsedBySessionKind.keySet().removeIf(k -> k.startsWith(sidPrefix));
     }
 
     void onActivityForegrounded(boolean hasSavedAuthSession, boolean socketAuthenticated) {
@@ -259,7 +308,8 @@ final class WatchLifecyclePolicy {
         }
         if (this.quietWatchActive) {
             this.quietWatchActive = false;
-            actions.setQuietWatchMode(false, Collections.emptyList());
+            actions.setQuietWatchMode(
+                    false, this.notificationsEnabled ? List.of("*") : Collections.emptyList());
         }
         if (!socketAuthenticated && hasSavedAuthSession) {
             actions.ensureSocketConnected();
@@ -273,6 +323,9 @@ final class WatchLifecyclePolicy {
     void onActivityStopped(boolean authReady, List<String> workingSessionIds) {
         this.activityForegrounded = false;
         List<String> safeWorking = sanitizeIds(workingSessionIds);
+        for (int i = 0; i < safeWorking.size(); i++) {
+            clearSyntheticStateDedupForSession(safeWorking.get(i));
+        }
         int workingCount = safeWorking.size();
         long now = elapsedClock.getAsLong();
 
@@ -380,11 +433,20 @@ final class WatchLifecyclePolicy {
      * reconnect duplicate), or {@code false} if suppressed by the 64-entry {@code alertSeq} LRU.
      */
     boolean onSessionAlert(AlertSignal alert, List<String> remainingWorkingSessionIds) {
-        if (alert == null || alert.sessionId() == null || alert.sessionId().trim().isEmpty()) {
+        if (!this.notificationsEnabled
+                || alert == null
+                || alert.sessionId() == null
+                || alert.sessionId().trim().isEmpty()) {
             return false;
         }
         String safeSid = alert.sessionId().trim();
         String safeKind = (alert.alertKind() == null) ? "" : alert.alertKind().trim();
+        boolean isSynthetic =
+                alert.alertSeqToken() != null && alert.alertSeqToken().startsWith("state-");
+        if (isSynthetic
+                && (!this.notificationsEnabled || this.activityForegrounded || !this.fgsRunning)) {
+            return false;
+        }
         String dedupKey =
                 computeAlertDedupKey(
                         safeSid,
@@ -401,27 +463,56 @@ final class WatchLifecyclePolicy {
             seenAlertKeysLru.put(dedupKey, Boolean.TRUE);
             return false;
         }
-        // If a synthetic reconnect/state-catchup alert already notified for this exact state,
-        // record the wire dedupKey and avoid double-buzzing the user.
-        if (alert.alertSeqToken() == null || !alert.alertSeqToken().startsWith("state-")) {
-            String mappedState =
-                    "NEEDS_INPUT".equals(safeKind)
-                            ? "NEEDS_INPUT"
-                            : ("TASK_FINISHED".equals(safeKind) ? "TASK_FINISHED" : null);
-            if (mappedState != null
+
+        String sessionKindKey = safeSid + "|" + safeKind;
+        String previewHash = computePreviewHash(alert.message());
+        String contentDedupKey = safeSid + "|" + safeKind + "|h:" + previewHash;
+
+        if (isSynthetic) {
+            // Never synthesize a catch-up alert if the server already sent a matching alert for this turn.
+            if (serverAlertedTurnKeys.contains(sessionKindKey)) {
+                seenAlertKeysLru.put(dedupKey, Boolean.TRUE);
+                return false;
+            }
+        } else {
+            // Record that the server emitted a real alert for this session/turn.
+            if ("NEEDS_INPUT".equals(safeKind) || "TASK_FINISHED".equals(safeKind)) {
+                serverAlertedTurnKeys.add(sessionKindKey);
+            }
+            // If a synthetic reconnect/state-catchup alert already notified for this exact turn/state,
+            // avoid double-buzzing on TASK_FINISHED; for NEEDS_INPUT only suppress if preview matches.
+            if ("TASK_FINISHED".equals(safeKind)
                     && seenAlertKeysLru.containsKey(
-                            safeSid + "|state-" + safeSid + "-" + mappedState)) {
+                            safeSid + "|state-" + safeSid + "-TASK_FINISHED")) {
                 seenAlertKeysLru.put(dedupKey, Boolean.TRUE);
                 return false;
             }
         }
+
         long now = elapsedClock.getAsLong();
-        String sessionKindKey = safeSid + "|" + safeKind;
-        Long lastKindAt = lastAlertElapsedBySessionKind.get(sessionKindKey);
-        if (lastKindAt != null && (now - lastKindAt) < ALERT_KIND_COOLDOWN_MS) {
-            seenAlertKeysLru.put(dedupKey, Boolean.TRUE);
-            return false;
+        if ("NEEDS_INPUT".equals(safeKind)) {
+            // Deduplicate NEEDS_INPUT strictly by (sessionId, alertKind, previewHash):
+            // identical duplicate prompts never spam, while a genuinely new prompt ALWAYS notifies.
+            String prevHash = activeNeedsInputPreviewHashBySession.get(safeSid);
+            if (previewHash.equals(prevHash) || seenAlertKeysLru.containsKey(contentDedupKey)) {
+                seenAlertKeysLru.put(dedupKey, Boolean.TRUE);
+                return false;
+            }
+            activeNeedsInputPreviewHashBySession.put(safeSid, previewHash);
+            seenAlertKeysLru.put(contentDedupKey, Boolean.TRUE);
+        } else {
+            if (seenAlertKeysLru.containsKey(contentDedupKey)) {
+                seenAlertKeysLru.put(dedupKey, Boolean.TRUE);
+                return false;
+            }
+            Long lastKindAt = lastAlertElapsedBySessionKind.get(sessionKindKey);
+            if (lastKindAt != null && (now - lastKindAt) < ALERT_KIND_COOLDOWN_MS) {
+                seenAlertKeysLru.put(dedupKey, Boolean.TRUE);
+                return false;
+            }
+            seenAlertKeysLru.put(contentDedupKey, Boolean.TRUE);
         }
+
         seenAlertKeysLru.put(dedupKey, Boolean.TRUE);
         lastAlertElapsedBySessionKind.put(sessionKindKey, now);
         if (lastAlertElapsedBySessionKind.size() > ALERT_DEDUP_LRU_CAPACITY) {
@@ -497,6 +588,8 @@ final class WatchLifecyclePolicy {
     void onSignedOutOrLocked() {
         this.seenAlertKeysLru.clear();
         this.lastAlertElapsedBySessionKind.clear();
+        this.serverAlertedTurnKeys.clear();
+        this.activeNeedsInputPreviewHashBySession.clear();
         shutdownBackgroundWatchAndSocket();
     }
 

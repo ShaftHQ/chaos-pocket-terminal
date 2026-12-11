@@ -262,6 +262,8 @@ public final class MainActivity extends Activity
     private GradientDrawable unreadTabDotBg;
     private TextView topSessionTitleView;
     private ImageView topTitleRenameIconView;
+    private TextView topSessionStatePillView;
+    private GradientDrawable topSessionStatePillBg;
     private TextView topSessionCwdView;
     private TextView topCopyBtn;
     private FrameLayout watchBellTopBtn;
@@ -352,6 +354,7 @@ public final class MainActivity extends Activity
     private long lastRenderedRevision = -1L;
     private String lastRenderedTitle = null;
     private String lastRenderedCwdMeta = null;
+    private String lastRenderedTopStatePill = null;
     private long lastDrawerRenderUptimeMs = 0L;
 
     private Object backInvokedCallbackObj;
@@ -692,28 +695,36 @@ public final class MainActivity extends Activity
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
         setIntent(intent);
-        if (intent != null
-                && intent.getBooleanExtra(OAuthRedirectActivity.EXTRA_AUTH_COMPLETED, false)) {
+        try {
+            if (intent != null
+                    && intent.getBooleanExtra(OAuthRedirectActivity.EXTRA_AUTH_COMPLETED, false)) {
+                evaluateIntegrityAndBoot(intent);
+                return;
+            }
+            String deepLinkSid = extractAndConsumeDeepLinkSessionId(intent);
+            if (deepLinkSid != null) {
+                pendingDeepLinkSessionId = deepLinkSid;
+            }
+            if (watchController != null
+                    && watchController.isIntegrityVerifiedAllowed()
+                    && authManager != null
+                    && authManager.loadSavedSession() != null
+                    && currentUiState != UiState.PERMISSION_DENIED
+                    && currentUiState != UiState.UNAUTHENTICATED) {
+                watchStartedForCurrentResume = true;
+                watchController.onActivityStarted(true);
+                applyPendingDeepLinkIfAvailable();
+                updateWatchBellUi();
+                return;
+            }
             evaluateIntegrityAndBoot(intent);
-            return;
+        } catch (Throwable t) {
+            persistLastCrashTraceQuietly(getApplicationContext(), Thread.currentThread(), t);
         }
-        String deepLinkSid = extractAndConsumeDeepLinkSessionId(intent);
-        if (deepLinkSid != null) {
-            pendingDeepLinkSessionId = deepLinkSid;
-        }
-        if (watchController != null
-                && watchController.isIntegrityVerifiedAllowed()
-                && authManager != null
-                && authManager.loadSavedSession() != null
-                && currentUiState != UiState.PERMISSION_DENIED
-                && currentUiState != UiState.UNAUTHENTICATED) {
-            watchController.onActivityStarted(true);
-            applyPendingDeepLinkIfAvailable();
-            updateWatchBellUi();
-            return;
-        }
-        evaluateIntegrityAndBoot(intent);
     }
 
     @Override
@@ -1821,6 +1832,11 @@ public final class MainActivity extends Activity
                     TypedValue.COMPLEX_UNIT_DIP,
                     cappedTopBarBadgeTextDp(14f, fontScale, 16f));
         }
+        if (topSessionStatePillView != null) {
+            topSessionStatePillView.setTextSize(
+                    TypedValue.COMPLEX_UNIT_DIP,
+                    cappedTopBarBadgeTextDp(9.5f, fontScale, 11f));
+        }
         if (topSessionCwdView != null) {
             topSessionCwdView.setTextSize(
                     TypedValue.COMPLEX_UNIT_DIP,
@@ -1954,14 +1970,41 @@ public final class MainActivity extends Activity
         topTitleRow.addView(topTitleRenameIconView, renameIconLp);
         topTitleCol.addView(topTitleRow);
 
+        LinearLayout topSubtitleRow = new LinearLayout(this);
+        topSubtitleRow.setOrientation(LinearLayout.HORIZONTAL);
+        topSubtitleRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        topSessionStatePillView = new TextView(this);
+        topSessionStatePillView.setText("○ Idle");
+        topSessionStatePillView.setTextColor(activePalette.textMuted);
+        topSessionStatePillView.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        topSessionStatePillView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
+        topSessionStatePillView.setSingleLine(true);
+        topSessionStatePillView.setPadding(dp(5), dp(1), dp(5), dp(1));
+        topSessionStatePillBg = new GradientDrawable();
+        topSessionStatePillBg.setColor(activePalette.bgElevated);
+        topSessionStatePillBg.setCornerRadius(dp(6));
+        topSessionStatePillBg.setStroke(dp(1), activePalette.divider);
+        topSessionStatePillView.setBackground(topSessionStatePillBg);
+        topSessionStatePillView.setVisibility(View.GONE);
+        LinearLayout.LayoutParams statePillLp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+        statePillLp.setMarginEnd(dp(5));
+        topSubtitleRow.addView(topSessionStatePillView, statePillLp);
+
         topSessionCwdView = new TextView(this);
         topSessionCwdView.setText("🔒 TLSv1.3 • ~/ • 80×24");
-        topSessionCwdView.setTextColor(COLOR_MUTED);
+        topSessionCwdView.setTextColor(activePalette.textMuted);
         topSessionCwdView.setTypeface(Typeface.MONOSPACE);
         topSessionCwdView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
         topSessionCwdView.setSingleLine(true);
         topSessionCwdView.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-        topTitleCol.addView(topSessionCwdView);
+        topSubtitleRow.addView(
+                topSessionCwdView,
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        topTitleCol.addView(topSubtitleRow);
 
         topAppBarLayout.addView(
                 topTitleCol,
@@ -5285,7 +5328,8 @@ public final class MainActivity extends Activity
         }
         if (unreadTabDotView != null) {
             if (unreadTabDotBg != null) {
-                unreadTabDotBg.setColor(anyUnreadNeedsInput ? COLOR_AMBER : COLOR_ELECTRIC_CYAN);
+                ThemePalette dotPal = activePalette != null ? activePalette : ThemePalette.DARK;
+                unreadTabDotBg.setColor(anyUnreadNeedsInput ? dotPal.amber : dotPal.accentCyan);
             }
             unreadTabDotView.setVisibility(
                     unreadSessionIds.isEmpty() ? View.GONE : View.VISIBLE);
@@ -5328,6 +5372,10 @@ public final class MainActivity extends Activity
             lastRenderedSessionId = null;
             lastRenderedRevision = -1L;
             topSessionTitleView.setText("Chaos Terminal");
+            if (topSessionStatePillView != null) {
+                topSessionStatePillView.setVisibility(View.GONE);
+                lastRenderedTopStatePill = null;
+            }
             topSessionCwdView.setText(
                     deviceGuard.loadRogHost() + ":" + deviceGuard.loadRogPort());
             terminalAdapter.submitLines(null);
@@ -5420,6 +5468,10 @@ public final class MainActivity extends Activity
     }
 
     private void updateTelemetrySubtitle(TerminalSessionModel active) {
+        if (active == null) {
+            return;
+        }
+        ThemePalette pal = activePalette != null ? activePalette : ThemePalette.DARK;
         boolean auth = wsClient != null && wsClient.isAuthenticated();
         long rttMs = wsClient != null ? wsClient.lastPingRttMs() : -1L;
         String lockAndRtt;
@@ -5429,32 +5481,64 @@ public final class MainActivity extends Activity
                 lockAndRtt = "🔒 " + rttMs + "ms";
                 statusColor =
                         rttMs < 80L
-                                ? COLOR_EMERALD
-                                : (rttMs <= 250L ? COLOR_AMBER : COLOR_CYBERNETIC_RED);
+                                ? pal.emerald
+                                : (rttMs <= 250L ? pal.amber : pal.red);
             } else {
                 lockAndRtt = "🔒 TLSv1.3";
-                statusColor = COLOR_EMERALD;
+                statusColor = pal.emerald;
             }
         } else if (active.isCachedOfflineSnapshot()) {
             lockAndRtt = "📦 Cached";
-            statusColor = COLOR_AMBER;
+            statusColor = pal.amber;
         } else {
             lockAndRtt = "⏳ Offline";
-            statusColor = COLOR_CYBERNETIC_RED;
+            statusColor = pal.red;
         }
 
-        String liveBadge = "";
-        int liveBadgeColor = COLOR_MUTED;
+        final String statePillText;
+        final int pillTextColor;
+        final int pillStrokeColor;
+        final int pillFillColor;
         if (active.needsInput()) {
-            liveBadge = " • ⚠️ input";
-            liveBadgeColor = COLOR_AMBER;
+            statePillText = "🟡 Needs Input";
+            pillTextColor = pal.amber;
+            pillStrokeColor = pal.red;
+            pillFillColor = pal.amberTint;
         } else if (active.isWorking()) {
-            String cmd = active.activeCommand();
-            liveBadge = " • ⚡ " + (cmd.isEmpty() ? "working" : cmd);
-            liveBadgeColor = COLOR_ELECTRIC_CYAN;
+            statePillText = "⚡ Running";
+            pillTextColor = pal.accentCyan;
+            pillStrokeColor = pal.accentCyan;
+            pillFillColor = pal.rawCyanTint;
         } else if (active.isTaskFinished()) {
-            liveBadge = " • ✅ done";
-            liveBadgeColor = COLOR_EMERALD;
+            statePillText = "✅ Turn Done";
+            pillTextColor = pal.emerald;
+            pillStrokeColor = pal.emerald;
+            pillFillColor = pal.emeraldTint;
+        } else if (!active.running()) {
+            statePillText = "⏹ Exited";
+            pillTextColor = pal.textMuted;
+            pillStrokeColor = pal.divider;
+            pillFillColor = pal.bgElevated;
+        } else {
+            statePillText = "○ Idle";
+            pillTextColor = pal.textMuted;
+            pillStrokeColor = pal.divider;
+            pillFillColor = pal.bgElevated;
+        }
+
+        if (topSessionStatePillView != null && topSessionStatePillBg != null) {
+            String pillKey = pal.isLight + "|" + statePillText;
+            if (!Objects.equals(pillKey, lastRenderedTopStatePill)) {
+                lastRenderedTopStatePill = pillKey;
+                topSessionStatePillView.setText(statePillText);
+                topSessionStatePillView.setTextColor(pillTextColor);
+                topSessionStatePillBg.setColor(pillFillColor);
+                topSessionStatePillBg.setStroke(dp(1), pillStrokeColor);
+                topSessionStatePillView.setContentDescription("Session state: " + statePillText);
+            }
+            if (topSessionStatePillView.getVisibility() != View.VISIBLE) {
+                topSessionStatePillView.setVisibility(View.VISIBLE);
+            }
         }
 
         String shortCwd = shortenHomePath(active.cwd());
@@ -5463,7 +5547,7 @@ public final class MainActivity extends Activity
                 active.running() ? "" : (" (exit " + active.exitCode() + ")");
         String tail =
                 " • " + shortCwd + " • " + geom + " • " + active.backend() + exitSuffix;
-        String fullKey = statusColor + "|" + lockAndRtt + "|" + liveBadge + tail;
+        String fullKey = pal.isLight + "|" + statusColor + "|" + lockAndRtt + tail;
         if (Objects.equals(fullKey, lastRenderedCwdMeta)) {
             return;
         }
@@ -5476,19 +5560,10 @@ public final class MainActivity extends Activity
                 0,
                 lockAndRtt.length(),
                 Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        if (!liveBadge.isEmpty()) {
-            int liveStart = ssb.length();
-            ssb.append(liveBadge);
-            ssb.setSpan(
-                    new ForegroundColorSpan(liveBadgeColor),
-                    liveStart,
-                    ssb.length(),
-                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        }
         int tailStart = ssb.length();
         ssb.append(tail);
         ssb.setSpan(
-                new ForegroundColorSpan(COLOR_MUTED),
+                new ForegroundColorSpan(pal.textMuted),
                 tailStart,
                 ssb.length(),
                 Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
@@ -5969,6 +6044,7 @@ public final class MainActivity extends Activity
         }
         errorBannerView.setVisibility(View.GONE);
         terminalAdapter.invalidateAllSpans();
+        applyPendingDeepLinkIfAvailable();
         recalculateViewportAndArbitrate(false, false);
         refreshActiveSessionViewport(true, true);
         ensureEditorFocusedForModifierChord();
@@ -5978,7 +6054,6 @@ public final class MainActivity extends Activity
                 refreshActiveSessionViewport(false, true);
             });
         }
-        applyPendingDeepLinkIfAvailable();
         maybePromptPostNotificationsOnceOnFirstWorking();
         if (sessions.isEmpty()) {
             transitionToState(UiState.EMPTY);
@@ -6046,11 +6121,24 @@ public final class MainActivity extends Activity
     // -------------------------------------------------------------------------
 
     private String extractAndConsumeDeepLinkSessionId(Intent intent) {
-        if (intent == null || !intent.hasExtra(TerminalWatchController.EXTRA_TARGET_SESSION_ID)) {
+        if (intent == null) {
             return null;
         }
-        String raw = intent.getStringExtra(TerminalWatchController.EXTRA_TARGET_SESSION_ID);
-        intent.removeExtra(TerminalWatchController.EXTRA_TARGET_SESSION_ID);
+        String raw = null;
+        if (intent.hasExtra(TerminalWatchController.EXTRA_TARGET_SESSION_ID)) {
+            raw = intent.getStringExtra(TerminalWatchController.EXTRA_TARGET_SESSION_ID);
+            intent.removeExtra(TerminalWatchController.EXTRA_TARGET_SESSION_ID);
+        } else if (TerminalWatchController.ACTION_OPEN_WATCHED_SESSION.equals(intent.getAction())) {
+            Uri data = intent.getData();
+            if (data != null
+                    && "rogterm".equals(data.getScheme())
+                    && "session".equals(data.getHost())) {
+                String seg = data.getLastPathSegment();
+                if (seg != null && !seg.trim().isEmpty()) {
+                    raw = seg;
+                }
+            }
+        }
         if (raw == null) {
             return null;
         }
@@ -6066,7 +6154,11 @@ public final class MainActivity extends Activity
 
     private void applyPendingDeepLinkIfAvailable() {
         String targetSid = pendingDeepLinkSessionId;
-        if (targetSid == null || targetSid.isEmpty() || wsClient == null) {
+        if (targetSid == null
+                || targetSid.isEmpty()
+                || wsClient == null
+                || isFinishing()
+                || isDestroyed()) {
             return;
         }
         if (wsClient.getSession(targetSid) != null) {
@@ -6080,7 +6172,12 @@ public final class MainActivity extends Activity
     }
 
     private void selectOrRefocusSessionFromDeepLink(String sessionId) {
-        if (sessionId == null || sessionId.isEmpty()) {
+        if (sessionId == null
+                || sessionId.isEmpty()
+                || wsClient == null
+                || terminalAdapter == null
+                || isFinishing()
+                || isDestroyed()) {
             return;
         }
         if (watchController != null) {
@@ -6099,8 +6196,7 @@ public final class MainActivity extends Activity
         if (!sessionId.equals(activeSessionId)) {
             onSelectSession(sessionId);
         } else {
-            TerminalSessionModel selected =
-                    wsClient != null ? wsClient.getSession(sessionId) : null;
+            TerminalSessionModel selected = wsClient.getSession(sessionId);
             if (selected != null) {
                 lastSeenRevisionBySession.put(sessionId, selected.buffer().outputRevision());
                 if (selected.partialReplay()
@@ -6114,9 +6210,12 @@ public final class MainActivity extends Activity
                 diskCache.savePrefsAsync(currentWorkspacePrefs());
             }
         }
-        jumpToBottomDeterministically();
         if (terminalListView != null) {
-            terminalListView.post(this::jumpToBottomDeterministically);
+            terminalListView.post(() -> {
+                if (!isFinishing() && !isDestroyed()) {
+                    jumpToBottomDeterministically();
+                }
+            });
         }
     }
 
@@ -6472,16 +6571,17 @@ public final class MainActivity extends Activity
         foregroundAlertTargetSessionId = alert.sessionId();
         ThemePalette pal = activePalette != null ? activePalette : ThemePalette.DARK;
         boolean needsInput = "NEEDS_INPUT".equals(alert.alertKind());
-        int accent = needsInput ? pal.amber : pal.accentCyan;
+        int accent = needsInput ? pal.amber : pal.emerald;
+        int strokeAccent = needsInput ? pal.red : pal.emerald;
         String concise = SessionNameStore.resolveDisplayName(this, alert.sessionId(), alert.title());
-        String prefix = needsInput ? "⚠️ Input Needed in " : "✅ Task Finished in ";
+        String prefix = needsInput ? "🟡 Input Needed: " : "✅ Turn Done: ";
         String text = prefix + concise + " · Tap to switch";
 
         foregroundAlertHudChip.removeCallbacks(hideForegroundAlertHudRunnable);
         foregroundAlertHudChip.setText(text);
         foregroundAlertHudChip.setTextColor(accent);
-        foregroundAlertHudBg.setStroke(Math.max(2, dp(1)), accent);
-        foregroundAlertHudBg.setColor(needsInput ? pal.amberTint : pal.deepIonTint);
+        foregroundAlertHudBg.setStroke(Math.max(2, dp(1)), strokeAccent);
+        foregroundAlertHudBg.setColor(needsInput ? pal.amberTint : pal.emeraldTint);
         foregroundAlertHudChip.setContentDescription(text);
         foregroundAlertHudChip.setVisibility(View.VISIBLE);
         foregroundAlertHudChip.postDelayed(
@@ -7876,8 +7976,16 @@ public final class MainActivity extends Activity
         if (topCopyBtn != null) {
             topCopyBtn.setTextColor(pal.textMuted);
         }
+        lastRenderedCwdMeta = null;
+        lastRenderedTopStatePill = null;
         if (topSessionCwdView != null) {
             topSessionCwdView.setTextColor(pal.textMuted);
+        }
+        if (wsClient != null && activeSessionId != null) {
+            TerminalSessionModel curActive = wsClient.getSession(activeSessionId);
+            if (curActive != null) {
+                updateTelemetrySubtitle(curActive);
+            }
         }
         if (topQuickAddBtn != null) {
             topQuickAddBtn.setTextColor(pal.accentCyan);

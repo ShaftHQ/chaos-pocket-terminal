@@ -1004,18 +1004,30 @@ public final class MtlsWebSocketServer implements AutoCloseable {
 
             List<String> liveIds = ptyManager.listSessionIds();
             Map<String, Long> savedWatermarks;
+            boolean wasQuietOrGated;
             synchronized (queueLock) {
                 if (updateWatched) {
                     this.watchedSessionIds = nextWatched;
                 }
-                savedWatermarks = new HashMap<>(quietWatermarksBySession);
-                if (this.quietWatchMode || !quietGatedSessions.isEmpty()) {
+                wasQuietOrGated = this.quietWatchMode
+                        || !quietGatedSessions.isEmpty()
+                        || !quietWatermarksBySession.isEmpty();
+                if (!wasQuietOrGated) {
+                    lastQuietDeliveredStateSignature.clear();
+                    savedWatermarks = Map.of();
+                } else {
+                    savedWatermarks = new HashMap<>(quietWatermarksBySession);
                     quietGatedSessions.addAll(liveIds);
                     quietGatedSessions.addAll(savedWatermarks.keySet());
+                    this.quietWatchMode = false;
+                    quietWatermarksBySession.clear();
+                    lastQuietDeliveredStateSignature.clear();
                 }
-                this.quietWatchMode = false;
-                quietWatermarksBySession.clear();
-                lastQuietDeliveredStateSignature.clear();
+            }
+            if (!wasQuietOrGated) {
+                List<SessionSummary> freshSummaries = ptyManager.listSessions(false);
+                enqueueFrame(WsEnvelope.sessionList(frame.requestId(), freshSummaries));
+                return;
             }
 
             Set<String> attemptedIds = new HashSet<>(liveIds);

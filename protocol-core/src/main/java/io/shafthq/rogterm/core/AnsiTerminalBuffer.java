@@ -47,6 +47,8 @@ public final class AnsiTerminalBuffer {
     public record OscNotification(int oscCode, String title, String body, long sequence) {}
 
     public record OscProgressState(int state, int percent, long sequence) {}
+
+    public record OscShellMark(char marker, int exitCode, long sequence) {}
     private static final int TAB_WIDTH = 8;
     private static final int MAX_CSI_CHARS = 256;
     private static final int MAX_OSC_CHARS = 4_096;
@@ -300,6 +302,7 @@ public final class AnsiTerminalBuffer {
     private final java.util.ArrayDeque<OscNotification> recentOscNotifications =
             new java.util.ArrayDeque<>(MAX_RECENT_OSC_NOTIFICATIONS);
     private OscProgressState latestOscProgressState = null;
+    private OscShellMark latestOscShellMark = null;
 
     // Current SGR attribute state
     private int curFgArgb = DEFAULT_FG_ARGB;
@@ -446,6 +449,7 @@ public final class AnsiTerminalBuffer {
         this.latestOscNotification = null;
         this.recentOscNotifications.clear();
         this.latestOscProgressState = null;
+        this.latestOscShellMark = null;
         this.committedPrimaryLinesCounter = 0L;
         this.geometryGeneration++;
         this.pendingColdGeneration = -1L;
@@ -1841,6 +1845,14 @@ public final class AnsiTerminalBuffer {
         return latestOscProgressState;
     }
 
+    public synchronized OscShellMark latestOscShellMark() {
+        return latestOscShellMark;
+    }
+
+    public synchronized long latestOscShellMarkSequence() {
+        return latestOscShellMark == null ? 0L : latestOscShellMark.sequence();
+    }
+
     public synchronized List<String> snapshotViewportPlainLines() {
         List<String> lines = new ArrayList<>(screen.size());
         for (int r = 0; r < screen.size(); r++) {
@@ -2256,6 +2268,26 @@ public final class AnsiTerminalBuffer {
                 String nBody = (semi2 >= 0 ? afterNotify.substring(semi2 + 1) : afterNotify).trim();
                 if (!nTitle.isEmpty() || !nBody.isEmpty()) {
                     enqueueOscNotification(new OscNotification(777, nTitle, nBody, ++oscSequenceCounter), false);
+                }
+            }
+        } else if ("133".equals(code)) {
+            String trimmed = rest.trim();
+            if (!trimmed.isEmpty()) {
+                char mark = Character.toUpperCase(trimmed.charAt(0));
+                if (mark == 'A' || mark == 'B' || mark == 'C' || mark == 'D') {
+                    int exitCode = -1;
+                    if (mark == 'D') {
+                        int semi2 = trimmed.indexOf(';');
+                        if (semi2 >= 0) {
+                            String tail = trimmed.substring(semi2 + 1).trim();
+                            int semi3 = tail.indexOf(';');
+                            String codeStr = (semi3 >= 0 ? tail.substring(0, semi3) : tail).trim();
+                            if (!codeStr.isEmpty()) {
+                                exitCode = parseSingleParam(codeStr, -1);
+                            }
+                        }
+                    }
+                    this.latestOscShellMark = new OscShellMark(mark, exitCode, ++oscSequenceCounter);
                 }
             }
         }

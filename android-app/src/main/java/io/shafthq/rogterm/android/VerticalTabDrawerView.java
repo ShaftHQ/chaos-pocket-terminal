@@ -716,67 +716,100 @@ public final class VerticalTabDrawerView extends FrameLayout {
         String title = hasCustom ? customName : defaultTitle;
         String origSub = hasCustom ? ("↳ " + defaultTitle) : "";
         String actState = session.activityState();
-        String actCmd = session.activeCommand();
+        boolean running = session.running();
+        boolean needsInput = session.needsInput();
+        boolean working = session.isWorking();
+        boolean taskFinished = session.isTaskFinished();
         String backend;
         int badgeTextColor;
         int badgeStrokeColor;
         int badgeFillColor;
-        if (session.needsInput()) {
-            backend = "⚠️ input";
+        if (needsInput) {
+            backend = "🟡 Needs Input";
             badgeTextColor = theme.amber;
-            badgeStrokeColor = theme.amber;
+            badgeStrokeColor = theme.red;
             badgeFillColor = theme.amberTint;
-        } else if (session.isWorking()) {
-            backend = actCmd.isEmpty() ? "⚡ working" : ("⚡ " + actCmd);
+        } else if (working) {
+            backend = "⚡ Running";
+            badgeTextColor = theme.accentCyan;
+            badgeStrokeColor = theme.accentCyan;
+            badgeFillColor = theme.rawCyanTint;
+        } else if (taskFinished) {
+            backend = "✅ Turn Done";
             badgeTextColor = theme.emerald;
             badgeStrokeColor = theme.emerald;
             badgeFillColor = theme.emeraldTint;
-        } else if (session.isTaskFinished()) {
-            backend = "✅ done";
-            badgeTextColor = theme.accentCyan;
+        } else if (!running) {
+            backend = "⏹ Exited";
+            badgeTextColor = theme.textMuted;
             badgeStrokeColor = theme.divider;
-            badgeFillColor = theme.bgVoid;
+            badgeFillColor = theme.bgElevated;
         } else {
-            backend = session.backend() + " " + session.buffer().cols() + "c";
-            badgeTextColor = theme.accentCyan;
+            backend = "○ Idle";
+            badgeTextColor = theme.textMuted;
             badgeStrokeColor = theme.divider;
-            badgeFillColor = theme.bgVoid;
+            badgeFillColor = theme.bgElevated;
         }
         String cwd = session.cwd();
         String preview = session.previewLine();
-        boolean running = session.running();
-        boolean needsInput = session.needsInput();
 
-        if (!holder.initialized
-                || holder.lastSelected != selected
-                || holder.lastUnread != unread
-                || !Objects.equals(holder.lastActivityState, actState)) {
-            int unreadAccent = needsInput ? theme.amber : theme.accentCyan;
-            holder.cardBg.setColor(
+        boolean stateVisualChanged =
+                !holder.initialized
+                        || holder.lastSelected != selected
+                        || holder.lastUnread != unread
+                        || holder.lastRunning != running
+                        || !Objects.equals(holder.lastActivityState, actState);
+        if (stateVisualChanged) {
+            int unreadAccent = needsInput ? theme.red : theme.accentCyan;
+            int cardFill;
+            if (selected) {
+                cardFill = theme.bgElevated;
+            } else if (needsInput) {
+                cardFill = theme.amberTint;
+            } else if (unread) {
+                cardFill = theme.deepIonTint;
+            } else {
+                cardFill = theme.bgCarbon;
+            }
+            holder.cardBg.setColor(cardFill);
+            int strokeColor =
                     selected
-                            ? theme.bgElevated
-                            : (unread
-                                    ? (needsInput ? theme.amberTint : theme.deepIonTint)
-                                    : theme.bgCarbon));
-            int strokeColor = selected ? theme.accentBlue : (unread ? unreadAccent : theme.border);
+                            ? (needsInput ? theme.red : theme.accentBlue)
+                            : (needsInput ? theme.red : (unread ? unreadAccent : theme.border));
             holder.cardBg.setStroke(
-                    (selected || unread) ? Math.max(2, dp(1)) : dp(1), strokeColor);
-            holder.accentBg.setColor(
-                    selected ? theme.accentBlue : (unread ? unreadAccent : 0x00000000));
+                    (selected || unread || needsInput) ? Math.max(2, dp(1)) : dp(1), strokeColor);
+            int accentColor =
+                    needsInput
+                            ? theme.red
+                            : (selected
+                                    ? theme.accentBlue
+                                    : (working
+                                            ? theme.accentCyan
+                                            : (taskFinished
+                                                    ? theme.emerald
+                                                    : (unread ? unreadAccent : 0x00000000))));
+            holder.accentBg.setColor(accentColor);
+            int dotColor =
+                    !running
+                            ? theme.textMuted
+                            : (needsInput
+                                    ? theme.red
+                                    : (working
+                                            ? theme.accentCyan
+                                            : (taskFinished ? theme.emerald : theme.textMuted)));
+            holder.dotBg.setColor(dotColor);
             holder.previewView.setTextColor(
                     needsInput
                             ? theme.amber
-                            : ((selected || unread) ? theme.accentCyan : theme.textMuted));
+                            : (taskFinished
+                                    ? theme.emerald
+                                    : ((selected || unread) ? theme.accentCyan : theme.textMuted)));
             holder.unreadDotBadge.setTextColor(unreadAccent);
             holder.unreadDotBadge.setVisibility(unread ? View.VISIBLE : View.GONE);
             holder.lastSelected = selected;
             holder.lastUnread = unread;
-            holder.lastActivityState = actState;
-        }
-        if (!holder.initialized || holder.lastRunning != running || needsInput) {
-            holder.dotBg.setColor(
-                    !running ? theme.textMuted : (needsInput ? theme.amber : theme.emerald));
             holder.lastRunning = running;
+            holder.lastActivityState = actState;
         }
         if (!holder.initialized || !Objects.equals(holder.lastTitle, title)) {
             holder.titleView.setText(title);

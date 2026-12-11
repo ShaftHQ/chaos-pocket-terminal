@@ -91,6 +91,8 @@ public final class MtlsWsClient implements AutoCloseable {
         void onSecurityAlert(String fatalSecurityMessage);
 
         default void onSessionAlert(SessionAlertEvent alert) {}
+
+        default void onUserSentInput(String sessionId) {}
     }
 
     public record SessionAlertEvent(
@@ -169,6 +171,7 @@ public final class MtlsWsClient implements AutoCloseable {
 
     private boolean handshakeInFlight = false;
     private volatile boolean quietWatchMode = false;
+    private volatile boolean alertsMuted = false;
     private volatile List<String> watchedSessionIds = Collections.emptyList();
     private final java.util.concurrent.atomic.AtomicLong watchRequestSeq =
             new java.util.concurrent.atomic.AtomicLong(0L);
@@ -268,6 +271,19 @@ public final class MtlsWsClient implements AutoCloseable {
         return quietWatchMode;
     }
 
+    public boolean isAlertsMuted() {
+        return alertsMuted;
+    }
+
+    public void setAlertsMuted(boolean muted) {
+        synchronized (this) {
+            this.alertsMuted = muted;
+            if (muted) {
+                this.watchedSessionIds = Collections.emptyList();
+            }
+        }
+    }
+
     public List<String> watchedSessionIds() {
         return watchedSessionIds;
     }
@@ -281,11 +297,15 @@ public final class MtlsWsClient implements AutoCloseable {
     }
 
     public void setQuietWatchMode(boolean quiet, List<String> requestedWatchedSessionIds) {
-        List<String> cleanIds = sanitizeWatchedSessionIds(quiet, requestedWatchedSessionIds);
+        final boolean effectiveQuiet = quiet && !this.alertsMuted;
+        List<String> cleanIds =
+                this.alertsMuted
+                        ? Collections.emptyList()
+                        : sanitizeWatchedSessionIds(effectiveQuiet, requestedWatchedSessionIds);
         final boolean isAuth;
         synchronized (this) {
-            boolean modeChanged = (this.quietWatchMode != quiet);
-            this.quietWatchMode = quiet;
+            boolean modeChanged = (this.quietWatchMode != effectiveQuiet);
+            this.quietWatchMode = effectiveQuiet;
             this.watchedSessionIds = cleanIds;
             isAuth = this.authenticated.get();
             final Socket sock = this.activeSocket;
@@ -302,12 +322,12 @@ public final class MtlsWsClient implements AutoCloseable {
                             }
                         });
                 if (modeChanged) {
-                    long initialDelaySec = quiet ? effectivePingIntervalSeconds() : 1L;
+                    long initialDelaySec = effectiveQuiet ? effectivePingIntervalSeconds() : 1L;
                     startKeepalivePing(this.connectionGeneration.get(), initialDelaySec);
                 }
             }
         }
-        if (quiet) {
+        if (effectiveQuiet) {
             synchronized (sessionsById) {
                 for (TerminalSessionModel model : sessionsById.values()) {
                     model.onQuietWatchArmed();
@@ -315,7 +335,7 @@ public final class MtlsWsClient implements AutoCloseable {
             }
         }
         if (isAuth) {
-            sendWatchModeSetAsync(quiet, cleanIds);
+            sendWatchModeSetAsync(effectiveQuiet, cleanIds);
         }
     }
 
@@ -568,6 +588,7 @@ public final class MtlsWsClient implements AutoCloseable {
         if (utf8.length == 0) {
             return;
         }
+        notifyUserSentInput(sessionId);
         if (utf8.length <= MAX_SESSION_INPUT_CHUNK_UTF8_BYTES) {
             final String plainJson;
             try {
@@ -1066,6 +1087,7 @@ public final class MtlsWsClient implements AutoCloseable {
             this.lastInboundFrameNanos = System.nanoTime();
 
             final boolean autoSendQuietWatch;
+            final boolean autoAlertsMuted;
             final List<String> autoWatchedIds;
             synchronized (this) {
                 if (!isCurrentGeneration(gen)) {
@@ -1078,8 +1100,9 @@ public final class MtlsWsClient implements AutoCloseable {
                 this.handshakeInFlight = false;
                 authenticated.set(true);
                 reconnectAttempt = 0;
-                autoSendQuietWatch = this.quietWatchMode;
-                autoWatchedIds = this.watchedSessionIds;
+                autoAlertsMuted = this.alertsMuted;
+                autoSendQuietWatch = this.quietWatchMode && !autoAlertsMuted;
+                autoWatchedIds = autoAlertsMuted ? Collections.emptyList() : this.watchedSessionIds;
                 startKeepalivePing(gen, autoSendQuietWatch ? effectivePingIntervalSeconds() : 1L);
             }
 
@@ -1092,6 +1115,15 @@ public final class MtlsWsClient implements AutoCloseable {
                 }
                 writeMaskedFrameSync(
                         out, OPCODE_TEXT, quietJson.getBytes(StandardCharsets.UTF_8));
+            } else if (autoAlertsMuted) {
+                // Notifications are toggled OFF: explicitly send watchedSessionIds=[] so server mutes alerts
+                String muteJson =
+                        buildWatchModeSetEnvelope(false, Collections.emptyList()).toString();
+                if (localE2ee != null) {
+                    muteJson = localE2ee.sealUtf8Frame(muteJson);
+                }
+                writeMaskedFrameSync(
+                        out, OPCODE_TEXT, muteJson.getBytes(StandardCharsets.UTF_8));
             }
 
             List<TerminalSessionModel> current = snapshotSessions();
@@ -1598,6 +1630,17 @@ public final class MtlsWsClient implements AutoCloseable {
     private void scheduleCoalescedTerminalFrame() {
         if (uiFrameScheduled.compareAndSet(false, true)) {
             mainHandler.postDelayed(coalescedUiDispatch, FRAME_COALESCE_MS);
+        }
+    }
+
+    private void notifyUserSentInput(String sessionId) {
+        if (listener == null || sessionId == null || sessionId.trim().isEmpty()) {
+            return;
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            listener.onUserSentInput(sessionId);
+        } else {
+            mainHandler.post(() -> listener.onUserSentInput(sessionId));
         }
     }
 

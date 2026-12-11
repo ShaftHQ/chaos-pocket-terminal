@@ -30,6 +30,7 @@ public final class LinuxProcTreeInspector {
     public static final int MAX_PROC_NODES = 128;
     public static final int MAX_TREE_DEPTH = 12;
     public static final long SIDECAR_IDLE_GRADUATION_MS = 15_000L;
+    public static final long TOOL_CHILD_IDLE_GRADUATION_MS = 120_000L;
     public static final long SIDECAR_REWAKE_MIN_JIFFIES = 5L;
 
     private static final Set<String> INTERPRETER_WRAPPERS = Set.of(
@@ -66,8 +67,15 @@ public final class LinuxProcTreeInspector {
             "(?i)(?:@modelcontextprotocol/|modelcontextprotocol|"
                     + "(?:^|[/\\\\._\\-])(mcp|lsp|language-server|langserver)(?:$|[/\\\\._\\-]))");
 
+    private static final Pattern DAEMON_OR_HELPER_NAME_PATTERN = Pattern.compile(
+            "(?i)(?:^|[/\\\\._\\-])(daemon|helper|watcher|service|broker|proxy|monitor|agentd)(?:$|[/\\\\._\\-])");
+
     private static final Set<String> OTHER_AGENT_BINS = Set.of(
-            "gemini", "opencode", "aider", "goose", "cline", "amp", "qwen");
+            "gemini", "opencode", "aider", "goose", "cline", "amp", "qwen",
+            "cursor", "cursor-agent", "copilot", "gh-copilot");
+
+    private static final Set<String> SUBAGENT_NON_INTERACTIVE_FLAGS = Set.of(
+            "-p", "--print", "exec", "--headless", "--subagent", "--non-interactive", "--batch");
 
     private static final Pattern AGY_PATH_SEGMENT = Pattern.compile(
             "(?i)(?:^|[/\\\\])(agy|antigravity)(?:-cli)?(?:[/\\\\]|$|\\.(?:js|mjs|cjs|py)$)");
@@ -204,7 +212,8 @@ public final class LinuxProcTreeInspector {
                 if (agentNode == null) {
                     agentNode = node;
                 } else if (node.classified.agentKind() == agentNode.classified.agentKind()
-                        && node.stat.ppid == agentNode.stat.pid) {
+                        && node.stat.ppid == agentNode.stat.pid
+                        && isWrapperToNativeHandoff(agentNode, node)) {
                     agentNode = node;
                 }
             }
@@ -254,14 +263,17 @@ public final class LinuxProcTreeInspector {
                 if (node.classified.persistentSidecar()) {
                     continue;
                 }
-                if (agentNode != null && node.classified.agentKind() == agentNode.classified.agentKind()) {
-                    continue;
-                }
+                boolean isSpawnedSubagent = node.classified.agentKind() != AgentKind.NONE;
+                boolean isActivelyExecutingState = node.stat.state == 'R' || node.stat.state == 'D';
                 liveTrackedPids.add(pid);
                 ChildCpuState tracker = cpuMap.get(pid);
                 if (tracker == null) {
                     tracker = new ChildCpuState(node.stat.cpuJiffies, nowMillis);
                     cpuMap.put(pid, tracker);
+                } else if (isSpawnedSubagent || isActivelyExecutingState) {
+                    tracker.lastJiffies = Math.max(tracker.lastJiffies, node.stat.cpuJiffies);
+                    tracker.zeroDeltaSinceMs = nowMillis;
+                    tracker.graduatedIdle = false;
                 } else if (node.stat.cpuJiffies > tracker.lastJiffies) {
                     long deltaJiffies = node.stat.cpuJiffies - tracker.lastJiffies;
                     tracker.lastJiffies = node.stat.cpuJiffies;
@@ -269,8 +281,13 @@ public final class LinuxProcTreeInspector {
                         tracker.zeroDeltaSinceMs = nowMillis;
                         tracker.graduatedIdle = false;
                     }
-                } else if ((nowMillis - tracker.zeroDeltaSinceMs) >= SIDECAR_IDLE_GRADUATION_MS) {
-                    tracker.graduatedIdle = true;
+                } else {
+                    long graduationThresholdMs = isLikelyDaemonOrHelper(node)
+                            ? SIDECAR_IDLE_GRADUATION_MS
+                            : TOOL_CHILD_IDLE_GRADUATION_MS;
+                    if ((nowMillis - tracker.zeroDeltaSinceMs) >= graduationThresholdMs) {
+                        tracker.graduatedIdle = true;
+                    }
                 }
 
                 if (!tracker.graduatedIdle) {
@@ -449,6 +466,52 @@ public final class LinuxProcTreeInspector {
         }
         int at = tokenBase.indexOf('@', 1);
         return at > 0 ? tokenBase.substring(0, at) : tokenBase;
+    }
+
+    private static boolean isWrapperToNativeHandoff(ProcNode parent, ProcNode child) {
+        if (parent == null || child == null) {
+            return false;
+        }
+        String parentArg0 = (parent.argv != null && !parent.argv.isEmpty() && parent.argv.get(0) != null)
+                ? stripLoginDash(basename(parent.argv.get(0).trim())).toLowerCase(Locale.ROOT)
+                : "";
+        String childArg0 = (child.argv != null && !child.argv.isEmpty() && child.argv.get(0) != null)
+                ? stripLoginDash(basename(child.argv.get(0).trim())).toLowerCase(Locale.ROOT)
+                : "";
+        boolean parentIsWrapper = isInterpreterWrapper(parentArg0)
+                || "sh".equals(parentArg0)
+                || "bash".equals(parentArg0);
+        if (!parentIsWrapper || isInterpreterWrapper(childArg0)) {
+            return false;
+        }
+        if (child.argv != null) {
+            for (int i = 1; i < child.argv.size(); i++) {
+                String tok = child.argv.get(i);
+                if (tok != null && SUBAGENT_NON_INTERACTIVE_FLAGS.contains(tok.trim().toLowerCase(Locale.ROOT))) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static boolean isLikelyDaemonOrHelper(ProcNode node) {
+        if (node == null) {
+            return false;
+        }
+        if (node.stat.comm != null && DAEMON_OR_HELPER_NAME_PATTERN.matcher(node.stat.comm).find()) {
+            return true;
+        }
+        if (node.argv != null) {
+            int limit = Math.min(node.argv.size(), 4);
+            for (int i = 0; i < limit; i++) {
+                String tok = node.argv.get(i);
+                if (tok != null && DAEMON_OR_HELPER_NAME_PATTERN.matcher(tok).find()) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static boolean isInterpreterWrapper(String baseLow) {

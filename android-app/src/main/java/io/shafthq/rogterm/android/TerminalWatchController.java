@@ -21,8 +21,10 @@ import android.os.SystemClock;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Process-scoped ({@code ApplicationContext}-backed) singleton owning {@link MtlsWsClient},
@@ -102,6 +104,7 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
     private long scheduledFuseAlarmDeadlineMs = -1L;
     private boolean bgStateSeededFromLiveAuth = false;
     private final Map<String, String> bgLastActivityStateBySession = new HashMap<>();
+    private final Set<String> bgObservedWorkingSessions = new HashSet<>();
 
     private TerminalWatchController(Context appContext) {
         this.appContext = appContext;
@@ -118,7 +121,9 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
         this.wsClient = new MtlsWsClient(this.lockConfig, this.deviceGuard, this.authManager, this);
         this.policy = new WatchLifecyclePolicy(SystemClock::elapsedRealtime, this);
 
-        this.policy.setNotificationsEnabled(ThemePalette.loadNotificationsEnabled(appContext));
+        boolean initialNotificationsEnabled = ThemePalette.loadNotificationsEnabled(appContext);
+        this.wsClient.setAlertsMuted(!initialNotificationsEnabled);
+        this.policy.setNotificationsEnabled(initialNotificationsEnabled);
         TerminalSessionDiskCache.WorkspacePrefs prefs = this.diskCache.loadPrefs();
         if (prefs != null) {
             this.policy.setAutoWatchEnabled(prefs.autoWatchEnabled());
@@ -192,13 +197,22 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
         return policy.isNotificationsEnabled();
     }
 
+    private void resetBackgroundTrackingState() {
+        bgLastActivityStateBySession.clear();
+        bgObservedWorkingSessions.clear();
+        bgStateSeededFromLiveAuth = false;
+    }
+
     void setNotificationsEnabled(boolean enabled) {
         ThemePalette.saveNotificationsEnabled(appContext, enabled);
+        wsClient.setAlertsMuted(!enabled);
         if (!enabled) {
-            bgLastActivityStateBySession.clear();
-            bgStateSeededFromLiveAuth = false;
+            resetBackgroundTrackingState();
         }
         policy.setNotificationsEnabled(enabled);
+        if (enabled && wsClient.isAuthenticated() && !policy.isQuietWatchActive()) {
+            wsClient.setQuietWatchMode(false, List.of("*"));
+        }
         if (!enabled && notificationManager != null) {
             try {
                 notificationManager.cancelAll();
@@ -315,8 +329,7 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
 
     void onActivityStarted(boolean readyToConnect) {
         refreshNotificationPermissionState();
-        bgLastActivityStateBySession.clear();
-        bgStateSeededFromLiveAuth = false;
+        resetBackgroundTrackingState();
         boolean hasSavedSession = readyToConnect && isAuthAndIntegrityReady();
         policy.onActivityForegrounded(hasSavedSession, wsClient.isAuthenticated());
         notifyWatchUiObserver();
@@ -325,21 +338,27 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
     void onActivityStopped() {
         refreshNotificationPermissionState();
         boolean authReady = isAuthAndIntegrityReady();
-        bgLastActivityStateBySession.clear();
-        if (authReady && wsClient.isAuthenticated()) {
-            seedBackgroundActivityStates(wsClient.snapshotSessions(), bgLastActivityStateBySession);
-            bgStateSeededFromLiveAuth = true;
-        } else {
-            bgStateSeededFromLiveAuth = false;
-        }
+        resetBackgroundTrackingState();
+        List<TerminalSessionModel> liveSnapshot =
+                (authReady && wsClient.isAuthenticated())
+                        ? wsClient.snapshotSessions()
+                        : Collections.emptyList();
         policy.onActivityStopped(
                 authReady, authReady ? collectWorkingSessionIds() : Collections.emptyList());
+        if (policy.isNotificationsEnabled()
+                && !policy.isActivityForegrounded()
+                && policy.isFgsRunning()
+                && authReady
+                && wsClient.isAuthenticated()) {
+            seedBackgroundActivityStates(
+                    liveSnapshot, bgLastActivityStateBySession, bgObservedWorkingSessions);
+            bgStateSeededFromLiveAuth = true;
+        }
         notifyWatchUiObserver();
     }
 
     void onSignedOutOrLocked() {
-        bgLastActivityStateBySession.clear();
-        bgStateSeededFromLiveAuth = false;
+        resetBackgroundTrackingState();
         policy.onSignedOutOrLocked();
         wsClient.clearSessions();
         TerminalSessionDiskCache.WorkspacePrefs existingPrefs = diskCache.loadPrefs();
@@ -379,20 +398,19 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
         if (this.pendingFgsStartCount == 0) {
             this.lastPendingFgsStartElapsedMs = 0L;
         }
+        resetBackgroundTrackingState();
         policy.onFgsStartDeniedByOs();
         notifyWatchUiObserver();
     }
 
     void onUserStoppedWatchingFromShade() {
-        bgLastActivityStateBySession.clear();
-        bgStateSeededFromLiveAuth = false;
+        resetBackgroundTrackingState();
         policy.onUserStoppedWatchingFromShade();
         notifyWatchUiObserver();
     }
 
     void onWatchServiceTimedOutByOs() {
-        bgLastActivityStateBySession.clear();
-        bgStateSeededFromLiveAuth = false;
+        resetBackgroundTrackingState();
         policy.onOsForegroundTimeout();
         notifyWatchUiObserver();
     }
@@ -435,9 +453,41 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
         return (st == null || st.isEmpty()) ? TerminalSessionModel.STATE_IDLE : st;
     }
 
+    static void clearTurnDedupForWorkingSessions(
+            List<TerminalSessionModel> sessions, WatchLifecyclePolicy targetPolicy) {
+        if (sessions == null || targetPolicy == null) {
+            return;
+        }
+        for (int i = 0; i < sessions.size(); i++) {
+            TerminalSessionModel s = sessions.get(i);
+            if (s == null || s.isCachedOfflineSnapshot() || s.sessionId() == null) {
+                continue;
+            }
+            String sid = s.sessionId().trim();
+            if (sid.isEmpty()) {
+                continue;
+            }
+            if (s.running()
+                    && TerminalSessionModel.STATE_WORKING.equals(
+                            effectiveSessionActivityState(s))) {
+                targetPolicy.clearSyntheticStateDedupForSession(sid);
+            }
+        }
+    }
+
     static void seedBackgroundActivityStates(
             List<TerminalSessionModel> sessions, Map<String, String> stateMap) {
+        seedBackgroundActivityStates(sessions, stateMap, null);
+    }
+
+    static void seedBackgroundActivityStates(
+            List<TerminalSessionModel> sessions,
+            Map<String, String> stateMap,
+            Set<String> observedWorkingSessions) {
         stateMap.clear();
+        if (observedWorkingSessions != null) {
+            observedWorkingSessions.clear();
+        }
         if (sessions == null) {
             return;
         }
@@ -447,21 +497,40 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
                     && !s.isCachedOfflineSnapshot()
                     && s.sessionId() != null
                     && !s.sessionId().trim().isEmpty()) {
-                stateMap.put(s.sessionId().trim(), effectiveSessionActivityState(s));
+                String sid = s.sessionId().trim();
+                String eff = effectiveSessionActivityState(s);
+                stateMap.put(sid, eff);
+                if (observedWorkingSessions != null
+                        && s.running()
+                        && TerminalSessionModel.STATE_WORKING.equals(eff)) {
+                    observedWorkingSessions.add(sid);
+                }
             }
         }
     }
 
+    static void reconcileBackgroundStateCatchUp(
+            List<TerminalSessionModel> sessions,
+            Map<String, String> lastStateBySession,
+            WatchLifecyclePolicy targetPolicy,
+            List<String> currentWorkingIds,
+            long nowEpochMs) {
+        reconcileBackgroundStateCatchUp(
+                sessions, lastStateBySession, null, targetPolicy, currentWorkingIds, nowEpochMs);
+    }
+
     /**
-     * ADV1-AND-03B: Synthesizes deterministic fallback {@link WatchLifecyclePolicy.AlertSignal}s
-     * ({@code seq = "state-" + sid + "-" + state}) when a watched session transitions into
-     * {@code NEEDS_INPUT} (from any non-{@code NEEDS_INPUT} state) or {@code WORKING ->
-     * TASK_FINISHED} across a Wi-Fi <-> 5G reconnect gap where no live {@code SESSION_ALERT}
-     * frame could be delivered on the dropped socket.
+     * Synthesizes deterministic fallback {@link WatchLifecyclePolicy.AlertSignal}s
+     * ({@code seq = "state-" + sid + "-" + state}) across a Wi-Fi <-> 5G reconnect gap ONLY when:
+     * (a) notifications are enabled, (b) the app is genuinely backgrounded with FGS running,
+     * (c) the session was previously observed in {@code STATE_WORKING} during the same connected
+     * watch session (never {@code null}/{@code IDLE}/{@code TASK_FINISHED}), and (d) the server
+     * has not already sent a matching alert for that turn.
      */
     static void reconcileBackgroundStateCatchUp(
             List<TerminalSessionModel> sessions,
             Map<String, String> lastStateBySession,
+            Set<String> observedWorkingSessions,
             WatchLifecyclePolicy targetPolicy,
             List<String> currentWorkingIds,
             long nowEpochMs) {
@@ -484,26 +553,41 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
             }
             String curState = effectiveSessionActivityState(s);
             String prevState = lastStateBySession.get(sid);
-            if (prevState == null) {
-                lastStateBySession.put(sid, curState);
-                continue;
-            }
-            if (TerminalSessionModel.STATE_WORKING.equals(curState)) {
+            if (TerminalSessionModel.STATE_WORKING.equals(curState) && s.running()) {
                 targetPolicy.clearSyntheticStateDedupForSession(sid);
                 lastStateBySession.put(sid, curState);
+                if (observedWorkingSessions != null) {
+                    observedWorkingSessions.add(sid);
+                }
                 continue;
             }
+            if (prevState == null) {
+                // First observation of this session in this watch session: seed only, never alert.
+                lastStateBySession.put(sid, curState);
+                if (observedWorkingSessions != null) {
+                    observedWorkingSessions.remove(sid);
+                }
+                continue;
+            }
+            boolean wasObservedWorkingInSession =
+                    TerminalSessionModel.STATE_WORKING.equals(prevState)
+                            && (observedWorkingSessions == null
+                                    || observedWorkingSessions.contains(sid));
             String synthAlertKind = null;
-            if (s.running()
-                    && TerminalSessionModel.STATE_WORKING.equals(prevState)
+            if (wasObservedWorkingInSession
+                    && s.running()
                     && TerminalSessionModel.STATE_NEEDS_INPUT.equals(curState)) {
                 synthAlertKind = "NEEDS_INPUT";
-            } else if (TerminalSessionModel.STATE_WORKING.equals(prevState)
+            } else if (wasObservedWorkingInSession
+                    && s.running()
                     && TerminalSessionModel.STATE_TASK_FINISHED.equals(curState)) {
                 synthAlertKind = "TASK_FINISHED";
             }
             lastStateBySession.put(sid, curState);
-            if (synthAlertKind != null) {
+            if (observedWorkingSessions != null) {
+                observedWorkingSessions.remove(sid);
+            }
+            if (synthAlertKind != null && !targetPolicy.hasServerAlertedTurn(sid, synthAlertKind)) {
                 String seqToken = "state-" + sid + "-" + curState;
                 WatchLifecyclePolicy.AlertSignal fallback =
                         new WatchLifecyclePolicy.AlertSignal(
@@ -568,6 +652,7 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
 
     @Override
     public void stopWatchFgsRemoveStatusOnly() {
+        resetBackgroundTrackingState();
         expireStalePendingFgsStartsIfNeeded(monotonicElapsedMs());
         if (this.pendingFgsStartCount > 0) {
             // ADV1-AND-01: Never invoke stopSelf() or stopService() while AMS fgRequired tokens
@@ -636,11 +721,13 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
         final String notifTitle;
         final String category;
         final int accentColor;
+        final String redactedBody;
         if ("NEEDS_INPUT".equals(alert.alertKind())) {
             channelId = CHANNEL_INPUT_NEEDED;
-            notifTitle = "⚠️ Input Needed: " + conciseTitle;
+            notifTitle = "🟡 Input Needed: " + conciseTitle;
             category = Notification.CATEGORY_MESSAGE;
             accentColor = MainActivity.COLOR_AMBER;
+            redactedBody = "Unlock to respond to terminal prompt";
         } else if ("SESSION_EXITED".equals(alert.alertKind())) {
             channelId = CHANNEL_TASK_FINISHED;
             notifTitle =
@@ -651,11 +738,13 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
             category = Notification.CATEGORY_STATUS;
             accentColor =
                     (alert.exitCode() == 0) ? MainActivity.COLOR_EMERALD : MainActivity.COLOR_AMBER;
+            redactedBody = "Unlock to view terminal session";
         } else {
             channelId = CHANNEL_TASK_FINISHED;
-            notifTitle = "✅ Task Finished: " + conciseTitle;
+            notifTitle = "✅ Turn Done: " + conciseTitle;
             category = Notification.CATEGORY_STATUS;
             accentColor = MainActivity.COLOR_EMERALD;
+            redactedBody = "Unlock to view completed turn";
         }
 
         long eventTimeMs =
@@ -665,7 +754,7 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
                 new Notification.Builder(appContext, channelId)
                         .setSmallIcon(R.drawable.ic_stat_rogterm)
                         .setContentTitle(notifTitle)
-                        .setContentText("Unlock to view terminal prompt & respond")
+                        .setContentText(redactedBody)
                         .setCategory(category)
                         .setColor(accentColor)
                         .setVisibility(Notification.VISIBILITY_PUBLIC)
@@ -927,15 +1016,15 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
         inputCh.enableVibration(true);
         inputCh.setVibrationPattern(new long[] {0L, 180L, 90L, 220L});
         inputCh.enableLights(true);
-        inputCh.setLightColor(MainActivity.COLOR_ELECTRIC_CYAN);
+        inputCh.setLightColor(MainActivity.COLOR_AMBER);
         inputCh.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);
 
         NotificationChannel finishedCh =
                 new NotificationChannel(
                         CHANNEL_TASK_FINISHED,
-                        "Terminal Task Finished",
+                        "Terminal Turn Done",
                         NotificationManager.IMPORTANCE_DEFAULT);
-        finishedCh.setDescription("Alerts when a watched Chaos Term build or terminal task completes");
+        finishedCh.setDescription("Alerts when a watched Chaos Term turn or task completes");
         finishedCh.setShowBadge(true);
         finishedCh.enableVibration(true);
         finishedCh.enableLights(true);
@@ -1027,19 +1116,26 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
 
     @Override
     public void onConnected(String host, int port, List<TerminalSessionModel> sessions) {
+        clearTurnDedupForWorkingSessions(sessions, policy);
         List<String> workingIds = collectWorkingSessionIds();
-        if (!policy.isActivityForegrounded()) {
+        if (policy.isNotificationsEnabled()
+                && !policy.isActivityForegrounded()
+                && policy.isFgsRunning()) {
             if (!bgStateSeededFromLiveAuth) {
-                seedBackgroundActivityStates(sessions, bgLastActivityStateBySession);
+                seedBackgroundActivityStates(
+                        sessions, bgLastActivityStateBySession, bgObservedWorkingSessions);
                 bgStateSeededFromLiveAuth = true;
             } else {
                 reconcileBackgroundStateCatchUp(
                         sessions,
                         bgLastActivityStateBySession,
+                        bgObservedWorkingSessions,
                         policy,
                         workingIds,
                         System.currentTimeMillis());
             }
+        } else {
+            resetBackgroundTrackingState();
         }
         policy.onSessionsStateChanged(workingIds);
         notifyWatchUiObserver();
@@ -1052,19 +1148,26 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
     @Override
     public void onSessionsUpdated(
             List<TerminalSessionModel> sessions, String newlyStartedSessionId) {
+        clearTurnDedupForWorkingSessions(sessions, policy);
         List<String> workingIds = collectWorkingSessionIds();
-        if (!policy.isActivityForegrounded()) {
+        if (policy.isNotificationsEnabled()
+                && !policy.isActivityForegrounded()
+                && policy.isFgsRunning()) {
             if (!bgStateSeededFromLiveAuth && wsClient.isAuthenticated()) {
-                seedBackgroundActivityStates(sessions, bgLastActivityStateBySession);
+                seedBackgroundActivityStates(
+                        sessions, bgLastActivityStateBySession, bgObservedWorkingSessions);
                 bgStateSeededFromLiveAuth = true;
             } else if (bgStateSeededFromLiveAuth) {
                 reconcileBackgroundStateCatchUp(
                         sessions,
                         bgLastActivityStateBySession,
+                        bgObservedWorkingSessions,
                         policy,
                         workingIds,
                         System.currentTimeMillis());
             }
+        } else {
+            resetBackgroundTrackingState();
         }
         policy.onSessionsStateChanged(workingIds);
         notifyWatchUiObserver();
@@ -1126,6 +1229,7 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
                 mappedState = TerminalSessionModel.STATE_TASK_FINISHED;
             }
             bgLastActivityStateBySession.put(sid, mappedState);
+            bgObservedWorkingSessions.remove(sid);
         }
         WatchLifecyclePolicy.AlertSignal sig =
                 new WatchLifecyclePolicy.AlertSignal(
@@ -1147,5 +1251,10 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
         if (ui != null && policy.isActivityForegrounded()) {
             ui.onSessionAlert(alert);
         }
+    }
+
+    @Override
+    public void onUserSentInput(String sessionId) {
+        policy.clearSyntheticStateDedupForSession(sessionId);
     }
 }

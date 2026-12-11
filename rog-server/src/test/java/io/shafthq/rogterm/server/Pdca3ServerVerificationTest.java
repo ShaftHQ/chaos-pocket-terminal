@@ -805,7 +805,9 @@ public final class Pdca3ServerVerificationTest {
             PinnedEcdhE2eeChannel ch = hs.completeWithServerReply(readUnmaskedText(in));
 
             String idToken = signRs256Jwt(oidcKp, "pdca3-kid", SYNTHETIC_CLIENT_ID, SYNTHETIC_SUB, SYNTHETIC_EMAIL);
-            String nonceHex = "0123456789abcdef0123456789abcdef";
+            byte[] nb = new byte[16];
+            new SecureRandom().nextBytes(nb);
+            String nonceHex = LockHashEngine.encodeHexLower(nb);
             long ts = System.currentTimeMillis();
             String devHash = LockHashEngine.deriveHashHex(SYNTHETIC_SALT_HEX, SYNTHETIC_PHONE_SEAL);
             String transcript = "AUTH_HELLO|" + idToken + "|" + devHash + "|" + devHash + "|"

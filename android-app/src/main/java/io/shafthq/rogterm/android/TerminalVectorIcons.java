@@ -11,7 +11,7 @@ import android.graphics.drawable.Drawable;
 
 /**
  * Pure anti-aliased {@link Canvas} vector {@link Path} icons for Chaos Pocket Terminal.
- * Eliminates OEM / Samsung font-glyph variance and optical off-centering on critical terminal
+ * Eliminates OEM Android ROM font-glyph variance and optical off-centering on critical terminal
  * controls (Send action arrow, Backspace toolbar key, and Top-Bar Background Watch Bell).
  */
 public abstract class TerminalVectorIcons extends Drawable {

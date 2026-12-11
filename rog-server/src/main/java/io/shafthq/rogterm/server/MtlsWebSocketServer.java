@@ -80,6 +80,9 @@ public final class MtlsWebSocketServer implements AutoCloseable {
     private final ExecutorService connectionPool;
     private final Set<ClientConnection> authenticatedClients = ConcurrentHashMap.newKeySet();
     private final Set<Socket> openSockets = ConcurrentHashMap.newKeySet();
+    private final Map<String, Long> seenAuthNonces = new ConcurrentHashMap<>();
+    private static final long NONCE_REPLAY_WINDOW_MS = 120_000L;
+    private static final int MAX_TRACKED_AUTH_NONCES = 4096;
     private final PinnedEcdhE2eeChannel.IdentityMaterial serverIdentity;
     private ServerSocket loopbackRelaySocket;
     private Thread relayAcceptThread;
@@ -495,6 +498,22 @@ public final class MtlsWebSocketServer implements AutoCloseable {
                         hello.requestId(), "BAD_TRANSCRIPT_HMAC", "AUTH_HELLO transcript HMAC mismatch"));
                 clientConn.sendCloseDirect(WS_CLOSE_POLICY_VIOLATION, "Bad transcript HMAC");
                 return false;
+            }
+            if (hello.nonceHex() != null && !hello.nonceHex().isBlank()) {
+                long nowMs = System.currentTimeMillis();
+                if (seenAuthNonces.size() >= MAX_TRACKED_AUTH_NONCES) {
+                    seenAuthNonces.entrySet().removeIf(e -> (nowMs - e.getValue()) > NONCE_REPLAY_WINDOW_MS);
+                }
+                Long prev = seenAuthNonces.putIfAbsent(hello.nonceHex().trim(), nowMs);
+                if (prev != null && (nowMs - prev) <= NONCE_REPLAY_WINDOW_MS) {
+                    clientConn.writeFrameDirect(WsEnvelope.authError(
+                            hello.requestId(), "NONCE_REPLAY", "AUTH_HELLO nonce replay detected"));
+                    clientConn.sendCloseDirect(WS_CLOSE_POLICY_VIOLATION, "Nonce replay");
+                    return false;
+                }
+                if (prev != null) {
+                    seenAuthNonces.put(hello.nonceHex().trim(), nowMs);
+                }
             }
         }
 

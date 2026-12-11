@@ -1127,25 +1127,31 @@ public final class PtySessionManager implements AutoCloseable {
             def external_gui_watchdog():
                 if session_kind not in ("desk", "headed"):
                     return
-                saw_external = (session_kind == "desk") or (count_external_clients() > 0)
+                observed_external = (count_external_clients() > 0)
+                zero_streak = 0
                 while not stop_event.wait(0.25):
                     ext = count_external_clients()
                     if ext < 0:
                         break
                     if ext > 0:
-                        saw_external = True
-                    elif saw_external and ext == 0:
-                        try:
-                            subprocess.run(tmux_cmd("pipe-pane", "-t", pane_target), capture_output=True, timeout=0.4)
-                        except Exception:
-                            pass
-                        restore_tmux_exit_options()
-                        try:
-                            subprocess.run(tmux_cmd("kill-session", "-t", tmux_target), capture_output=True, timeout=1.0)
-                        except Exception:
-                            pass
-                        terminate_attach_client()
-                        break
+                        observed_external = True
+                        zero_streak = 0
+                    else:
+                        zero_streak += 1
+                        # Reap immediately once an external desktop client was observed and disconnected;
+                        # for brand-new desk sessions still mid-attach, allow 1.0s (4 ticks) startup grace.
+                        if observed_external or (session_kind == "desk" and zero_streak >= 4):
+                            try:
+                                subprocess.run(tmux_cmd("pipe-pane", "-t", pane_target), capture_output=True, timeout=0.4)
+                            except Exception:
+                                pass
+                            restore_tmux_exit_options()
+                            try:
+                                subprocess.run(tmux_cmd("kill-session", "-t", tmux_target), capture_output=True, timeout=1.0)
+                            except Exception:
+                                pass
+                            terminate_attach_client()
+                            break
 
             def stdin_to_pty():
                 cur_cols, cur_rows = init_pty_cols, init_pty_rows

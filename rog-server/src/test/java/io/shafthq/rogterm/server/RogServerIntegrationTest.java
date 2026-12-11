@@ -60,9 +60,9 @@ public final class RogServerIntegrationTest {
             "9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a0";
     private static final String ROG_WIFI_MAC = "c8:7f:54:2a:91:0b";
     private static final String ROG_MACHINE_ID = "4a90b81e7f2c4d659012ab34cd56ef78";
-    private static final String ROG_PRODUCT_NAME = "ROG Zephyrus G14 GA402XV_GA402XV";
+    private static final String ROG_PRODUCT_NAME = "dev-workstation-linux-01";
     private static final String PHONE_WIFI_MAC = "a4:c3:f0:88:77:66";
-    private static final String PHONE_DEVICE_SEAL = "samsung-s24u-android-id-9876543210fedcba";
+    private static final String PHONE_DEVICE_SEAL = "mobile-client-android-id-9876543210fedcba";
     private static final String OWNER_SUB = "109876543210987654321";
     private static final String OWNER_EMAIL = "Owner.Rog@example.com";
     private static final String OAUTH_CLIENT_ID = "7744112233-rogterm.apps.googleusercontent.com";
@@ -125,7 +125,7 @@ public final class RogServerIntegrationTest {
                 OAUTH_CLIENT_ID, dummySpkiHex, "/server.p12", "secret".toCharArray());
         assertTrue(lockedCfg.lockedBuild() && !lockedCfg.devLoopbackMode(), "Expected strict locked config");
 
-        // Matching ASUS ROG Zephyrus G14 hardware passes even when docker/tailscale virtual NICs exist
+        // Matching workstation hardware passes even when docker/tailscale virtual NICs exist
         RogHardwareGuard matchingGuard = new RogHardwareGuard(lockedCfg, new RogHardwareGuard.HardwareProbe() {
             @Override
             public String osName() {
@@ -156,7 +156,7 @@ public final class RogServerIntegrationTest {
 
             @Override
             public String readBoardName() {
-                return "GA402XV";
+                return "DEV-BOARD-01";
             }
         });
         RogHardwareGuard.FingerprintReport report = matchingGuard.verifyStrictOrAbort();
@@ -352,7 +352,7 @@ public final class RogServerIntegrationTest {
         System.out.println("[TEST 3/4] Verifying real POSIX PTY (isatty, ANSI, stty resize, Ctrl+C, tmux)...");
 
         String isolatedTmuxSocket = "rogterm_it_" + UUID.randomUUID().toString().substring(0, 8);
-        String tmuxSessionName = "g14dev";
+        String tmuxSessionName = "workstationdev";
 
         // Spawn a pre-existing detached tmux session on our isolated socket before starting manager!
         runCheckedCommand(List.of(
@@ -452,7 +452,7 @@ public final class RogServerIntegrationTest {
             // 3D. Real Linux PTY `bash --norc --noprofile -i` readline UP/DOWN wrapped-prompt history test (54 cols)
             verifyRealBashReadlineWrappedPromptHistory(manager);
 
-            // 3E. Desktop (140-col) -> Galaxy S26 Ultra (54-col) live tmux attach + resize + UP/DOWN readline test
+            // 3E. Desktop (140-col) -> Mobile client (54-col) live tmux attach + resize + UP/DOWN readline test
             verifyDesktopToMobileTmuxReadlineHistory(manager, isolatedTmuxSocket);
 
             // Cleanly stop session
@@ -489,14 +489,14 @@ public final class RogServerIntegrationTest {
         });
 
         // Replace login shell with deterministic `bash --norc --noprofile -i` carrying an 86-char colored ROG prompt
-        String visiblePrompt = "mohab@TheMohie-ROG-Zephyrus-G14-GA401QM-GA401QM:/media/mohab/Data/shafthq.github.io2$ ";
+        String visiblePrompt = "dev@workstation-linux-host-node-01-alpha-server:/home/dev/workdir/shafthq.github.io2$ ";
         assertTrue(visiblePrompt.length() == 86, "Expected exact 86-char visible prompt, got " + visiblePrompt.length());
         String launchCleanBash = "exec env TERM=xterm-256color HISTFILE= COLUMNS=54 LINES=28 "
-                + "PS1='\\[\\e[01;32m\\]mohab@TheMohie-ROG-Zephyrus-G14-GA401QM-GA401QM\\[\\e[00m\\]:"
-                + "\\[\\e[01;34m\\]/media/mohab/Data/shafthq.github.io2\\[\\e[00m\\]$ ' "
+                + "PS1='\\[\\e[01;32m\\]dev@workstation-linux-host-node-01-alpha-server\\[\\e[00m\\]:"
+                + "\\[\\e[01;34m\\]/home/dev/workdir/shafthq.github.io2\\[\\e[00m\\]$ ' "
                 + "/bin/bash --norc --noprofile -i\r";
         manager.sendInput(rsid, launchCleanBash.getBytes(StandardCharsets.UTF_8));
-        awaitOutputContains(rawStream, "/media/mohab/Data/shafthq.github.io2", 5000);
+        awaitOutputContains(rawStream, "/home/dev/workdir/shafthq.github.io2", 5000);
         Thread.sleep(120);
 
         // Clear screen inside clean interactive bash and emit 2 historical sentinel lines above the prompt
@@ -574,10 +574,10 @@ public final class RogServerIntegrationTest {
         System.out.println("  -> [3E] Verifying 140-col desktop tmux -> 54-col mobile attach + resize + UP/DOWN...");
         String deskSock = isolatedTmuxSocket + "_desk";
         String deskSessionName = "rogdesk54";
-        String visiblePrompt = "mohab@TheMohie-ROG-Zephyrus-G14-GA401QM-GA401QM:/media/mohab/Data/shafthq.github.io2$ ";
+        String visiblePrompt = "dev@workstation-linux-host-node-01-alpha-server:/home/dev/workdir/shafthq.github.io2$ ";
         String bashInit = "env TERM=xterm-256color HISTFILE= "
-                + "PS1='\\[\\e[01;32m\\]mohab@TheMohie-ROG-Zephyrus-G14-GA401QM-GA401QM\\[\\e[00m\\]:"
-                + "\\[\\e[01;34m\\]/media/mohab/Data/shafthq.github.io2\\[\\e[00m\\]$ ' "
+                + "PS1='\\[\\e[01;32m\\]dev@workstation-linux-host-node-01-alpha-server\\[\\e[00m\\]:"
+                + "\\[\\e[01;34m\\]/home/dev/workdir/shafthq.github.io2\\[\\e[00m\\]$ ' "
                 + "/bin/bash --norc --noprofile -i";
         runCheckedCommand(List.of(
                 "tmux", "-L", deskSock, "new-session", "-d",
@@ -617,7 +617,7 @@ public final class RogServerIntegrationTest {
                 awaitBufferContains(mobileBuf, "TMUX_DESKTOP_HISTORY_GUARD_OK", 5000);
                 Thread.sleep(150);
 
-                // Simulate Galaxy S26 Ultra onConnected -> resizeSession(54, 30)
+                // Simulate mobile client onConnected -> resizeSession(54, 30)
                 int mobileCols = 54;
                 int mobileRows = 30;
                 mobileBuf.resize(mobileCols, mobileRows);
@@ -752,8 +752,8 @@ public final class RogServerIntegrationTest {
         char[] ksPass = "rogterm-test-pass-2026".toCharArray();
 
         try {
-            generatePkcs12Identity(serverKsPath, "rog-server", "CN=rog-g14.local", ksPass);
-            generatePkcs12Identity(clientKsPath, "phone-client", "CN=samsung-phone.local", ksPass);
+            generatePkcs12Identity(serverKsPath, "rog-server", "CN=dev-workstation.local", ksPass);
+            generatePkcs12Identity(clientKsPath, "phone-client", "CN=mobile-client.local", ksPass);
             generatePkcs12Identity(rogueKsPath, "rogue-client", "CN=attacker.local", ksPass);
 
             KeyStore serverKs = loadPkcs12(serverKsPath, ksPass);
@@ -1378,7 +1378,21 @@ public final class RogServerIntegrationTest {
                 .redirectErrorStream(true).start();
         Process extGuiClient2 = new ProcessBuilder("python3", "-u", "-c", attachPy, c3Sock, "rog-desk-213455-5602")
                 .redirectErrorStream(true).start();
-        Thread.sleep(250);
+
+        // Wait deterministically until both simulated desktop clients have registered with tmux
+        // before starting PtySessionManager so the external_gui_watchdog never races startup on slower CI runners.
+        long attachDeadline = System.currentTimeMillis() + 8_000;
+        boolean bothAttached = false;
+        while (System.currentTimeMillis() < attachDeadline) {
+            boolean c1 = hasTmuxAttachedClient(c3Sock, "rog-desk-213412-5501");
+            boolean c2 = hasTmuxAttachedClient(c3Sock, "rog-desk-213455-5602");
+            if (c1 && c2) {
+                bothAttached = true;
+                break;
+            }
+            Thread.sleep(50);
+        }
+        assertTrue(bothAttached, "Both simulated desktop tmux clients must attach before discovery starts");
 
         try (PtySessionManager mgr = new PtySessionManager(true, c3Sock)) {
             SessionSummary headless = mgr.startSession("bg-worker", "/tmp", 90, 28, "/bin/sh", "tmux", Boolean.FALSE);
@@ -1452,5 +1466,16 @@ public final class RogServerIntegrationTest {
             if (extGuiClient2.isAlive()) extGuiClient2.destroyForcibly();
             new ProcessBuilder("tmux", "-L", c3Sock, "kill-server").start().waitFor(2, TimeUnit.SECONDS);
         }
+    }
+
+    private static boolean hasTmuxAttachedClient(String socket, String sessionName) throws Exception {
+        Process proc = new ProcessBuilder("tmux", "-L", socket, "list-clients", "-t", sessionName, "-F", "#{client_tty}")
+                .redirectErrorStream(true).start();
+        String out = new String(proc.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
+        if (!proc.waitFor(2, TimeUnit.SECONDS)) {
+            proc.destroyForcibly();
+            return false;
+        }
+        return proc.exitValue() == 0 && !out.isEmpty();
     }
 }

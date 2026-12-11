@@ -11,7 +11,7 @@ import java.util.Objects;
 import java.util.Properties;
 
 /**
- * Immutable build-locked security configuration for the ROG Zephyrus G14 terminal daemon.
+ * Immutable build-locked security configuration for the workstation terminal daemon.
  *
  * <p>In production builds ({@code lockedBuild == true}), {@code devLoopbackMode} is unconditionally
  * {@code false} and can never be overridden via CLI flags, system properties, environment variables,

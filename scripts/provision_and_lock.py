@@ -761,7 +761,7 @@ def main(argv: list[str] | None = None) -> int:
         if not (1 <= args.port <= 65535):
             raise ValueError(f"Invalid --port {args.port}: expected 1..65535.")
 
-        model_label = str(bundle.get("ROG_MODEL_LABEL", "ASUS ROG Workstation")).strip()
+        model_label = str(bundle.get("ROG_MODEL_LABEL", "Workstation")).strip()
         rog_nic_iface = str(bundle.get("ROG_NIC_INTERFACE", "")).strip()
         oauth_client_id = (
             args.oauth_client_id
@@ -797,7 +797,7 @@ def main(argv: list[str] | None = None) -> int:
         client_leaf = generate_ecdsa_p256_leaf_p12(
             output_p12=staged_client_p12,
             alias=CLIENT_ALIAS,
-            common_name="s26-ultra-pocket-client",
+            common_name="pocket-terminal-client",
             ext_key_usage="clientAuth",
             san_spec=None,
         )

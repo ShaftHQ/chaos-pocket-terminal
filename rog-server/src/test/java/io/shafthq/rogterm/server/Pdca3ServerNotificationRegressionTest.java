@@ -408,7 +408,9 @@ public final class Pdca3ServerNotificationRegressionTest {
             PinnedEcdhE2eeChannel ch = hs.completeWithServerReply(readUnmaskedText(in));
 
             String idToken = signRs256Jwt(oidcKp, "pdca3-f7-kid", CLIENT_ID, SUB, EMAIL);
-            String nonceHex = "0123456789abcdef0123456789abcdef";
+            byte[] nb = new byte[16];
+            new SecureRandom().nextBytes(nb);
+            String nonceHex = LockHashEngine.encodeHexLower(nb);
             long ts = System.currentTimeMillis();
             String devHash = LockHashEngine.deriveHashHex(SALT_HEX, PHONE_SEAL);
             String transcript = "AUTH_HELLO|" + idToken + "|" + devHash + "|" + devHash + "|"

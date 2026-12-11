@@ -1,10 +1,10 @@
 # Security Architecture, STRIDE Threat Model & Compliance Matrix — `rog-pocket-term`
 
 **Audit Standard:** ChaosEngine `security-audit` Governance Specification  
-**Last Audited:** 2026-12-10  
+**Last Audited:** 2026-12-12  
 **Target Posture:** OWASP ASVS v5.0.0 Level 3 (Cryptographic & Auth Controls), OWASP API Security Top 10 (2023), OWASP MASVS v2.1.0 Defense-in-Depth  
 
-`rog-pocket-term` grants authenticated remote pseudo-terminal (`PTY`) access from a single owner-controlled Samsung Galaxy S26 Ultra (`io.shafthq.rogterm.android`) to a single owner-controlled ASUS ROG Zephyrus G14 workstation over a local Wi-Fi network. Because terminal access is equivalent to local user code execution, the system enforces a **Zero-Implicit-Trust, Four-Gate Cryptographic Chain** before spawning or attaching any shell process.
+`rog-pocket-term` (Chaos Pocket Terminal) grants authenticated remote pseudo-terminal (`PTY`) access from a single owner-controlled Android handheld (`io.shafthq.rogterm.android`) to a single owner-controlled Linux or Windows workstation over a local Wi-Fi network or E2EE Internet tunnel. Because terminal access is equivalent to local user code execution, the system enforces a **Zero-Implicit-Trust, Four-Gate Cryptographic Chain** before spawning or attaching any shell process.
 
 ## 1. Four-Gate Admission Architecture
 
@@ -19,8 +19,8 @@ Every inbound connection must clear all four independent security gates sequenti
 
 | STRIDE Category | Concrete Threat Scenario | Attack Vector | Primary & Secondary Mitigations | Residual Risk |
 | :--- | :--- | :--- | :--- | :--- |
-| **S — Spoofing** | Rogue device on shared Wi-Fi PSK sniffs 802.11 headers and clones the Galaxy S26 Ultra Wi-Fi MAC (`macchanger`). | L2 MAC spoofing + ARP poisoning (`CWE-287`, `CWE-290`). | Attacker clears Gate 1 (`L2 ARP MAC Gate`) but deterministically fails Gate 2 (`TLSv1.3` client `CertificateVerify` pinned to `CLIENT_SPKI_SHA256_HEX`) and Gate 3 (`RS256` Google OIDC `id_token` bound to `ALLOWED_GOOGLE_IDENTITY_HASH`). | **Negligible** ($2^{128}$ P-256 ECDLP hardness). |
-| **S — Spoofing** | Evil-Twin AP / ARP MITM attempts to impersonate `rog-server` to intercept keystrokes from Galaxy S26 Ultra. | Active LAN MITM presenting self-signed or public-CA TLS cert (`CWE-295`). | `android-app` ignores system/user CAs on the terminal socket and enforces strict leaf `SPKI Pinning` (`SERVER_SPKI_SHA256_HEX`) over `TLSv1.3` before sending OIDC tokens or keystrokes. | **Negligible**. |
+| **S — Spoofing** | Rogue device on shared Wi-Fi PSK sniffs 802.11 headers and clones the enrolled Android handheld Wi-Fi MAC (`macchanger`). | L2 MAC spoofing + ARP poisoning (`CWE-287`, `CWE-290`). | Attacker clears Gate 1 (`L2 ARP MAC Gate`) but deterministically fails Gate 2 (`TLSv1.3` client `CertificateVerify` pinned to `CLIENT_SPKI_SHA256_HEX`) and Gate 3 (`RS256` Google OIDC `id_token` bound to `ALLOWED_GOOGLE_IDENTITY_HASH`). | **Negligible** ($2^{128}$ P-256 ECDLP hardness). |
+| **S — Spoofing** | Evil-Twin AP / ARP MITM attempts to impersonate `rog-server` to intercept keystrokes from the Android handheld. | Active LAN MITM presenting self-signed or public-CA TLS cert (`CWE-295`). | `android-app` ignores system/user CAs on the terminal socket and enforces strict leaf `SPKI Pinning` (`SERVER_SPKI_SHA256_HEX`) over `TLSv1.3` before sending OIDC tokens or keystrokes. | **Negligible**. |
 | **T — Tampering** | Active LAN attacker modifies or injects shell frames (`rm -rf`, keystroke injection) in transit. | TCP stream injection / packet mangling (`CWE-319`, `CWE-345`). | Exclusive `TLSv1.3` AEAD cipher suites (`TLS_AES_256_GCM_SHA384` / `TLS_AES_128_GCM_SHA256` / `TLS_CHACHA20_POLY1305_SHA256`) authenticate every record with per-record sequence nonces. | **Negligible**. |
 | **T — Tampering** | Forged or alg-confused JWT (`alg: none`, `alg: HS256` signed with public RSA key, or injected `jwk` header) sent to bypass Gate 3. | JOSE header manipulation (`CWE-347`). | Pure-Java verifier hard-enforces `alg == "RS256"`, rejects `jwk`/`jku`/`x5u` headers, resolves `kid` exclusively from HTTPS-fetched Google JWKS (`>= 2048`-bit RSA), and verifies `aud`, `iss`, `exp`, and salted `sub\|email` hash. | **Negligible**. |
 | **R — Repudiation** | Ambiguity over when a PTY session was opened, resumed, resized, or rejected by an admission gate. | Unlogged auth failures or raw PII leakage in audit logs (`CWE-778`, `CWE-532`). | Structured security audit events record UTC ISO-8601 timestamps, gate stage (`GATE_0`..`GATE_3`), session UUID, and truncated 8-hex SPKI prefix while redacting raw MACs, tokens, and keystrokes. | **Low** (local host integrity assumed). |
@@ -70,23 +70,36 @@ Every inbound connection must clear all four independent security gates sequenti
 | MASVS v2.1.0 Control | Requirement | Android Implementation |
 | :--- | :--- | :--- |
 | **`MASVS-STORAGE-1 / 2`** | Secure private storage; prevent sensitive leakage to backups/logs. | `android:allowBackup="false"`, `android:fullBackupContent="false"`; zero terminal scrollback written to flash disk; zero raw secrets in `Logcat`; partitioned `rogterm-lock.properties` excludes `SERVER_KEYSTORE_PASSWORD`. |
-| **`MASVS-CRYPTO-1 / 2`** | Strong industry cryptography and lifecycle management. | Client `ECDSA P-256` keypair (`android-client-mtls.p12`) protected by 256-bit random password and importable into Android Keystore / StrongBox Keymaster on Galaxy S26 Ultra. |
+| **`MASVS-CRYPTO-1 / 2`** | Strong industry cryptography and lifecycle management. | Client `ECDSA P-256` keypair (`android-client-mtls.p12`) protected by 256-bit random password and importable into Android Keystore / StrongBox Keymaster on supported Android handsets. |
 | **`MASVS-AUTH-1 / 2`** | Standards-compliant native mobile authentication. | RFC 8252 Android Custom Tabs OAuth 2.0 + `PKCE S256` (`S256` challenge, 128-bit `state` & `nonce`) bound to Android package `io.shafthq.rogterm.android` + release APK signing `SHA-1`. |
 | **`MASVS-NETWORK-1 / 2`** | Encrypted transport and certificate/public-key pinning bypassing rogue user CAs. | `TLSv1.3` only, `cleartextTrafficPermitted="false"`, custom `X509ExtendedTrustManager` pinning `SERVER_SPKI_SHA256_HEX` directly (immune to user-installed Charles/mitmproxy CA certificates). |
 | **`MASVS-PLATFORM-1`** | Safe IPC, WebView avoidance, and deep-link validation. | Zero embedded `WebView` JS bridges; OAuth redirect activity restricts scheme `com.googleusercontent.apps.<id>` with `android:launchMode="singleTask"` and immediate constant-time `state` verification. |
 | **`MASVS-CODE-4`** | Memory & input boundary validation; supply-chain reproducibility. | Strict frame bounds decoding in `protocol-core`; release APK signed with persistent `RSA-4096` v2/v3 signature scheme and verified in SHA-pinned CI. |
 
-## 4. Secret Hygiene, Key Rotation & Emergency Revocation Runbook
+## 4. Continuous Automated CI/CD Security Verification Pipeline
 
-### 4.1 `.gitignore` Mandatory Exclusions
+Every commit, pull request, and release in `ShaftHQ/chaos-pocket-terminal` is gated by three 40-character SHA-pinned GitHub Actions workflows that cryptographically and statically prove the controls in Sections 1–3:
+
+| Pipeline / Artifact | Workflow | Verified Security Controls |
+| :--- | :--- | :--- |
+| **`SecurityProofVerificationTest` & TestNG Suites** | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Proves live `TLSv1.3` mTLS leaf SPKI pinning and rogue-certificate rejection, active `TLSv1.2` downgrade rejection, Google OIDC `RS256` + nonce replay protection, single-bit hardware-lock tamper aborts, `PBKDF2-600k` KDF derivation, hook signal path/symlink hardening, and paste-jacking escape sanitization. |
+| **Python ↔ Java Provisioning Parity (`scripts/test_provisioning_parity.py`)** | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Verifies byte-for-byte PBKDF2-HMAC-SHA256 parity, RFC 5280 SPKI DER hashing, zero-PII lock bundle redaction, and live cross-runtime `TLSv1.3` mTLS handshakes. |
+| **Zero-AAR Android API 35 Build & Secret-Leak Hygiene** | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Compiles `android-app` with `javac --release 17 -Xlint:all,-serial -Werror` and blocks any tracked `.p12`, `.jks`, `.keystore`, `rogterm-lock.properties`, or personal hardware/PII identifiers. |
+| **CodeQL SAST** | [`.github/workflows/security-audit.yml`](.github/workflows/security-audit.yml) | Runs GitHub CodeQL static analysis across Java, Python, and GitHub Actions workflows on every PR, push to `main`, and weekly schedule. |
+| **Trivy CVE & Misconfiguration Scan** | [`.github/workflows/security-audit.yml`](.github/workflows/security-audit.yml) | Scans Maven dependencies, scripts, and repository manifests for HIGH/CRITICAL CVEs and IaC/workflow misconfigurations. |
+| **CycloneDX SBOM & SLSA Provenance** | [`.github/workflows/security-audit.yml`](.github/workflows/security-audit.yml), [`.github/workflows/release.yml`](.github/workflows/release.yml) | Generates machine-readable CycloneDX Software Bill of Materials (SBOM) and cryptographically verifiable SLSA build provenance attestations (`SHA256SUMS.txt` + attestation bundles) for every published unsealed release artifact. |
+
+## 5. Secret Hygiene, Key Rotation & Emergency Revocation Runbook
+
+### 5.1 `.gitignore` Mandatory Exclusions
 The following paths contain per-installation cryptographic material and **must never** be committed to version control (enforced automatically by `.github/workflows/ci.yml`):
 - `.rogterm-secrets/`
 - `**/rogterm-lock.properties`
 - `**/*.p12` / `**/*.jks` / `**/*.keystore`
 - `lock-bundle*.json`
 
-### 4.2 Routine mTLS Key Rotation & Emergency Phone Revocation
-If the Galaxy S26 Ultra is lost, serviced, or its Wi-Fi SSID MAC changes:
+### 5.2 Routine mTLS Key Rotation & Emergency Phone Revocation
+If the enrolled Android handheld is lost, serviced, or its Wi-Fi SSID MAC changes:
 1. **Immediate Revocation (< 5 seconds):** Stop `rog-server` or delete `rog-server/src/main/resources/rogterm-lock.properties`. Without valid sealed properties, `rog-server` fails closed on startup.
 2. **Cryptographic Re-Keying (< 30 seconds):**
    ```bash
@@ -95,7 +108,7 @@ If the Galaxy S26 Ultra is lost, serviced, or its Wi-Fi SSID MAC changes:
    ```
    This mints a brand-new `INSTALLATION_SALT_HEX`, fresh `ECDSA P-256` server and client keypairs with new SPKI SHA-256 pins (instantly invalidating any previously issued APK's `android-client-mtls.p12`), while preserving `.rogterm-secrets/android-release-signing.p12` so your Google Cloud Console Android OAuth Client ID (`SHA-1`) continues working without reconfiguration. Pass `--rotate-apk-keystore` only if the workstation's `.rogterm-secrets/` directory itself is suspected of compromise.
 
-## 5. Vulnerability Disclosure Policy
+## 6. Vulnerability Disclosure Policy
 
 If you discover a cryptographic, framing, authentication, or command-isolation vulnerability in `rog-pocket-term`:
 1. **Do not** open a public GitHub Issue containing exploit payloads or live hardware bundle data.

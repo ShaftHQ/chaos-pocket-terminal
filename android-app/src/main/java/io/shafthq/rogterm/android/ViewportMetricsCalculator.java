@@ -6,7 +6,7 @@ import android.text.TextPaint;
 
 /**
  * Exact monospace cell-advance & {@code solveExactFitSp} calculator locked strictly to fixed-pitch
- * {@link Typeface#MONOSPACE} (immune to Samsung One UI {@code Typeface.create(MONOSPACE, BOLD)}
+ * {@link Typeface#MONOSPACE} (immune to OEM Android ROMs {@code Typeface.create(MONOSPACE, BOLD)}
  * proportional sans-serif fallback that overestimated capital 'M' width by 1.33x).
  */
 public final class ViewportMetricsCalculator {

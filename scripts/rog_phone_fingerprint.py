@@ -2,7 +2,7 @@
 """
 rog_phone_fingerprint.py — Hardware-Lock & LAN Neighbor Discovery CLI for rog-pocket-term.
 
-Runs read-only on ASUS ROG Zephyrus G14 (Linux Mint / Ubuntu / Fedora or Windows 11)
+Runs read-only on Linux / Windows 11 workstations (Linux Mint / Ubuntu / Fedora or Windows 11)
 using Python 3.10+ standard library only (zero external pip dependencies).
 
 Collects local hardware identity anchors and reachable LAN neighbor MAC metadata,
@@ -63,10 +63,10 @@ VIRTUAL_IFACE_PREFIXES = (
     "cni",
 )
 
-# Representative Samsung Electronics IEEE OUI prefixes for factory ("Phone MAC") identification.
-# Note: Android 10-16 / One UI 7-8 defaults to per-SSID Randomized MACs (locally administered bit set),
+# Representative mobile vendor IEEE OUI prefixes for factory ("Phone MAC") identification.
+# Note: Android 10-16 defaults to per-SSID Randomized MACs (locally administered bit set),
 # which are also detected and highlighted below.
-SAMSUNG_OUI_PREFIXES: frozenset[str] = frozenset(
+MOBILE_VENDOR_OUI_PREFIXES: frozenset[str] = frozenset(
     {
         "08:21:ef",
         "10:30:47",
@@ -163,7 +163,7 @@ def normalize_mac(raw_mac: str, label: str = "MAC address") -> str:
     if normalized == ANDROID_SANDBOX_PLACEHOLDER_MAC:
         raise ValueError(
             f"Rejected {label} {normalized!r}: Android 10-16 returns 02:00:00:00:00:00 to unprivileged apps. "
-            "Read the real Wi-Fi MAC on your Galaxy S26 Ultra under Settings -> Connections -> Wi-Fi -> "
+            "Read the real Wi-Fi MAC on your Android device under Settings -> Connections -> Wi-Fi -> "
             "<Current SSID Gear> -> View more -> MAC address (or let ARP discovery detect it on LAN)."
         )
     first_octet = int(octets[0], 16)
@@ -180,12 +180,12 @@ def is_locally_administered_mac(mac: str) -> bool:
 
 
 def classify_neighbor_mac(mac: str) -> tuple[str, int]:
-    """Return (vendor_hint, candidate_score) for sorting mobile/Samsung candidates."""
+    """Return (vendor_hint, candidate_score) for sorting mobile/handheld candidates."""
     prefix = mac[:8]
-    if prefix in SAMSUNG_OUI_PREFIXES:
-        return ("Samsung Electronics OUI (Phone MAC mode)", 100)
+    if prefix in MOBILE_VENDOR_OUI_PREFIXES:
+        return ("Mobile Vendor OUI (Device MAC mode)", 100)
     if is_locally_administered_mac(mac):
-        return ("Mobile Private/Randomized MAC (Android/One UI per-SSID)", 80)
+        return ("Mobile Private/Randomized MAC (Android per-SSID)", 80)
     return ("Standard OUI LAN Peer", 30)
 
 
@@ -660,7 +660,7 @@ def _render_neighbors_table(neighbors: list[NeighborEntry]) -> None:
     if not neighbors:
         print("  (No active ARP/neighbor entries found on the active LAN interface.)", file=sys.stderr)
         print(
-            "  Tip: Unlock your Galaxy S26 Ultra on the same Wi-Fi and pass --phone-ip <PHONE_LAN_IP> "
+            "  Tip: Unlock your Android device on the same Wi-Fi and pass --phone-ip <PHONE_LAN_IP> "
             "or --phone-mac <AA:BB:CC:DD:EE:FF>.",
             file=sys.stderr,
         )
@@ -678,7 +678,7 @@ def _render_neighbors_table(neighbors: list[NeighborEntry]) -> None:
             file=sys.stderr,
         )
     print(
-        "  (* = Highlighted Samsung OUI or Android/One UI per-SSID mobile candidate)\n",
+        "  (* = Highlighted mobile vendor OUI or Android per-SSID mobile candidate)\n",
         file=sys.stderr,
     )
 
@@ -689,7 +689,7 @@ def resolve_phone_mac(
     neighbors: list[NeighborEntry],
     non_interactive: bool,
 ) -> str:
-    """Resolve and normalize the authorized Galaxy S26 Ultra Wi-Fi MAC address."""
+    """Resolve and normalize the authorized Android device Wi-Fi MAC address."""
     if phone_mac_arg:
         return normalize_mac(phone_mac_arg, "Phone Wi-Fi MAC")
 
@@ -704,8 +704,8 @@ def resolve_phone_mac(
                 return entry.mac
         raise RuntimeError(
             f"Could not resolve MAC for --phone-ip {target_ip} in /proc/net/arp or `ip neigh show`. "
-            "Verify your Galaxy S26 Ultra is awake on the same Wi-Fi subnet (AP client isolation disabled), "
-            "or pass --phone-mac directly from Samsung Wi-Fi settings."
+            "Verify your Android device is awake on the same Wi-Fi subnet (AP client isolation disabled), "
+            "or pass --phone-mac directly from Android Wi-Fi settings."
         )
 
     _render_neighbors_table(neighbors)
@@ -713,14 +713,14 @@ def resolve_phone_mac(
     if non_interactive or not sys.stdin.isatty():
         raise RuntimeError(
             "No --phone-mac or --phone-ip supplied in non-interactive mode. "
-            "Re-run with `--phone-ip <S26_ULTRA_IP>` or `--phone-mac <AA:BB:CC:DD:EE:FF>`."
+            "Re-run with `--phone-ip <PHONE_LAN_IP>` or `--phone-mac <AA:BB:CC:DD:EE:FF>`."
         )
 
     prompt = (
-        "Select your Galaxy S26 Ultra neighbor number [1-"
+        "Select your Android device neighbor number [1-"
         f"{len(neighbors)}] or paste its Wi-Fi MAC (aa:bb:cc:dd:ee:ff): "
         if neighbors
-        else "Paste your Galaxy S26 Ultra Wi-Fi MAC (aa:bb:cc:dd:ee:ff): "
+        else "Paste your Android device Wi-Fi MAC (aa:bb:cc:dd:ee:ff): "
     )
     sys.stderr.write(prompt)
     sys.stderr.flush()
@@ -742,7 +742,7 @@ def resolve_phone_device_anchor(
     """
     Return (secret_payload_for_hash, redacted_binding_mode_label).
     Priority: --phone-serial > --phone-seal > --android-id > normalized phone_mac fallback.
-    Matches PhoneDeviceGuard.provisionPhoneSealToken() uppercase normalization on Samsung Knox StrongBox.
+    Matches PhoneDeviceGuard.provisionPhoneSealToken() uppercase normalization on Android Hardware Keystore / StrongBox.
     """
     provided = sum(1 for x in (phone_serial, phone_seal, android_id) if x)
     if provided > 1:
@@ -867,10 +867,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "and MAC addresses never leave your ROG workstation."
         )
     )
-    parser.add_argument("--phone-ip", help="Galaxy S26 Ultra IPv4 LAN address (resolves MAC via kernel ARP).")
-    parser.add_argument("--phone-mac", help="Galaxy S26 Ultra Wi-Fi MAC address (aa:bb:cc:dd:ee:ff).")
+    parser.add_argument("--phone-ip", help="Android device IPv4 LAN address (resolves MAC via kernel ARP).")
+    parser.add_argument("--phone-mac", help="Android device Wi-Fi MAC address (aa:bb:cc:dd:ee:ff).")
     parser.add_argument("--android-id", help="Optional 16-hex-char Android Settings.Secure.ANDROID_ID.")
-    parser.add_argument("--phone-serial", help="Device serial number from Samsung Settings -> About phone -> Status information (normalized uppercase; never emitted in plaintext).")
+    parser.add_argument("--phone-serial", help="Device serial number from Android Settings -> About phone -> Status information (normalized uppercase; never emitted in plaintext).")
     parser.add_argument("--internet-endpoint", default="", help="Optional default Internet WSS tunnel URL (wss://...) or WAN/Tailscale host for remote 5G access.")
     parser.add_argument("--phone-seal", help="Optional high-entropy phone application seal secret.")
     parser.add_argument(
@@ -899,7 +899,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--list-neighbors",
         action="store_true",
-        help="List active reachable LAN neighbors (highlighting Samsung/mobile candidates) and exit.",
+        help="List active reachable LAN neighbors (highlighting mobile/Android candidates) and exit.",
     )
     parser.add_argument(
         "--non-interactive",
@@ -943,8 +943,8 @@ def main(argv: list[str] | None = None) -> int:
 
         if is_locally_administered_mac(phone_mac):
             print(
-                "[rog-phone-fingerprint] Note: Selected phone MAC uses Android/One UI per-SSID Randomized MAC "
-                "(locally administered bit set). One UI keeps this MAC stable for this SSID unless you tap "
+                "[rog-phone-fingerprint] Note: Selected phone MAC uses Android per-SSID Randomized MAC "
+                "(locally administered bit set). Android keeps this MAC stable for this SSID unless you tap "
                 "'Forget network'. For permanent factory hardware MAC binding across router resets, set "
                 "Wi-Fi -> <SSID Gear> -> View more -> MAC address type -> 'Phone MAC' before sealing.",
                 file=sys.stderr,

@@ -16,12 +16,12 @@ public final class AndroidLockConfig {
 
     public static final String INSTALLATION_SALT_HEX =
             "9f4c8e21a7d34b60c5e1827394a5b6c7d8e9f0a1b2c3d4e5f60718293a4b5c6d";
-    public static final String EXPECTED_SAMSUNG_MODEL_HASH = "";
+    public static final String EXPECTED_DEVICE_MODEL_HASH = "";
     public static final String EXPECTED_PHONE_SEAL_HASH = "";
     public static final String EXPECTED_ANDROID_ID_HASH = "";
     public static final String ALLOWED_GOOGLE_EMAIL_HASH = "";
     public static final String GOOGLE_OAUTH_CLIENT_ID =
-            "rogterm-s26ultra-client.apps.googleusercontent.com";
+            "chaos-pocket-terminal-client.apps.googleusercontent.com";
     public static final String GOOGLE_REDIRECT_SCHEME = "io.shafthq.rogterm.android";
     public static final String PINNED_ROG_SPKI_SHA256_HEX =
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -32,7 +32,7 @@ public final class AndroidLockConfig {
     public static final boolean LOCKED_PRODUCTION_BUILD = false;
 
     private final String installationSaltHex;
-    private final String expectedSamsungModelHash;
+    private final String expectedDeviceModelHash;
     private final String expectedPhoneSealHash;
     private final String expectedAndroidIdHash;
     private final String allowedGoogleEmailHash;
@@ -50,7 +50,7 @@ public final class AndroidLockConfig {
 
     private AndroidLockConfig(
             String installationSaltHex,
-            String expectedSamsungModelHash,
+            String expectedDeviceModelHash,
             String expectedPhoneSealHash,
             String expectedAndroidIdHash,
             String allowedGoogleEmailHash,
@@ -66,7 +66,7 @@ public final class AndroidLockConfig {
             String clientKeystorePassword,
             boolean lockedProductionBuild) {
         this.installationSaltHex = installationSaltHex;
-        this.expectedSamsungModelHash = expectedSamsungModelHash;
+        this.expectedDeviceModelHash = expectedDeviceModelHash;
         this.expectedPhoneSealHash = expectedPhoneSealHash;
         this.expectedAndroidIdHash = expectedAndroidIdHash;
         this.allowedGoogleEmailHash = allowedGoogleEmailHash;
@@ -117,7 +117,7 @@ public final class AndroidLockConfig {
 
         return new AndroidLockConfig(
                 pick(props, "INSTALLATION_SALT_HEX", "INSTALLATION_SALT_HEX", INSTALLATION_SALT_HEX),
-                pick(props, "EXPECTED_SAMSUNG_MODEL_HASH", "EXPECTED_SAMSUNG_MODEL_HASH", EXPECTED_SAMSUNG_MODEL_HASH),
+                pick(props, "EXPECTED_DEVICE_MODEL_HASH", "EXPECTED_DEVICE_MODEL_HASH", EXPECTED_DEVICE_MODEL_HASH),
                 pick(props, "EXPECTED_PHONE_SEAL_HASH", "ALLOWED_PHONE_DEVICE_HASH", EXPECTED_PHONE_SEAL_HASH),
                 pick(props, "EXPECTED_ANDROID_ID_HASH", "EXPECTED_ANDROID_ID_HASH", EXPECTED_ANDROID_ID_HASH),
                 pick(props, "ALLOWED_GOOGLE_EMAIL_HASH", "ALLOWED_GOOGLE_IDENTITY_HASH", ALLOWED_GOOGLE_EMAIL_HASH),
@@ -138,7 +138,8 @@ public final class AndroidLockConfig {
         String suffix = ".apps.googleusercontent.com";
         if (oauthClientId != null && oauthClientId.endsWith(suffix)
                 && !oauthClientId.startsWith("rogterm-")
-                && !oauthClientId.startsWith("unsealed-")) {
+                && !oauthClientId.startsWith("unsealed-")
+                && !oauthClientId.startsWith("chaos-pocket-terminal-")) {
             String prefix = oauthClientId.substring(0, oauthClientId.length() - suffix.length());
             if (!prefix.isEmpty()) {
                 return "com.googleusercontent.apps." + prefix;
@@ -150,7 +151,7 @@ public final class AndroidLockConfig {
     public static AndroidLockConfig compileTimeDefaults() {
         return new AndroidLockConfig(
                 INSTALLATION_SALT_HEX,
-                EXPECTED_SAMSUNG_MODEL_HASH,
+                EXPECTED_DEVICE_MODEL_HASH,
                 EXPECTED_PHONE_SEAL_HASH,
                 EXPECTED_ANDROID_ID_HASH,
                 ALLOWED_GOOGLE_EMAIL_HASH,
@@ -180,7 +181,7 @@ public final class AndroidLockConfig {
     }
 
     public String installationSaltHex() { return installationSaltHex; }
-    public String expectedSamsungModelHash() { return expectedSamsungModelHash; }
+    public String expectedDeviceModelHash() { return expectedDeviceModelHash; }
     public String expectedPhoneSealHash() { return expectedPhoneSealHash; }
     public String expectedAndroidIdHash() { return expectedAndroidIdHash; }
     public String allowedGoogleEmailHash() { return allowedGoogleEmailHash; }

@@ -186,7 +186,7 @@ Instead of a single `ALLOWED_PHONE_*` scalar, `devices.json` (`0600`) stores an 
 ### CLI Management Commands
 - `rog-term devices list` — Print paired device IDs, labels, SPKI prefixes, last-seen timestamps, and revocation status.
 - `rog-term devices revoke <device_id>` — Mark a device revoked and immediately terminate any active WebSocket/mTLS sockets bound to its SPKI digest.
-- `rog-term devices update <device_id> --phone-mac <MAC>` — Re-hash a device's home Wi-Fi MAC without regenerating its mTLS keypair (useful after router replacement or One UI SSID reset).
+- `rog-term devices update <device_id> --phone-mac <MAC>` — Re-hash a device's home Wi-Fi MAC without regenerating its mTLS keypair (useful after router replacement or Android Wi-Fi SSID reset).
 
 ---
 

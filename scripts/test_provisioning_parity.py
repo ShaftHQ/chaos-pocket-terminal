@@ -3,7 +3,7 @@
 test_provisioning_parity.py — Automated Cryptographic Parity & mTLS Integration Test Suite.
 
 Verifies:
-  1. MAC normalization, Android 02:00:00:00:00:00 placeholder rejection, LAA/Samsung classification,
+  1. MAC normalization, Android 02:00:00:00:00:00 placeholder rejection, LAA/mobile vendor OUI classification,
      and Linux `/proc/net/arp` + `ip neigh show` neighbor parsing.
   2. Strict zero-raw-PII guarantee in `rog_phone_fingerprint.py` output bundle.
   3. 100% byte-for-byte parity between Python `pbkdf2_hmac('sha256', ..., 210_000)` and
@@ -289,9 +289,9 @@ class ProvisioningParityTests(unittest.TestCase):
                 rpf.normalize_mac(bad_mac)
 
         self.assertFalse(rpf.is_locally_administered_mac("24:fc:e5:11:22:33"))
-        hint_samsung, score_samsung = rpf.classify_neighbor_mac("24:fc:e5:11:22:33")
-        self.assertIn("Samsung", hint_samsung)
-        self.assertEqual(score_samsung, 100)
+        hint_mobile, score_mobile = rpf.classify_neighbor_mac("24:fc:e5:11:22:33")
+        self.assertIn("Mobile Vendor OUI", hint_mobile)
+        self.assertEqual(score_mobile, 100)
 
         self.assertTrue(rpf.is_locally_administered_mac("da:a1:19:44:55:66"))
         hint_laa, score_laa = rpf.classify_neighbor_mac("da:a1:19:44:55:66")
@@ -329,10 +329,10 @@ class ProvisioningParityTests(unittest.TestCase):
 
         raw_rog_mac = "a8:5e:45:aa:bb:cc"
         raw_machine_id = "9f8e7d6c5b4a39281706f5e4d3c2b1a0"
-        raw_product_name = "ROG Zephyrus G14 GA403UI_GA403UI"
-        raw_board_name = "GA403UI"
+        raw_product_name = "Workstation Pro 14 WS403"
+        raw_board_name = "WS403"
         raw_phone_mac = "24:fc:e5:77:88:99"
-        raw_phone_seal = "s26-ultra-strongbox-seal-99887766"
+        raw_phone_seal = "android-strongbox-seal-99887766"
         raw_google_sub = "100000000000000000000"
         raw_google_email = "Owner@example.com"
         oauth_client_id = "987654321098-abcdef1234567890.apps.googleusercontent.com"

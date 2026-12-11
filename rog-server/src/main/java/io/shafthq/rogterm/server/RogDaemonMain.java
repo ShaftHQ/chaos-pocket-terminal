@@ -166,7 +166,7 @@ public final class RogDaemonMain {
             CliOptions options,
             PrintStream out,
             PrintStream err) throws IOException, GeneralSecurityException, InterruptedException {
-        // 1. Enforce ROG Zephyrus G14 hardware lock BEFORE touching keystores or sockets!
+        // 1. Enforce workstation hardware lock BEFORE touching keystores or sockets!
         hardwareGuard.verifyOrAbort();
 
         // 2. Load server PKCS12 keystore & initialize TLS 1.3 SPKI-pinned mTLS context + E2EE static identity

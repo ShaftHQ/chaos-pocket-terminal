@@ -98,7 +98,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
 
 /**
- * Primary Chaos Pocket Terminal Android activity optimized for Samsung Galaxy S26 Ultra (API 29-35).
+ * Primary Chaos Pocket Terminal Android activity optimized for high-DPI Android devices (API 29-35).
  * Implements deterministic Auto-Fit vs Mobile-PTY font/geometry arbitration, TeamViewer-inspired
  * Two-Zone Chained Modifier Remote Key Dock with 4-stage soft-IME chord interception, pixel-exact
  * {@link BottomLockStateMachine} scroll pinning, and Quantum Dark smart-token context sheet.
@@ -648,7 +648,7 @@ public final class MainActivity extends Activity
                 refreshActiveSessionViewport(true, true);
                 applyPendingDeepLinkIfAvailable();
             } else {
-                loadingHandshakeEndpointText.setText("Verifying Samsung Hardware Keystore...");
+                loadingHandshakeEndpointText.setText("Verifying Android Hardware Keystore...");
                 transitionToState(UiState.LOADING);
                 if (!wsClient.snapshotSessions().isEmpty()) {
                     refreshActiveSessionViewport(true, true);
@@ -1215,7 +1215,7 @@ public final class MainActivity extends Activity
 
         unauthKeystoreBadge.setText(
                 integrity.strongBoxBacked()
-                        ? "🔒 Galaxy S26 Ultra StrongBox AES-256-GCM Active"
+                        ? "🔒 Android StrongBox AES-256-GCM Active"
                         : "🔒 Hardware TEE Keystore AES-256-GCM Active");
         unauthDiagCodeView.setText(integrity.diagnosticCode() + "  (" + Build.MODEL + ")");
 
@@ -5193,7 +5193,7 @@ public final class MainActivity extends Activity
             inputModeToggleChip.setContentDescription(
                     "Input mode: Live Raw terminal streaming. Tap to switch to buffered Line mode");
 
-            // One UI 7 / API 35 compliant live IME target: alpha=0.02f (NOT 0f!), 2dp x 2dp, no TalkBack trap
+            // Android API 35 / OEM ROM compliant live IME target: alpha=0.02f (NOT 0f!), 2dp x 2dp, no TalkBack trap
             int rawPx = Math.max(2, dp(2));
             commandEditText.setVisibility(View.VISIBLE);
             commandEditText.setAlpha(0.02f);
@@ -6515,7 +6515,7 @@ public final class MainActivity extends Activity
         addContextSheetActionRow(
                 rowsBox,
                 "⚙  Notification Sound & Vibration Settings",
-                "Configure One UI 7 channels for Input Needed & Task Finished",
+                "Configure Android notification channels for Input Needed & Task Finished",
                 () -> {
                     sheet.dismiss();
                     openSystemAppNotificationSettings();
@@ -7819,9 +7819,9 @@ public final class MainActivity extends Activity
 
         AlertDialog dialog =
                 newThemedAlertDialogBuilder()
-                        .setTitle("Activate Knox Hardware Seal")
+                        .setTitle("Activate Hardware Keystore Seal")
                         .setMessage(
-                                "Enter your enrolled Samsung device serial number once to seal this APK"
+                                "Enter your enrolled Android device serial number once to seal this APK"
                                         + " inside the hardware StrongBox Keystore.")
                         .setView(box)
                         .setPositiveButton("Verify & Seal", (d, w) -> {

@@ -15,6 +15,7 @@
 
 <p align="center">
   <a href="https://github.com/ShaftHQ/chaos-pocket-terminal/actions/workflows/ci.yml"><img src="https://github.com/ShaftHQ/chaos-pocket-terminal/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/ShaftHQ/chaos-pocket-terminal/actions/workflows/security-audit.yml"><img src="https://github.com/ShaftHQ/chaos-pocket-terminal/actions/workflows/security-audit.yml/badge.svg" alt="Chaos Pocket Terminal Security Audit & CodeQL"></a>
   <a href="https://github.com/ShaftHQ/chaos-pocket-terminal/actions/workflows/release.yml"><img src="https://github.com/ShaftHQ/chaos-pocket-terminal/actions/workflows/release.yml/badge.svg" alt="Release"></a>
   <a href="docs/brand/symbol-primary.svg"><img src="https://img.shields.io/badge/brand-Quantum%20Mandate-FF3B4D.svg" alt="Brand: Quantum Mandate"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
@@ -64,6 +65,21 @@ Chaos Pocket Terminal enforces a **Four-Layer Fail-Closed Defense-in-Depth Pyram
 - **24-Bit TrueColor Virtual Scrollback Engine:** Pure-Java VT100/ECMA-48 engine (`AnsiTerminalBuffer`, 20,000-line ring buffer, `DECSTBM` sticky-HUD, `?2026h/?2026l` synchronized frames, `?1049h/?1049l` alternate screen, and `< 1ms` two-phase reflow).
 - **Zero-AAR Native Android Client:** Vertical session tab rail, TeamViewer-style chained 3-state `Ctrl`/`Alt`/`Shift` modifiers, `⏎ Line` and `⚡ Raw` modes, `Fn •••` 23-key tray, and hardware-accelerated Canvas rendering with zero third-party AAR dependencies.
 
+### Verifiable Security Proof Matrix
+
+Every security guarantee in Chaos Pocket Terminal is continuously verified by automated CI gates on every commit and release:
+
+| Security Claim | Cryptographic / Hardening Mechanism | Automated CI Proof Gate |
+| :--- | :--- | :--- |
+| **Zero-Trust mTLS 1.3 + SPKI Pinning** | Zero-CA single-leaf `ECDSA P-256` (`CA:FALSE`) mutual authentication with constant-time `SHA-256(SPKI)` pinning and rogue-cert rejection. | [`ci.yml`](.github/workflows/ci.yml) (`SecurityProofVerificationTest`, `test_provisioning_parity.py`) |
+| **TLS 1.2 Downgrade Rejection** | Exclusive `TLSv1.3` AEAD cipher enforcement (`setEnabledProtocols({"TLSv1.3"})`); active `TLSv1.2` downgrade handshakes abort fail-closed. | [`ci.yml`](.github/workflows/ci.yml) (`SecurityProofVerificationTest`) |
+| **Google OIDC RS256 + Nonce Replay Protection** | Pure-Java `RS256` JWKS verification (`>= 2048`-bit RSA), `alg:none`/embedded-JWK rejection, `±60s` clock window, and single-use nonce anti-replay cache. | [`ci.yml`](.github/workflows/ci.yml) (`SecurityProofVerificationTest`, `RogServerIntegrationTest`) |
+| **Hardware-Lock Single-Bit Tamper Abort** | Constant-time (`MessageDigest.isEqual`) workstation hardware seal and Android device seal checks; any 1-bit hash flip aborts fail-closed (`EX_CONFIG`). | [`ci.yml`](.github/workflows/ci.yml) (`SecurityProofVerificationTest`, `ProtocolCoreVerificationTest`) |
+| **PBKDF2-600k KDF** | High-iteration `PBKDF2-HMAC-SHA256` key derivation (`600,000` OWASP-recommended rounds with backward-compatible verification) + 256-bit CSPRNG salt. | [`ci.yml`](.github/workflows/ci.yml) (`SecurityProofVerificationTest`, `test_provisioning_parity.py`) |
+| **Hook Signal Path / Symlink Hardening** | Canonicalized private signal directory validation rejecting path traversal (`..`), symlinks, and world-writable targets before consuming hook events. | [`ci.yml`](.github/workflows/ci.yml) (`SecurityProofVerificationTest`, `Pdca3ServerVerificationTest`) |
+| **Paste-Jacking Sanitization** | Bracketed-paste (`ESC[200~` / `ESC[201~`) and control-sequence neutralization stripping dangerous terminal escape/newline injection payloads on paste. | [`ci.yml`](.github/workflows/ci.yml) (`SecurityProofVerificationTest`, `TerminalUiCoreVerificationTest`) |
+| **CodeQL SAST + Trivy CVE + CycloneDX SBOM + SLSA Provenance** | Continuous Java/Python/Actions CodeQL SAST, Trivy filesystem & dependency CVE scanning, CycloneDX SBOM generation, and SLSA build provenance attestations. | [`security-audit.yml`](.github/workflows/security-audit.yml) & [`release.yml`](.github/workflows/release.yml) |
+
 ## Manual Pairing & Setup
 
 Prefer to run the steps yourself instead of using the agentic setup prompt? All personal identifiers, hardware anchors, and private keystores stay strictly on your local machine (gitignored under `.rogterm-secrets/` and `lock-bundle.json`) and are **never** committed to Git.
@@ -91,7 +107,7 @@ python3 scripts/rog_phone_fingerprint.py \
   --json-out lock-bundle.json
 ```
 
-*Tip:* On Android 10+ / One UI, set your home Wi-Fi network to **Phone MAC** (*Settings -> Connections -> Wi-Fi -> [SSID Gear] -> View more -> MAC address type*) so your home LAN fast-path MAC stays stable across reconnects.
+*Tip:* On Android 10+, set your home Wi-Fi network to **Phone MAC** / **Use device MAC** (*Settings -> Connections -> Wi-Fi -> [SSID Gear] -> View more -> MAC address type*) so your home LAN fast-path MAC stays stable across reconnects.
 
 ### 3. Generate mTLS Keystores, Cross-Pin SPKI Digests & Seal Binaries
 
@@ -152,10 +168,11 @@ For the upcoming runtime-configurable `pairing.yaml` loader, interactive QR/PAKE
 
 ## CI/CD & GitHub Releases
 
-`ShaftHQ/chaos-pocket-terminal` ships two hardened GitHub Actions workflows with 40-character commit-SHA action pinning and zero-PII enforcement:
+`ShaftHQ/chaos-pocket-terminal` ships three hardened GitHub Actions workflows with 40-character commit-SHA action pinning and zero-PII enforcement:
 
-- **Continuous Integration (`.github/workflows/ci.yml`):** Enforces 40-char Action SHA pinning and zero-PII/secret-leak hygiene on tracked files, runs `scripts/test_provisioning_parity.py`, executes `mvn -B clean test package` on Java 17, compiles and verifies the Android API 35 APK without private secrets, and uploads `chaos-pocket-terminal-ci-verified-apk`.
-- **Automated GitHub Releases (`.github/workflows/release.yml`):** Triggered on semantic version tags (`v*`) or manual `workflow_dispatch`. Publishes unsealed zero-PII template artifacts with `SHA256SUMS.txt`:
+- **Continuous Integration (`.github/workflows/ci.yml`):** Enforces 40-char Action SHA pinning and zero-PII/secret-leak hygiene on tracked files, runs `scripts/test_provisioning_parity.py`, executes `mvn -B clean test package` (including `SecurityProofVerificationTest`) on Java 17, compiles and verifies the Android API 35 APK without private secrets, and uploads `chaos-pocket-terminal-ci-verified-apk`.
+- **Security Audit & CodeQL (`.github/workflows/security-audit.yml`):** Runs CodeQL SAST across Java, Python, and GitHub Actions, Trivy vulnerability and misconfiguration scanning, CycloneDX SBOM generation, and hardware/PII leak checks on every push, pull request, and weekly schedule.
+- **Automated GitHub Releases (`.github/workflows/release.yml`):** Triggered on semantic version tags (`v*`) or manual `workflow_dispatch`. Publishes unsealed zero-PII template artifacts with `SHA256SUMS.txt`, CycloneDX SBOM, and SLSA build provenance attestations:
   - `chaos-pocket-terminal-vX.Y.Z-daemon-template.zip`
   - `chaos-pocket-terminal-vX.Y.Z-android-release-signed.apk` (when optional `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEY_ALIAS`, `ANDROID_KEYSTORE_PASSWORD`, and optional `ANDROID_KEY_PASSWORD` secrets are configured) or `chaos-pocket-terminal-vX.Y.Z-android-template-debug-signed.apk`
 

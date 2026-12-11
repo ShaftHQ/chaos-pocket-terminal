@@ -20,7 +20,7 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Hardware lock guard ensuring {@code rog-server} executes exclusively on the owner's
- * ASUS ROG Zephyrus G14 laptop.
+ * sealed host workstation.
  */
 public final class RogHardwareGuard {
 
@@ -132,7 +132,7 @@ public final class RogHardwareGuard {
     }
 
     /**
-     * Enforces the ROG Zephyrus G14 hardware lock at daemon startup.
+     * Enforces the workstation hardware lock at daemon startup.
      * Throws {@link SecurityException} immediately if no physical NIC tuple matches
      * {@link BuildLockConfig#rogHardwareLockHash()}.
      */
@@ -172,7 +172,7 @@ public final class RogHardwareGuard {
             return report;
         }
         throw new SecurityException(
-                "Hardware lock abort: host fingerprint does not match sealed ROG Zephyrus G14 lock hash");
+                "Hardware lock abort: host fingerprint does not match sealed workstation lock hash");
     }
 
     private boolean matchesAnyCandidateConstantTime(FingerprintReport report) {

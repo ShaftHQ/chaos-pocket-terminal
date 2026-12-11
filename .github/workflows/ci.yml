@@ -23,23 +23,23 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Set up Python 3.11
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
 
       - name: Set up Temurin JDK 17
-        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: "temurin"
           java-version: "17"
           cache: "maven"
 
-      - name: Enforce 40-char Action SHA Pinning & Zero-PII / Secret-Leak Hygiene (CWE-798)
+      - name: Enforce 40-char Action SHA Pinning, Zero-Hardware-Leak & Zero-PII Hygiene (CWE-798)
         run: |
           python3 - << 'EOF'
           import pathlib, re, subprocess, sys
@@ -85,13 +85,12 @@ jobs:
                   print("\n".join(forbidden_paths), file=sys.stderr)
                   sys.exit(1)
 
-              # 3. Scan tracked text files (excluding unit test fixtures) for private keys or live OAuth IDs.
+              # 3. Scan tracked text files for hardware/personal identifier leaks, private keys, or live OAuth IDs.
               pem_key_re = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
               live_oauth_re = re.compile(r"\b[0-9]{10,14}-[a-z0-9]{20,40}\.apps\.googleusercontent\.com\b")
+              hardware_pii_ban_re = re.compile(r"samsung|galaxy|s26|sm-s948b|asus|zephyrus|g14|ga401qm|ga402xv|ga403ui|themohie", re.IGNORECASE)
               leaks = []
               for rel in tracked:
-                  if "/src/test/" in rel or rel.endswith("test_provisioning_parity.py"):
-                      continue
                   path = pathlib.Path(rel)
                   if not path.is_file() or path.stat().st_size > 1_000_000:
                       continue
@@ -99,17 +98,25 @@ jobs:
                       content = path.read_text(encoding="utf-8")
                   except UnicodeDecodeError:
                       continue
+                  is_test_fixture = ("/src/test/" in rel) or rel.endswith("test_provisioning_parity.py")
                   for lineno, line in enumerate(content.splitlines(), start=1):
-                      if pem_key_re.search(line):
-                          leaks.append(f"{rel}:{lineno} -> PEM private key header")
-                      if live_oauth_re.search(line):
-                          leaks.append(f"{rel}:{lineno} -> Google OAuth Client ID")
+                      if not is_test_fixture:
+                          if pem_key_re.search(line):
+                              leaks.append(f"{rel}:{lineno} -> PEM private key header")
+                          if live_oauth_re.search(line):
+                              leaks.append(f"{rel}:{lineno} -> Google OAuth Client ID")
+                      if rel != "LICENSE":
+                          if rel == ".github/workflows/ci.yml" and "hardware_pii_ban_re = re.compile(" in line:
+                              continue
+                          m_hw = hardware_pii_ban_re.search(line)
+                          if m_hw:
+                              leaks.append(f"{rel}:{lineno} -> Forbidden hardware/personal identifier ('{m_hw.group(0)}')")
               if leaks:
-                  print("ERROR: Potential secret/PII leak(s) detected in tracked files:", file=sys.stderr)
+                  print("ERROR: Potential secret, hardware, or personal identifier leak(s) detected in tracked files:", file=sys.stderr)
                   print("\n".join(leaks), file=sys.stderr)
                   sys.exit(1)
 
-          print("Supply-chain 40-char SHA governance and zero-PII/secret-hygiene checks PASSED.")
+          print("Supply-chain 40-char SHA governance, zero-hardware-leak, and zero-PII/secret hygiene checks PASSED.")
           EOF
 
       - name: Compile & Execute Python + Java PBKDF2 / SPKI / TLSv1.3 mTLS Parity Suite
@@ -127,21 +134,100 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Set up Temurin JDK 17
-        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: "temurin"
           java-version: "17"
           cache: "maven"
 
+      - name: Ensure tmux Runtime Is Available
+        run: |
+          which tmux || (sudo apt-get update -qq && sudo apt-get install -y -qq tmux)
+          tmux -V
+
       - name: Run Maven TestNG Suites & Package Shaded Daemon JAR
         run: |
-          mvn -B clean test package
+          mvn -B clean test
+          mvn -B package -DskipTests
           java -jar rog-server/target/rog-pocket-term-daemon.jar --version
+
+      - name: Publish CI & Security Proof Metrics to Job Summary
+        run: |
+          python3 - << 'EOF'
+          import hashlib, os, pathlib, sys, xml.etree.ElementTree as ET
+
+          modules = [
+              ("protocol-core", pathlib.Path("protocol-core/target/surefire-reports")),
+              ("rog-server", pathlib.Path("rog-server/target/surefire-reports")),
+          ]
+
+          module_rows = []
+          proof_suites = {}
+          total_tests = total_failures = total_errors = total_skipped = 0
+
+          for mod_name, report_dir in modules:
+              m_tests = m_fail = m_err = m_skip = 0
+              if report_dir.is_dir():
+                  for xml_file in sorted(report_dir.glob("TEST-*.xml")):
+                      root = ET.parse(xml_file).getroot()
+                      suite_name = root.attrib.get("name", xml_file.stem)
+                      t = int(root.attrib.get("tests", 0))
+                      f = int(root.attrib.get("failures", 0))
+                      e = int(root.attrib.get("errors", 0))
+                      s = int(root.attrib.get("skipped", 0))
+                      m_tests += t
+                      m_fail += f
+                      m_err += e
+                      m_skip += s
+                      short_name = suite_name.rsplit(".", 1)[-1]
+                      if short_name in ("SecurityProofVerificationTest", "ServerSecurityProofVerificationTest"):
+                          proof_suites[short_name] = (t, f, e, s)
+              total_tests += m_tests
+              total_failures += m_fail
+              total_errors += m_err
+              total_skipped += m_skip
+              module_rows.append((mod_name, m_tests, m_fail, m_err, m_skip))
+
+          jar_path = pathlib.Path("rog-server/target/rog-pocket-term-daemon.jar")
+          jar_sha256 = hashlib.sha256(jar_path.read_bytes()).hexdigest() if jar_path.is_file() else "MISSING"
+
+          lines = [
+              "## CI & Security Proof Metrics",
+              "",
+              "| Module / Proof Suite | Tests | Failures | Errors | Skipped | Status |",
+              "| :--- | ---: | ---: | ---: | ---: | :---: |",
+          ]
+          for mod_name, t, f, e, s in module_rows:
+              status = "PASS" if (t > 0 and f == 0 and e == 0 and s == 0) else "CHECK"
+              lines.append(f"| `{mod_name}` | {t} | {f} | {e} | {s} | {status} |")
+          for proof_name in ("SecurityProofVerificationTest", "ServerSecurityProofVerificationTest"):
+              if proof_name in proof_suites:
+                  t, f, e, s = proof_suites[proof_name]
+                  status = "PASS" if (t > 0 and f == 0 and e == 0 and s == 0) else "CHECK"
+                  lines.append(f"| `{proof_name}` | {t} | {f} | {e} | {s} | {status} |")
+          total_status = "PASS" if (total_tests > 0 and total_failures == 0 and total_errors == 0 and total_skipped == 0) else "FAIL"
+          lines.append(f"| **Total (All Maven Suites)** | **{total_tests}** | **{total_failures}** | **{total_errors}** | **{total_skipped}** | **{total_status}** |")
+          lines.extend([
+              "",
+              f"- **Daemon Fat JAR SHA-256 (`rog-pocket-term-daemon.jar`):** `{jar_sha256}`",
+          ])
+
+          summary_md = "\n".join(lines) + "\n"
+          print(summary_md)
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(summary_md)
+
+          if total_tests == 0 or total_failures > 0 or total_errors > 0 or total_skipped > 0:
+              print("ERROR: Surefire verification gate failed (zero tests, failures, errors, or skipped tests).", file=sys.stderr)
+              sys.exit(1)
+          EOF
 
   android-apk-verification:
     name: Build & Verify Android API 35 APK (Zero Private Secrets)
@@ -150,19 +236,19 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Set up Temurin JDK 17
-        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: "temurin"
           java-version: "17"
           cache: "maven"
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3.2.2
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
 
       - name: Install Android Platform 35 & Build-Tools 35.0.0
         run: |
@@ -173,9 +259,14 @@ jobs:
         run: |
           mvn -B -pl protocol-core package -DskipTests
           ANDROID_SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}" bash android-app/build-apk.sh
+          APK_PATH="android-app/build/standalone/rogterm-android-release-signed.apk"
+          if unzip -l "$APK_PATH" | grep -E '(assets/.*\.(p12|pfx|jks|keystore)|assets/rogterm-lock\.properties|assets/lock-bundle\.json)$'; then
+            echo "ERROR: Private keystore or lock asset detected inside CI APK!" >&2
+            exit 1
+          fi
 
       - name: Upload Verified CI APK Artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: chaos-pocket-terminal-ci-verified-apk
           path: android-app/build/standalone/rogterm-android-release-signed.apk

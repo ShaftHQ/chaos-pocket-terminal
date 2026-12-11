@@ -30,7 +30,7 @@ import javax.crypto.spec.GCMParameterSpec;
 
 /**
  * Enforces hardware/device integrity and provides Android Hardware-Backed Keystore
- * (StrongBox on Galaxy S26 Ultra with automatic TEE fallback) AES-256-GCM storage at rest.
+ * (StrongBox on supported Android devices with automatic TEE fallback) AES-256-GCM storage at rest.
  */
 public final class PhoneDeviceGuard {
 
@@ -145,7 +145,7 @@ public final class PhoneDeviceGuard {
         String model = Build.MODEL == null ? "" : Build.MODEL.trim();
         String androidId = readAndroidId(appContext);
 
-        String expectedModelHash = config.expectedSamsungModelHash();
+        String expectedModelHash = config.expectedDeviceModelHash();
         String expectedAndroidIdHash = config.expectedAndroidIdHash();
         String expectedSealHash = config.expectedPhoneSealHash();
 
@@ -160,7 +160,7 @@ public final class PhoneDeviceGuard {
                     diag);
         }
 
-        // 3. Verify Samsung model hash when configured.
+        // 3. Verify Android device model hash when configured.
         if (!isBlank(expectedModelHash)) {
             String modelCandidate = manufacturerLower + "|" + model;
             if (!LockHashEngine.matchesConstantTime(
@@ -168,7 +168,7 @@ public final class PhoneDeviceGuard {
                 return new IntegrityStatus(
                         false,
                         strongBoxActive,
-                        "Hardware model lock mismatch: device is not the enrolled Samsung phone.",
+                        "Hardware model lock mismatch: device is not the enrolled Android phone.",
                         diag);
             }
         }
@@ -214,7 +214,7 @@ public final class PhoneDeviceGuard {
         String androidId = readAndroidId(context);
         String manufacturer = safeLower(Build.MANUFACTURER);
         String model = Build.MODEL == null ? "unknown" : Build.MODEL.trim();
-        String payload = "ROGTERM_S26_ENROLL_V1|" + androidId + "|" + manufacturer + "|" + model;
+        String payload = "ROGTERM_DEVICE_ENROLL_V1|" + androidId + "|" + manufacturer + "|" + model;
         String digest = LockHashEngine.sha256Hex(payload).toUpperCase(Locale.ROOT);
         return digest.substring(0, 4)
                 + "-"
@@ -345,7 +345,7 @@ public final class PhoneDeviceGuard {
             prefs.edit().remove(key).apply();
             return null;
         } catch (ProviderException transientProviderEx) {
-            // Transient StrongBox/Knox wakeup exception after retry: preserve vault entry.
+            // Transient StrongBox/TEE wakeup exception after retry: preserve vault entry.
             return null;
         } catch (GeneralSecurityException | IOException | RuntimeException e) {
             if (hasPermanentCorruptionCause(e)) {
@@ -533,14 +533,14 @@ public final class PhoneDeviceGuard {
                 this.cachedMasterKey = sbKey256;
                 return sbKey256;
             } catch (Throwable ignored256) {
-                // Samsung eSE StrongBox on some One UI firmwares limits StrongBox AES to 128-bit before TEE fallback
+                // Some OEM StrongBox eSE firmwares limit StrongBox AES to 128-bit before TEE fallback
                 try {
                     SecretKey sbKey128 = generateAesGcmKey(true, 128);
                     this.strongBoxActive = true;
                     this.cachedMasterKey = sbKey128;
                     return sbKey128;
                 } catch (Throwable ignored128) {
-                    // Automatic Knox Hardware TEE 256-bit AES-GCM fallback
+                    // Automatic Android Hardware TEE 256-bit AES-GCM fallback
                 }
             }
         }

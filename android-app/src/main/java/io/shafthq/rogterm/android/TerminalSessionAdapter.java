@@ -454,7 +454,7 @@ public final class TerminalSessionAdapter extends BaseAdapter {
     /**
      * Keeps SGR 1 (bold) and SGR 3 (italic) spans locked strictly to {@link Typeface#MONOSPACE}
      * via {@link TextPaint#setFakeBoldText(boolean)} and {@link TextPaint#setTextSkewX(float)},
-     * preventing Samsung One UI from swapping bold spans to a proportional sans-serif typeface.
+     * preventing OEM Android ROMs from swapping bold spans to a proportional sans-serif typeface.
      */
     private static final class MonospaceStyleSpan extends MetricAffectingSpan {
         private final boolean bold;

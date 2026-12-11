@@ -428,7 +428,7 @@ public final class ProtocolCoreVerificationTest {
         fields.put("trickyJson", "Quotes:\" Backslash:\\ Controls:\b\f\n\r\t\u0000\u001f Unicode:▀▄█ محطة 🚀");
 
         List<SessionSummary> sessions = List.of(
-                new SessionSummary("sess-1", "ChaosEngine Build", "/home/mohab/rog", "tmux",
+                new SessionSummary("sess-1", "ChaosEngine Build", "/home/dev/workspace", "tmux",
                         true, 0, "[##########] 100% ✅", 1_796_900_000_123L),
                 new SessionSummary("sess-2", "SHAFT TestNG", "/workspace/shaft", "pty",
                         false, 130, "SIGINT\treceived", 1_796_899_500_000L)
@@ -657,8 +657,8 @@ public final class ProtocolCoreVerificationTest {
                 "In-place ED 0 redraw must replace old sticky HUD cleanly");
 
         // 4. Verify `clear` (ESC[H ESC[2J ESC[3J) wipes screen + history cleanly
-        buf.appendAnsi("\033[r\033[H\033[2J\033[3Jmohab@rog:~$ ");
-        assertEquals("mohab@rog:~$ ", buf.plainTextPreview(), "clear sequence resets viewport cleanly");
+        buf.appendAnsi("\033[r\033[H\033[2J\033[3Jdev@workstation:~$ ");
+        assertEquals("dev@workstation:~$ ", buf.plainTextPreview(), "clear sequence resets viewport cleanly");
     }
 
     private static void testAnsiVt100BareLfAndLnmModes() {
@@ -701,10 +701,10 @@ public final class ProtocolCoreVerificationTest {
         assertEquals("0123456789012345678R", wrapBuf.plainTextPreview(),
                 "DECAWM ?7l overwrites final column without wrapping");
 
-        // 4. Replay exact real 54-col Linux bash readline byte stream from Galaxy S26 Ultra bug report (44533.jpg)
+        // 4. Replay exact real 54-col Linux bash readline byte stream from mobile client wrap regression
         AnsiTerminalBuffer rl = new AnsiTerminalBuffer(54, 24, 500);
-        String prompt = "\033[01;32mmohab@TheMohie-ROG-Zephyrus-G14-GA401QM-GA401QM\033[00m:"
-                + "\033[01;34m/media/mohab/Data/shafthq.github.io\033[00m$ ";
+        String prompt = "\033[01;32mdev@workstation-linux-host-node-01-alpha-server\033[00m:"
+                + "\033[01;34m/home/dev/workspace/org-shafthq-web\033[00m$ ";
         rl.appendAnsi("HISTORY_TOP_SENTINEL_ALPHA\r\n");
         rl.appendAnsi("HISTORY_TOP_SENTINEL_BETA\r\n");
         rl.appendAnsi(prompt);
@@ -722,9 +722,9 @@ public final class ProtocolCoreVerificationTest {
         List<StyledLine> snap = rl.snapshotLines();
         assertEquals("HISTORY_TOP_SENTINEL_ALPHA", snap.get(0).plainText(), "Historical line 0 untouched");
         assertEquals("HISTORY_TOP_SENTINEL_BETA", snap.get(1).plainText(), "Historical line 1 untouched");
-        assertEquals("mohab@TheMohie-ROG-Zephyrus-G14-GA401QM-GA401QM:/media", snap.get(2).plainText(),
+        assertEquals("dev@workstation-linux-host-node-01-alpha-server:/home/", snap.get(2).plainText(),
                 "Wrapped prompt row 0 intact at 54 cols");
-        assertEquals("/mohab/Data/shafthq.github.io$ ~/rog-pocket-term-bin/i", snap.get(3).plainText(),
+        assertEquals("dev/workspace/org-shafthq-web$ ~/rog-pocket-term-bin/i", snap.get(3).plainText(),
                 "Wrapped prompt+cmd row 1 intact at 54 cols");
         assertEquals("nstall-rog-autostart.sh", snap.get(4).plainText(),
                 "Wrapped cmd tail row 2 clean with zero leftover unzip fragments");
@@ -764,7 +764,7 @@ public final class ProtocolCoreVerificationTest {
     private static void testAnsiPdca2ReflowKittyDecscEdRepDcsAndEmojiClusters() {
         // 1. ADV1-02: Bidirectional horizontal reflow (180 -> 54 -> 140 -> 180) with cursor tracking
         AnsiTerminalBuffer reflowBuf = new AnsiTerminalBuffer(180, 24, 2_000);
-        String longPromptAndCmd = "mohab@rog-zephyrus-g16:/working_dir/rog-pocket-term/android-app/src/main$ "
+        String longPromptAndCmd = "dev@dev-workstation-01:/working_dir/rog-pocket-term/android-app/src/main$ "
                 + "git log --oneline --graph --decorate --all -n 25 --stat protocol-core";
         assertEquals(143, longPromptAndCmd.length(), "143-char active command line");
         reflowBuf.appendAnsi("HARD_HISTORY_HEADER\r\n");
@@ -859,8 +859,8 @@ public final class ProtocolCoreVerificationTest {
         cb.appendAnsi("\033[?25l");
         assertEquals(-1, cb.snapshotLines().get(0).cursorCol(), "TC-ADV2-06: ?25l hides cursor cleanly");
 
-        String c1 = "mohab@rog:~/repo$ echo " + "A".repeat(120) + "\r\nmohab@rog:~/repo$ git status --porcelain";
-        String c2 = "\r\033[Kmohab@rog:~/repo$ agy";
+        String c1 = "dev@workstation:~/repo$ echo " + "A".repeat(120) + "\r\ndev@workstation:~/repo$ git status --porcelain";
+        String c2 = "\r\033[Kdev@workstation:~/repo$ agy";
         AnsiTerminalBuffer clean = new AnsiTerminalBuffer(180, 44, 5000);
         clean.appendAnsi(c1);
         clean.appendAnsi(c2);
@@ -931,8 +931,8 @@ public final class ProtocolCoreVerificationTest {
         rb.appendAnsi("OLD_HISTORY\r\n\033[?1049hALT_CONTENT\033[38;2;");
         rb.resetForReplay(120, 40);
         assertTrue(!rb.inAltScreen() && rb.cols() == 120 && rb.rows() == 40, "resetForReplay restores primary geometry");
-        rb.appendAnsi("mohab@rog:~$ ls\r\nREADME.md");
-        assertEquals("mohab@rog:~$ ls\nREADME.md", rb.plainTextPreview(), "Clean replay without old history or broken CSI");
+        rb.appendAnsi("dev@workstation:~$ ls\r\nREADME.md");
+        assertEquals("dev@workstation:~$ ls\nREADME.md", rb.plainTextPreview(), "Clean replay without old history or broken CSI");
     }
 
     private static void assertEquals(Object expected, Object actual, String message) {

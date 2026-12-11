@@ -41,12 +41,12 @@ import org.testng.annotations.Test;
 public final class AndroidClientWireCompatibilityTest {
 
     private static final String SALT_HEX = "ca22b3d518b72079bc59b7bda5c7724c9120ffce2fc1e225b7a77d2a903679c1";
-    private static final String ROG_PREIMAGE = "a8:5e:45:aa:bb:cc|0123456789abcdef0123456789abcdef|ROG Zephyrus G14";
+    private static final String ROG_PREIMAGE = "a8:5e:45:aa:bb:cc|0123456789abcdef0123456789abcdef|dev-workstation";
     private static final String PHONE_WIFI_MAC = "24:fc:e5:11:22:33";
     private static final String PHONE_ENROLL_SEAL = "A1B2-C3D4-E5F6-0718";
     private static final String GOOGLE_SUB = "100000000000000000000";
     private static final String GOOGLE_EMAIL = "owner.rog@example.com";
-    private static final String OAUTH_CLIENT_ID = "987654321-s26ultra.apps.googleusercontent.com";
+    private static final String OAUTH_CLIENT_ID = "987654321-mobileclient.apps.googleusercontent.com";
 
     @Test
     public void verifyAndroidMtlsWsClientProtocolEndToEnd() throws Exception {
@@ -126,7 +126,7 @@ public final class AndroidClientWireCompatibilityTest {
                 // 2. Send Android MtlsWsClient AUTH_HELLO with transcriptHmacHex & clientDeviceSealHash
                 String clientNonceHex = "0102030405060708090a0b0c0d0e0f10";
                 long ts = System.currentTimeMillis();
-                String clientAndroidIdHash = LockHashEngine.deriveHashHex(SALT_HEX, "aid123|samsung|SM-S948B");
+                String clientAndroidIdHash = LockHashEngine.deriveHashHex(SALT_HEX, "aid123|mobile-client|DEV-PHONE-01");
                 String clientDeviceSealHash = LockHashEngine.deriveHashHex(SALT_HEX, PHONE_ENROLL_SEAL);
                 String transcript = "AUTH_HELLO|" + idToken + "|" + clientAndroidIdHash + "|"
                         + clientDeviceSealHash + "|" + ts + "|" + clientNonceHex + "|" + serverSpkiHex;
@@ -163,7 +163,7 @@ public final class AndroidClientWireCompatibilityTest {
                 Assert.assertEquals(initialList.type(), "SESSION_LIST");
 
                 // 4. Spawn a new PTY terminal from Android
-                writeMaskedText(out, "{\"type\":\"SESSION_START\",\"title\":\"S26-Tab-1\",\"cwd\":\"/tmp\",\"cols\":96,\"rows\":36,\"shell\":\"/bin/bash\"}");
+                writeMaskedText(out, "{\"type\":\"SESSION_START\",\"title\":\"Mobile-Tab-1\",\"cwd\":\"/tmp\",\"cols\":96,\"rows\":36,\"shell\":\"/bin/bash\"}");
 
                 String newSessionId = null;
                 long deadline = System.currentTimeMillis() + 5000L;
@@ -178,7 +178,7 @@ public final class AndroidClientWireCompatibilityTest {
                 Assert.assertNotNull(newSessionId, "Expected createdSessionId from SESSION_START");
 
                 // 5. Send Gemini Chat Bubble command with 24-bit TrueColor ANSI Ion Blue (#2F7DFF = 47,125,255)
-                String cmd = "printf '\\033[1;38;2;47;125;255mQUANTUM_S26_OK\\033[0m\\n'\n";
+                String cmd = "printf '\\033[1;38;2;47;125;255mQUANTUM_MOBILE_OK\\033[0m\\n'\n";
                 String cmdB64 = Base64.getEncoder().encodeToString(cmd.getBytes(StandardCharsets.UTF_8));
                 writeMaskedText(out, "{\"type\":\"SESSION_INPUT\",\"sessionId\":\"" + newSessionId
                         + "\",\"dataBase64\":\"" + cmdB64 + "\"}");
@@ -192,7 +192,7 @@ public final class AndroidClientWireCompatibilityTest {
                         androidBuffer.feedBytes(Base64.getDecoder().decode(ev.dataBase64()));
                         for (AnsiTerminalBuffer.StyledLine line : androidBuffer.snapshotLines()) {
                             for (AnsiTerminalBuffer.StyledSpan span : line.spans()) {
-                                if (span.text().contains("QUANTUM_S26_OK")
+                                if (span.text().contains("QUANTUM_MOBILE_OK")
                                         && span.fgArgb() == 0xFF2F7DFF
                                         && span.bold()) {
                                     sawTrueColorSpan = true;
@@ -308,7 +308,7 @@ public final class AndroidClientWireCompatibilityTest {
                 String idToken = signRs256Jwt(oidcKp, "gkey-wan", OAUTH_CLIENT_ID, GOOGLE_SUB, GOOGLE_EMAIL);
                 String clientNonceHex = "fedcba9876543210fedcba9876543210";
                 long ts = System.currentTimeMillis();
-                String clientAndroidIdHash = LockHashEngine.deriveHashHex(SALT_HEX, "aid-wan|samsung|SM-S948B");
+                String clientAndroidIdHash = LockHashEngine.deriveHashHex(SALT_HEX, "aid-wan|mobile-client|DEV-PHONE-01");
                 String clientDeviceSealHash = LockHashEngine.deriveHashHex(SALT_HEX, "TESTSERIAL999");
                 String transcript = "AUTH_HELLO|" + idToken + "|" + clientAndroidIdHash + "|"
                         + clientDeviceSealHash + "|" + ts + "|" + clientNonceHex + "|" + srvId.spkiSha256Hex();
@@ -567,9 +567,9 @@ public final class AndroidClientWireCompatibilityTest {
         String phoneMac = "a4:c3:f0:11:22:33";
         String rogLockHash = io.shafthq.rogterm.core.LockHashEngine.computeSaltedHashHex(SALT_HEX, "rog-hw-c3");
         String macHash = io.shafthq.rogterm.core.LockHashEngine.computeSaltedHashHex(SALT_HEX, phoneMac);
-        String devHash = io.shafthq.rogterm.core.LockHashEngine.computeSaltedHashHex(SALT_HEX, "s26-ultra-c3");
+        String devHash = io.shafthq.rogterm.core.LockHashEngine.computeSaltedHashHex(SALT_HEX, "mobile-client-c3");
         String clientId = "6602-c3.apps.googleusercontent.com";
-        String googleHash = io.shafthq.rogterm.core.LockHashEngine.computeSaltedHashHex(SALT_HEX, "sub-c3|mohab@example.com");
+        String googleHash = io.shafthq.rogterm.core.LockHashEngine.computeSaltedHashHex(SALT_HEX, "sub-c3|dev@example.com");
 
         Files.writeString(arpFile,
                 "IP address       HW type     Flags       HW address            Mask     Device\n"
@@ -590,7 +590,7 @@ public final class AndroidClientWireCompatibilityTest {
                 + b64UrlUnsigned(pub.getModulus()) + "\",\"e\":\""
                 + b64UrlUnsigned(pub.getPublicExponent()) + "\"}]}";
         long nowSec = System.currentTimeMillis() / 1000L;
-        String jwt = signRsaJwt(rsa.getPrivate(), "c3k", clientId, "sub-c3", "mohab@example.com", nowSec);
+        String jwt = signRsaJwt(rsa.getPrivate(), "c3k", clientId, "sub-c3", "dev@example.com", nowSec);
 
         GoogleOidcVerifier oidc = new GoogleOidcVerifier(
                 cfg, () -> new GoogleOidcVerifier.JwksResponse(jwks, java.util.Optional.of("max-age=600")), java.time.Clock.systemUTC());

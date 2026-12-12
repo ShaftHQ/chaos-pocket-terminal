@@ -147,7 +147,7 @@ public final class QuietWatchModeIntegrationTest {
         try (MaskedMtlsWsClient client = connectAndAuthenticate()) {
             String sid = startBashSession(client, "q-delta");
             try {
-                sendLineAndAwaitMarker(client, sid, "echo PRE_QUIET_MARKER_100", "PRE_QUIET_MARKER_100");
+                sendLineAndAwaitMarker(client, sid, "printf 'PRE_QUIET_MARKER_%s\\n' 100", "PRE_QUIET_MARKER_100");
 
                 client.send(WsEnvelope.watchModeSet("watch-on-12", true, List.of("*")));
                 WsEnvelope armedList = client.awaitMatching(
@@ -207,7 +207,7 @@ public final class QuietWatchModeIntegrationTest {
                 Assert.assertTrue(sawReplayComplete, "Expected replayComplete marker on quiet=false resume");
 
                 String deltaText = deltaBytes.toString(StandardCharsets.UTF_8);
-                Assert.assertFalse(deltaText.contains("echo PRE_QUIET_MARKER_100"),
+                Assert.assertFalse(deltaText.contains("PRE_QUIET_MARKER_100"),
                         "Pre-quiet output MUST NOT be duplicated in [W, C) delta!");
                 for (int i = 0; i < 800; i++) {
                     String expectedToken = String.format("DELTA_LINE_%04d_", i);

@@ -48,7 +48,6 @@ public final class GooglePkceAuthManager {
     private static final String KEY_PKCE_STATE = "oauth_pkce_state";
     private static final String KEY_PKCE_CREATED_MS = "oauth_pkce_created_ms";
     private static final String KEY_AUTH_SESSION_JSON = "oauth_session_json";
-    private static final String KEY_AUTH_DISPLAY_PROFILE_JSON = "oauth_display_profile_json";
 
     private static final long PKCE_FLOW_TTL_MS = 10L * 60L * 1000L;
     private static final long REFRESH_SKEW_SECONDS = 90L;
@@ -511,7 +510,7 @@ public final class GooglePkceAuthManager {
         final String profileRaw;
         try {
             raw = deviceGuard.getEncryptedString(KEY_AUTH_SESSION_JSON);
-            profileRaw = deviceGuard.getEncryptedString(KEY_AUTH_DISPLAY_PROFILE_JSON);
+            profileRaw = deviceGuard.loadAuthDisplayProfileJson();
         } catch (RuntimeException transientKeystoreEx) {
             return null;
         }
@@ -535,14 +534,18 @@ public final class GooglePkceAuthManager {
                 exp = p.getLong("exp");
             } else {
                 IdTokenClaims claims = parseIdTokenClaims(idToken);
+                if (!verifyAllowedAccountLock(claims.sub, claims.email)) {
+                    signOut();
+                    return null;
+                }
                 sub = claims.sub;
-                email = claims.email;
-                name = claims.name;
+                email = "";
+                name = "";
                 exp = claims.exp;
             }
             AuthSession session =
                     new AuthSession(idToken, accessToken, refreshToken, sub, email, name, exp);
-            if (!verifyAllowedAccountLock(session.subject(), session.email())) {
+            if (!email.isEmpty() && !verifyAllowedAccountLock(session.subject(), session.email())) {
                 signOut();
                 return null;
             }
@@ -560,7 +563,7 @@ public final class GooglePkceAuthManager {
             lastCompletedCallbackCode = null;
             clearPendingPkceState();
             deviceGuard.removeEncryptedKey(KEY_AUTH_SESSION_JSON);
-            deviceGuard.removeEncryptedKey(KEY_AUTH_DISPLAY_PROFILE_JSON);
+            deviceGuard.clearAuthDisplayProfile();
         }
     }
 
@@ -575,7 +578,7 @@ public final class GooglePkceAuthManager {
             profileObj.put("email", session.email());
             profileObj.put("name", session.displayName());
             profileObj.put("exp", session.expEpochSeconds());
-            deviceGuard.putEncryptedString(KEY_AUTH_DISPLAY_PROFILE_JSON, profileObj.toString());
+            deviceGuard.saveAuthDisplayProfileJson(profileObj.toString());
             deviceGuard.putEncryptedString(KEY_AUTH_SESSION_JSON, tokenObj.toString());
         } catch (JSONException e) {
             throw new IOException("Failed to serialize authenticated OIDC session", e);

@@ -43,6 +43,7 @@ public final class PhoneDeviceGuard {
     private static final String MASTER_KEY_ALIAS = "io.shafthq.rogterm.android.MASTER_AES256_GCM";
     private static final String PREFS_FILE = "rogterm_keystore_vault";
     private static final String ENDPOINT_PREFS_FILE = "rogterm_endpoint_prefs";
+    private static final String AUTH_PROFILE_PREFS_FILE = "rogterm_auth_profile";
     private static final String AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding";
     private static final int GCM_IV_BYTES = 12;
     private static final int GCM_TAG_BITS = 128;
@@ -53,12 +54,11 @@ public final class PhoneDeviceGuard {
     }
 
     private static final String KEY_PHONE_SEAL_TOKEN = "phone_seal_token";
-    private static final String KEY_ROG_HOST = "rog_host";
-    private static final String KEY_ROG_PORT = "rog_port";
     private static final String KEY_LAN_HOST = "lan_host";
     private static final String KEY_LAN_PORT = "lan_port";
     private static final String KEY_INTERNET_WSS_ENDPOINT = "internet_wss_endpoint";
     private static final String KEY_ENDPOINT_V2_MIGRATED = "endpoint_v2_migrated";
+    private static final String KEY_AUTH_DISPLAY_PROFILE_JSON = "oauth_display_profile_json";
     private static final String KEY_DEFAULT_HEADED_MODE = "default_headed_mode";
     private static final String KEY_CLIENT_P12_B64 = "client_p12_b64";
     private static final String KEY_CLIENT_P12_PASS = "client_p12_pass";
@@ -69,8 +69,6 @@ public final class PhoneDeviceGuard {
     private static final java.util.concurrent.atomic.AtomicReference<CachedSecret> CACHE_PHONE_SEAL =
             new java.util.concurrent.atomic.AtomicReference<>();
     private static final java.util.concurrent.atomic.AtomicReference<CachedSecret> CACHE_AUTH_SESSION =
-            new java.util.concurrent.atomic.AtomicReference<>();
-    private static final java.util.concurrent.atomic.AtomicReference<CachedSecret> CACHE_AUTH_PROFILE =
             new java.util.concurrent.atomic.AtomicReference<>();
     private static final java.util.concurrent.atomic.AtomicReference<CachedSecret> CACHE_CLIENT_P12_B64 =
             new java.util.concurrent.atomic.AtomicReference<>();
@@ -117,6 +115,7 @@ public final class PhoneDeviceGuard {
     private final AndroidLockConfig config;
     private final SharedPreferences prefs;
     private final SharedPreferences endpointPrefs;
+    private final SharedPreferences authProfilePrefs;
     private volatile SecretKey cachedMasterKey;
     private volatile boolean strongBoxActive;
 
@@ -126,12 +125,13 @@ public final class PhoneDeviceGuard {
         this.prefs = this.appContext.getSharedPreferences(PREFS_FILE, Context.MODE_PRIVATE);
         this.endpointPrefs =
                 this.appContext.getSharedPreferences(ENDPOINT_PREFS_FILE, Context.MODE_PRIVATE);
+        this.authProfilePrefs =
+                this.appContext.getSharedPreferences(AUTH_PROFILE_PREFS_FILE, Context.MODE_PRIVATE);
     }
 
     static void clearProcessCacheForTesting() {
         CACHE_PHONE_SEAL.set(null);
         CACHE_AUTH_SESSION.set(null);
-        CACHE_AUTH_PROFILE.set(null);
         CACHE_CLIENT_P12_B64.set(null);
         CACHE_CLIENT_P12_PASS.set(null);
         DECRYPTED_CACHE.clear();
@@ -143,9 +143,6 @@ public final class PhoneDeviceGuard {
         }
         if ("oauth_session_json".equals(key)) {
             return CACHE_AUTH_SESSION;
-        }
-        if ("oauth_display_profile_json".equals(key)) {
-            return CACHE_AUTH_PROFILE;
         }
         if (KEY_CLIENT_P12_B64.equals(key)) {
             return CACHE_CLIENT_P12_B64;
@@ -495,47 +492,25 @@ public final class PhoneDeviceGuard {
             if (endpointPrefs.getBoolean(KEY_ENDPOINT_V2_MIGRATED, false)) {
                 return;
             }
-            String existingLan = endpointPrefs.getString(KEY_LAN_HOST, null);
-            String existingWss = endpointPrefs.getString(KEY_INTERNET_WSS_ENDPOINT, null);
-            if (isBlank(existingLan) && isBlank(existingWss)) {
-                String v2EncryptedLan = getEncryptedString(KEY_LAN_HOST);
-                String v2EncryptedPort = getEncryptedString(KEY_LAN_PORT);
-                String v2EncryptedWss = getEncryptedString(KEY_INTERNET_WSS_ENDPOINT);
-                String legacyHost = !isBlank(v2EncryptedLan) ? v2EncryptedLan : getEncryptedString(KEY_ROG_HOST);
-                String legacyPort = !isBlank(v2EncryptedPort) ? v2EncryptedPort : getEncryptedString(KEY_ROG_PORT);
-                SharedPreferences.Editor ed = endpointPrefs.edit();
-                if (!isBlank(v2EncryptedWss)) {
-                    String normWss = normalizeInternetWssEndpoint(v2EncryptedWss);
-                    if (!normWss.isEmpty()) {
-                        ed.putString(KEY_INTERNET_WSS_ENDPOINT, normWss);
-                    }
-                }
-                if (!isBlank(legacyHost)) {
-                    String trimmed = legacyHost.trim();
-                    if (isWssOrHttpsEndpoint(trimmed)) {
-                        String normWss = normalizeInternetWssEndpoint(trimmed);
-                        if (!normWss.isEmpty()) {
-                            ed.putString(KEY_INTERNET_WSS_ENDPOINT, normWss);
-                        }
-                    } else {
-                        ed.putString(KEY_LAN_HOST, trimmed);
-                    }
-                }
-                if (!isBlank(legacyPort)) {
-                    try {
-                        int port = Integer.parseInt(legacyPort.trim());
-                        if (port >= 1 && port <= 65535) {
-                            ed.putString(KEY_LAN_PORT, Integer.toString(port));
-                        }
-                    } catch (NumberFormatException ignored) {
-                    }
-                }
-                ed.putBoolean(KEY_ENDPOINT_V2_MIGRATED, true).apply();
-                return;
-            }
             endpointPrefs.edit().putBoolean(KEY_ENDPOINT_V2_MIGRATED, true).apply();
         } catch (RuntimeException ignored) {
         }
+    }
+
+    public void saveAuthDisplayProfileJson(String rawJson) {
+        if (rawJson == null || rawJson.isEmpty()) {
+            clearAuthDisplayProfile();
+            return;
+        }
+        authProfilePrefs.edit().putString(KEY_AUTH_DISPLAY_PROFILE_JSON, rawJson).apply();
+    }
+
+    public String loadAuthDisplayProfileJson() {
+        return authProfilePrefs.getString(KEY_AUTH_DISPLAY_PROFILE_JSON, null);
+    }
+
+    public void clearAuthDisplayProfile() {
+        authProfilePrefs.edit().remove(KEY_AUTH_DISPLAY_PROFILE_JSON).apply();
     }
 
     public void saveLanEndpoint(String host, int port) {

@@ -639,7 +639,15 @@ final class WorkspaceSettingsController {
         TerminalUiKit.addTopMarginView(card, transportBadgeTv, dp(6));
 
         final TextView accountLabel = new TextView(activity);
-        accountLabel.setText(auth != null ? ("Signed in: " + auth.email()) : "Not signed in");
+        final String signedInSummary;
+        if (auth == null) {
+            signedInSummary = "Not signed in";
+        } else if (auth.email() != null && !auth.email().isEmpty()) {
+            signedInSummary = "Signed in: " + auth.email();
+        } else {
+            signedInSummary = "Signed in";
+        }
+        accountLabel.setText(signedInSummary);
         accountLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         accountLabel.setTypeface(Typeface.DEFAULT_BOLD);
         TerminalUiKit.addTopMarginView(card, accountLabel, dp(6));

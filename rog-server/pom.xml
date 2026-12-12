@@ -9,7 +9,7 @@
         <version>1.0.0</version>
     </parent>
     <artifactId>rog-server</artifactId>
-    <name>ROG Pocket Term :: ROG Server Daemon</name>
+    <name>Chaos Pocket Terminal :: Server Daemon</name>
 
     <dependencies>
         <dependency>
@@ -41,6 +41,10 @@
                 <version>3.13.0</version>
                 <configuration>
                     <release>17</release>
+                    <compilerArgs>
+                        <arg>-Xlint:all,-serial</arg>
+                        <arg>-Werror</arg>
+                    </compilerArgs>
                 </configuration>
             </plugin>
             <plugin>
@@ -60,9 +64,32 @@
                         </goals>
                         <configuration>
                             <createDependencyReducedPom>false</createDependencyReducedPom>
+                            <minimizeJar>true</minimizeJar>
+                            <filters>
+                                <filter>
+                                    <artifact>org.slf4j:slf4j-simple</artifact>
+                                    <includes>
+                                        <include>**</include>
+                                    </includes>
+                                </filter>
+                                <filter>
+                                    <artifact>*:*</artifact>
+                                    <excludes>
+                                        <exclude>META-INF/maven/**</exclude>
+                                        <exclude>META-INF/*.SF</exclude>
+                                        <exclude>META-INF/*.DSA</exclude>
+                                        <exclude>META-INF/*.RSA</exclude>
+                                    </excludes>
+                                </filter>
+                            </filters>
                             <transformers>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
                                 <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
                                     <mainClass>io.shafthq.rogterm.server.RogDaemonMain</mainClass>
+                                    <manifestEntries>
+                                        <Implementation-Title>Chaos Pocket Terminal Server Daemon</Implementation-Title>
+                                        <Implementation-Version>3.5.0</Implementation-Version>
+                                    </manifestEntries>
                                 </transformer>
                             </transformers>
                         </configuration>

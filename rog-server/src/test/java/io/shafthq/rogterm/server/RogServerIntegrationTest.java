@@ -1358,7 +1358,7 @@ public final class RogServerIntegrationTest {
                 + "p=os.fork()\n"
                 + "if p==0:\n"
                 + "  os.close(m);os.setsid();fcntl.ioctl(s,termios.TIOCSCTTY,0)\n"
-                + "  os.dup2(s,0);os.dup2(s,1);os.dup2(s,2);os.execvp('tmux',['tmux','-L',sock,'attach-session','-t',target])\n"
+                + "  os.environ['TERM']='xterm-256color';os.dup2(s,0);os.dup2(s,1);os.dup2(s,2);os.execvp('tmux',['tmux','-L',sock,'attach-session','-t',target])\n"
                 + "os.close(s)\n"
                 + "fl=fcntl.fcntl(m,fcntl.F_GETFL);fcntl.fcntl(m,fcntl.F_SETFL,fl|os.O_NONBLOCK)\n"
                 + "while True:\n"

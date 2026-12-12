@@ -30,8 +30,9 @@ import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509ExtendedTrustManager;
 
 /**
- * Zero-CA-trust TLS 1.3 mutual-TLS factory with leaf SubjectPublicKeyInfo (SPKI) SHA-256 pinning
- * and AEAD cipher-suite socket hardening for server JVM and Android API 29-35.
+ * Zero-CA-trust TLS 1.3 mutual-TLS factory with leaf SubjectPublicKeyInfo (SPKI) SHA-256 pinning,
+ * fail-closed mTLS {@link KeyManager} validation, FD-leak-free socket connect cleanup,
+ * and AEAD cipher-suite socket hardening for server JVM and Android API 29-35 (RETRO-CARBON-04).
  */
 public final class PinnedMtlsFactory {
 
@@ -83,6 +84,37 @@ public final class PinnedMtlsFactory {
     }
 
     public static SSLContext createPinnedSslContext(
+            KeyManager[] keyManagers,
+            String expectedPeerSpkiSha256Hex
+    ) throws GeneralSecurityException {
+        if (keyManagers == null || keyManagers.length == 0) {
+            throw new GeneralSecurityException("mTLS KeyManager[] must not be null or empty");
+        }
+        for (KeyManager km : keyManagers) {
+            if (km == null) {
+                throw new GeneralSecurityException("mTLS KeyManager[] must not contain null entries");
+            }
+        }
+        if (expectedPeerSpkiSha256Hex == null) {
+            throw new GeneralSecurityException("expectedPeerSpkiSha256Hex must not be null");
+        }
+        final byte[] expectedPinBytes;
+        try {
+            expectedPinBytes = LockHashEngine.decodeHex(expectedPeerSpkiSha256Hex.trim());
+        } catch (IllegalArgumentException ex) {
+            throw new GeneralSecurityException("Invalid SPKI SHA-256 hex pin", ex);
+        }
+        if (expectedPinBytes.length != 32) {
+            throw new GeneralSecurityException(
+                    "expectedPeerSpkiSha256Hex must decode to 32 bytes (64 hex chars), got " + expectedPinBytes.length);
+        }
+        TrustManager pinnedTrustManager = new SpkiPinnedTrustManager(expectedPinBytes);
+        SSLContext sslContext = SSLContext.getInstance(TLS_PROTOCOL);
+        sslContext.init(keyManagers, new TrustManager[]{pinnedTrustManager}, new SecureRandom());
+        return sslContext;
+    }
+
+    public static SSLContext createPinnedSslContext(
             KeyStore identityKeyStore,
             char[] keyPassword,
             String expectedPeerSpkiSha256Hex
@@ -105,9 +137,13 @@ public final class PinnedMtlsFactory {
         try {
             KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
             kmf.init(identityKeyStore, keyPassword);
+            KeyManager[] kms = kmf.getKeyManagers();
+            if (kms == null || kms.length == 0) {
+                throw new GeneralSecurityException("mTLS KeyManager[] must not be null or empty");
+            }
             TrustManager pinnedTrustManager = new SpkiPinnedTrustManager(expectedPinBytes);
             SSLContext sslContext = SSLContext.getInstance(TLS_PROTOCOL);
-            sslContext.init(kmf.getKeyManagers(), new TrustManager[]{pinnedTrustManager}, new SecureRandom());
+            sslContext.init(kms, new TrustManager[]{pinnedTrustManager}, new SecureRandom());
             return sslContext;
         } catch (GeneralSecurityException ex) {
             throw new IllegalStateException("Failed to initialize pinned TLSv1.3 SSLContext", ex);
@@ -119,30 +155,14 @@ public final class PinnedMtlsFactory {
             char[] keystorePassword,
             String pinnedServerSpkiSha256Hex
     ) throws GeneralSecurityException, IOException {
-        if (pinnedServerSpkiSha256Hex == null) {
-            throw new GeneralSecurityException("pinnedServerSpkiSha256Hex must not be null");
+        if (clientPkcs12Stream == null) {
+            throw new GeneralSecurityException("clientPkcs12Stream must not be null for mTLS identity");
         }
-        final byte[] expectedPinBytes;
-        try {
-            expectedPinBytes = LockHashEngine.decodeHex(pinnedServerSpkiSha256Hex.trim());
-        } catch (IllegalArgumentException ex) {
-            throw new GeneralSecurityException("Invalid SPKI SHA-256 hex pin", ex);
-        }
-        if (expectedPinBytes.length != 32) {
-            throw new GeneralSecurityException("Invalid 64-hex SPKI SHA-256 pin length");
-        }
-        KeyManager[] keyManagers = null;
-        if (clientPkcs12Stream != null) {
-            KeyStore clientStore = KeyStore.getInstance("PKCS12");
-            clientStore.load(clientPkcs12Stream, keystorePassword);
-            KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
-            kmf.init(clientStore, keystorePassword);
-            keyManagers = kmf.getKeyManagers();
-        }
-        TrustManager pinnedTrustManager = new SpkiPinnedTrustManager(expectedPinBytes);
-        SSLContext sslContext = SSLContext.getInstance(TLS_PROTOCOL);
-        sslContext.init(keyManagers, new TrustManager[]{pinnedTrustManager}, new SecureRandom());
-        return sslContext;
+        KeyStore clientStore = KeyStore.getInstance("PKCS12");
+        clientStore.load(clientPkcs12Stream, keystorePassword);
+        KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+        kmf.init(clientStore, keystorePassword);
+        return createPinnedSslContext(kmf.getKeyManagers(), pinnedServerSpkiSha256Hex);
     }
 
     public static SSLContext createServerSslContext(
@@ -187,18 +207,49 @@ public final class PinnedMtlsFactory {
             int connectTimeoutMs,
             int readTimeoutMs
     ) throws IOException {
+        if (sslContext == null) {
+            throw new IllegalArgumentException("sslContext must not be null");
+        }
         Socket raw = new Socket();
-        raw.setTcpNoDelay(true);
-        raw.setKeepAlive(true);
-        raw.connect(new InetSocketAddress(host, port), connectTimeoutMs);
-        SSLSocket sslSocket = (SSLSocket) sslContext.getSocketFactory().createSocket(raw, host, port, true);
-        hardenClientSocket(sslSocket);
-        int handshakeTimeout = readTimeoutMs > 0 ? readTimeoutMs : Math.max(connectTimeoutMs, 10_000);
-        sslSocket.setSoTimeout(handshakeTimeout);
-        sslSocket.startHandshake();
-        sslSocket.setKeepAlive(true);
-        sslSocket.setSoTimeout(Math.max(0, readTimeoutMs));
-        return sslSocket;
+        SSLSocket sslSocket = null;
+        try {
+            raw.setTcpNoDelay(true);
+            raw.setKeepAlive(true);
+            raw.connect(new InetSocketAddress(host, port), connectTimeoutMs);
+            sslSocket = (SSLSocket) sslContext.getSocketFactory().createSocket(raw, host, port, true);
+            hardenClientSocket(sslSocket);
+            int handshakeTimeout = readTimeoutMs > 0 ? readTimeoutMs : Math.max(connectTimeoutMs, 10_000);
+            sslSocket.setSoTimeout(handshakeTimeout);
+            sslSocket.startHandshake();
+            sslSocket.setKeepAlive(true);
+            sslSocket.setSoTimeout(Math.max(0, readTimeoutMs));
+            return sslSocket;
+        } catch (Throwable t) {
+            if (sslSocket != null) {
+                try {
+                    sslSocket.close();
+                } catch (Throwable closeEx) {
+                    t.addSuppressed(closeEx);
+                }
+            }
+            try {
+                if (!raw.isClosed()) {
+                    raw.close();
+                }
+            } catch (Throwable closeEx) {
+                t.addSuppressed(closeEx);
+            }
+            if (t instanceof IOException ioEx) {
+                throw ioEx;
+            }
+            if (t instanceof RuntimeException rtEx) {
+                throw rtEx;
+            }
+            if (t instanceof Error err) {
+                throw err;
+            }
+            throw new IOException("Pinned TLS 1.3 mTLS connection failed", t);
+        }
     }
 
     public static void hardenServerSocket(SSLServerSocket serverSocket) {
@@ -256,10 +307,10 @@ public final class PinnedMtlsFactory {
         return selected.toArray(new String[0]);
     }
 
-    private static final class SpkiPinnedTrustManager extends X509ExtendedTrustManager {
+    static final class SpkiPinnedTrustManager extends X509ExtendedTrustManager {
         private final byte[] expectedSpkiSha256;
 
-        private SpkiPinnedTrustManager(byte[] expectedSpkiSha256) {
+        SpkiPinnedTrustManager(byte[] expectedSpkiSha256) {
             this.expectedSpkiSha256 = expectedSpkiSha256.clone();
         }
 

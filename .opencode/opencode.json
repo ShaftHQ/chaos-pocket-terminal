@@ -1,0 +1,19 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "instructions": [
+    "AGENTS.md"
+  ],
+  "watcher": {
+    "ignore": [
+      ".rogterm-secrets/**",
+      "**/*.p12",
+      "**/*.pfx",
+      "**/*.jks",
+      "**/*.keystore",
+      "**/rogterm-lock.properties",
+      "lock-bundle*.json",
+      "pairing.yaml",
+      "devices.json"
+    ]
+  }
+}

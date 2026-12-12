@@ -9,11 +9,12 @@ import android.view.View;
 import android.view.Window;
 import android.view.WindowInsetsController;
 import io.shafthq.rogterm.core.AnsiTerminalBuffer;
+import java.util.Locale;
 
 /**
  * High-contrast Dark and Light theme palettes, persisted user preferences (theme mode &
  * notifications toggle), system bar icon polarity helpers, and Light-Mode ANSI terminal
- * color contrast adaptation for ROG Pocket Term (API 29-35).
+ * color contrast adaptation for Chaos Pocket Terminal (API 29-35).
  */
 public final class ThemePalette {
 
@@ -35,7 +36,7 @@ public final class ThemePalette {
                 return SYSTEM;
             }
             try {
-                return ThemeMode.valueOf(raw.trim().toUpperCase(java.util.Locale.ROOT));
+                return ThemeMode.valueOf(raw.trim().toUpperCase(Locale.ROOT));
             } catch (IllegalArgumentException ignored) {
                 return SYSTEM;
             }
@@ -45,6 +46,10 @@ public final class ThemePalette {
     private static final String APP_PREFS_NAME = "rogterm_app_prefs";
     private static final String KEY_THEME_MODE = "theme_mode";
     private static final String KEY_NOTIFICATIONS_ENABLED = "notifications_enabled";
+
+    /** Zero-allocation per-thread HSV scratch buffer for 60 Hz Light-Mode ANSI color adaptation. */
+    private static final ThreadLocal<float[]> HSV_SCRATCH =
+            ThreadLocal.withInitial(() -> new float[3]);
 
     public static final ThemePalette DARK =
             new ThemePalette(
@@ -275,6 +280,14 @@ public final class ThemePalette {
             return;
         }
         try {
+            View decor = window.getDecorView();
+            if (decor != null) {
+                // Ensure API 35+ edge-to-edge system bar inset surfaces match bgCarbon cleanly
+                decor.setBackgroundColor(bgCarbon);
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                window.setNavigationBarContrastEnforced(false);
+            }
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
                 window.setStatusBarColor(bgCarbon);
                 window.setNavigationBarColor(bgCarbon);
@@ -287,16 +300,13 @@ public final class ThemePalette {
                                     | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
                     controller.setSystemBarsAppearance(isLight ? mask : 0, mask);
                 }
-            } else {
-                View decor = window.getDecorView();
-                if (decor != null) {
-                    int flags = decor.getSystemUiVisibility();
-                    int lightFlags =
-                            View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
-                                    | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
-                    flags = isLight ? (flags | lightFlags) : (flags & ~lightFlags);
-                    decor.setSystemUiVisibility(flags);
-                }
+            } else if (decor != null) {
+                int flags = decor.getSystemUiVisibility();
+                int lightFlags =
+                        View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                                | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                flags = isLight ? (flags | lightFlags) : (flags & ~lightFlags);
+                decor.setSystemUiVisibility(flags);
             }
         } catch (RuntimeException ignored) {
         }
@@ -333,7 +343,7 @@ public final class ThemePalette {
                     return 0xFF000000 | (inv << 16) | (inv << 8) | Math.min(255, inv + 12);
                 }
                 // Chromatic bright ANSI colors (yellow, cyan, green, etc.) -> darken preserving hue
-                float[] hsv = new float[3];
+                float[] hsv = HSV_SCRATCH.get();
                 Color.RGBToHSV(r, g, b, hsv);
                 hsv[1] = Math.min(1.0f, Math.max(hsv[1], 0.65f));
                 hsv[2] = Math.min(hsv[2], 0.52f);

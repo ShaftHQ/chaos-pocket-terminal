@@ -261,7 +261,7 @@ public final class TerminalAgentStateDetector {
             "(?i)Are you sure you want to continue connecting\\s*\\(yes/no(?:/\\[fingerprint\\])?\\)\\?\\s*$");
 
     private static final Pattern NI3_PAUSE_OVERWRITE_TAIL = Pattern.compile(
-            "(?i)(?:Press\\s+(?:Enter|RETURN|any\\s+key)\\s+to\\s+continue|"
+            "(?i)(?:Press\\s+(?:Enter|RETURN|SPACE|any\\s+key)\\s+to\\s+continue|"
                     + "Overwrite\\s+.+\\?\\s*(?:\\[y/n[^\\]]*\\]|\\(y/n[^\\)]*\\))?)\\s*$");
 
     private static final Pattern SECRET_PROMPT_REDACT_PATTERN = Pattern.compile(
@@ -310,8 +310,12 @@ public final class TerminalAgentStateDetector {
     private static final Pattern CLI_HELP_OPTION_LINE = Pattern.compile(
             "^\\s*(?:-[a-zA-Z0-9](?:,\\s*--[a-zA-Z0-9][a-zA-Z0-9\\-]*)?|--[a-zA-Z0-9][a-zA-Z0-9\\-]*)\\s{2,}\\S+");
 
+    // RETRO-CARBON-03: Preserve intra-word English contractions while stripping standalone single-quoted spans
     private static final Pattern INLINE_CODE_OR_DOUBLE_QUOTED_SPAN = Pattern.compile(
-            "`[^`]*`|\"[^\"]*\"|'[^']*'");
+            "`[^`]*`|\"[^\"]*\"|(?<!\\p{L})'[^'\\r\\n]+'(?!\\p{L})");
+
+    private static final Pattern PAUSE_ANY_KEY_PROMPT_PATTERN = Pattern.compile(
+            "(?i)\\bPress\\s+(?:Enter|RETURN|SPACE|any\\s+key)\\s+to\\s+continue\\b");
 
     private static final Pattern ANSI_OSC_STRIP = Pattern.compile(
             "\\u001B\\][^\\u0007\\u001B]*(?:\\u0007|\\u001B\\\\)");
@@ -350,8 +354,15 @@ public final class TerminalAgentStateDetector {
     private String lastAlertedPromptFingerprint = "";
     private boolean resumedWorkingSinceLastPrompt = false;
     private boolean awaitingPostApprovalRedraw = false;
+    private boolean pausePromptLatched = false;
     private long lastApprovalInputAtMs = -1L;
     private long approvalViewportRevision = -1L;
+
+    private boolean approxInEsc = false;
+    private boolean approxInCsi = false;
+    private boolean approxInOsc = false;
+    private boolean approxOscSawEsc = false;
+    private int approxEscapeLen = 0;
 
     private long turnStartedAtMs = -1L;
     private boolean turnSawExplicitWork = false;
@@ -605,10 +616,19 @@ public final class TerminalAgentStateDetector {
         if (!wasInPasteAtStart && !touchedBracketedPaste && !inBracketedPaste) {
             int b0 = inputBytes[0] & 0xFF;
             if (inputBytes.length == 1) {
-                hasEscOrActionChord = (b0 == 0x1B) || isSingleActionKey(b0);
+                hasEscOrActionChord = (b0 == 0x1B)
+                        || isSingleActionKey(b0)
+                        || (b0 == 0x20 && isActivePausePromptLatched());
             } else if (inputBytes.length == 2) {
                 int b1 = inputBytes[1] & 0xFF;
                 hasEscOrActionChord = isSingleActionKey(b0) && (b1 == '\r' || b1 == '\n');
+            } else if (isKittyEscapeCsiU(inputBytes)) {
+                hasEscOrActionChord = true;
+            } else if (isKittyEnterCsiU(inputBytes, 0)) {
+                hasSubmittedNewline = true;
+            } else if (isSingleActionKey(b0) && isKittyEnterCsiU(inputBytes, 1)) {
+                hasEscOrActionChord = true;
+                hasSubmittedNewline = true;
             }
         }
 
@@ -636,10 +656,12 @@ public final class TerminalAgentStateDetector {
             if (hasCtrlC) {
                 state = ActivityState.IDLE;
                 awaitingPostApprovalRedraw = false;
+                pausePromptLatched = false;
                 cleanBellPending = false;
             } else if (hasSubmittedNewline || hasEscOrActionChord) {
                 state = ActivityState.WORKING;
                 awaitingPostApprovalRedraw = true;
+                pausePromptLatched = false;
                 lastApprovalInputAtMs = nowMillis;
                 approvalViewportRevision = shadowBuffer.outputRevision();
                 explicitWorkEndedAtMs = -1L;
@@ -680,6 +702,7 @@ public final class TerminalAgentStateDetector {
         hasObservedLiveActivitySinceBootstrap = false;
         firstStreamingCandidateAtMs = -1L;
         streamingPrintableChars = 0;
+        resetApproxEscapeCounterState();
         cachedViewportRevision = -1L;
         cachedW2Revision = -1L;
         cachedPromptRevision = -1L;
@@ -768,7 +791,7 @@ public final class TerminalAgentStateDetector {
                 && hookSignal.isPresent()
                 && hookAgeMs <= HOOK_SIGNAL_MAX_AGE_MS
                 && hookAgeMs >= -HOOK_SIGNAL_FUTURE_SKEW_MS
-                && hookSignal.timestampMs() > hookInvalidatedBeforeTsMs)
+                && hookSignal.timestampMs() >= hookInvalidatedBeforeTsMs)
                 ? hookSignal
                 : null;
         boolean hookHasActiveSubagents = activeHook != null && activeHook.activeSubagents() > 0;
@@ -815,8 +838,11 @@ public final class TerminalAgentStateDetector {
                 this.cleanBellPending = false;
                 this.oscProgressClearedFastTrack = false;
                 AlertEmission alert = null;
-                if (currentTurnId > lastFinishedAlertedTurnId) {
+                boolean cooldownElapsed = lastFinishedAlertAtMs < 0L
+                        || (nowMillis - lastFinishedAlertAtMs) >= TASK_FINISHED_COOLDOWN_MS;
+                if (currentTurnId > lastFinishedAlertedTurnId && cooldownElapsed) {
                     lastFinishedAlertedTurnId = currentTurnId;
+                    lastFinishedAlertAtMs = nowMillis;
                     String preview = sanitizeAlertPreview(
                             oscNotif.body().isEmpty() ? combinedOsc : oscNotif.body());
                     if (preview.isEmpty()) {
@@ -1306,6 +1332,7 @@ public final class TerminalAgentStateDetector {
         lastNonEchoOutputInTurnAtMs = (lastNonEchoOutputMillis >= startAtMs) ? lastNonEchoOutputMillis : -1L;
         resumedWorkingSinceLastPrompt = false;
         awaitingPostApprovalRedraw = false;
+        pausePromptLatched = false;
         lastApprovalInputAtMs = -1L;
         approvalViewportRevision = -1L;
         persistentPromptObservedDuringTurn = false;
@@ -1334,6 +1361,10 @@ public final class TerminalAgentStateDetector {
                 && (!samePromptAsLast || resumedWorkingSinceLastPrompt);
 
         this.state = ActivityState.NEEDS_INPUT;
+        this.pausePromptLatched = (rawFingerprintText != null
+                        && PAUSE_ANY_KEY_PROMPT_PATTERN.matcher(rawFingerprintText).find())
+                || (sanitizedPreview != null
+                        && PAUSE_ANY_KEY_PROMPT_PATTERN.matcher(sanitizedPreview).find());
         this.agentIdlePromptStableSinceMs = -1L;
         AlertEmission alert = null;
         if (shouldEmit) {
@@ -2097,40 +2128,139 @@ public final class TerminalAgentStateDetector {
         return "";
     }
 
-    private static int countApproxPrintableBytes(byte[] chunk, int offset, int length) {
+    private boolean isActivePausePromptLatched() {
+        if (state != ActivityState.NEEDS_INPUT) {
+            return false;
+        }
+        if (pausePromptLatched) {
+            return true;
+        }
+        List<String> nonEmpty = collectNonEmptyLines(getViewportPlainLines());
+        int start = Math.max(0, nonEmpty.size() - 4);
+        for (int i = start; i < nonEmpty.size(); i++) {
+            if (PAUSE_ANY_KEY_PROMPT_PATTERN.matcher(nonEmpty.get(i)).find()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isKittyEscapeCsiU(byte[] b) {
+        return matchesKittyCsiUCode(b, 0, "27");
+    }
+
+    private static boolean isKittyEnterCsiU(byte[] b, int offset) {
+        return matchesKittyCsiUCode(b, offset, "13");
+    }
+
+    private static boolean matchesKittyCsiUCode(byte[] b, int offset, String codeDigits) {
+        int codeLen = codeDigits.length();
+        // Minimum: ESC [ <codeDigits> u
+        if (b == null || b.length - offset < codeLen + 3) {
+            return false;
+        }
+        if ((b[offset] & 0xFF) != 0x1B || (b[offset + 1] & 0xFF) != '[') {
+            return false;
+        }
+        for (int i = 0; i < codeLen; i++) {
+            if ((b[offset + 2 + i] & 0xFF) != codeDigits.charAt(i)) {
+                return false;
+            }
+        }
+        int idx = offset + 2 + codeLen;
+        if (idx == b.length - 1 && (b[idx] & 0xFF) == 'u') {
+            return true;
+        }
+        if ((b[idx] & 0xFF) != ';' && (b[idx] & 0xFF) != ':') {
+            return false;
+        }
+        idx++;
+        if (idx >= b.length - 1 || (b[b.length - 1] & 0xFF) != 'u') {
+            return false;
+        }
+        for (int i = idx; i < b.length - 1; i++) {
+            int c = b[i] & 0xFF;
+            boolean ok = (c >= '0' && c <= '9') || c == ';' || c == ':';
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void resetApproxEscapeCounterState() {
+        approxInEsc = false;
+        approxInCsi = false;
+        approxInOsc = false;
+        approxOscSawEsc = false;
+        approxEscapeLen = 0;
+    }
+
+    int countApproxPrintableBytes(byte[] chunk, int offset, int length) {
         int count = 0;
-        boolean inEsc = false;
-        boolean inCsi = false;
-        boolean inOsc = false;
         int end = offset + length;
         for (int i = offset; i < end; i++) {
             int b = chunk[i] & 0xFF;
-            if (inOsc) {
-                if (b == 0x07) {
-                    inOsc = false;
-                } else if (b == 0x1B && i + 1 < end && (chunk[i + 1] & 0xFF) == '\\') {
-                    inOsc = false;
-                    i++;
+            if (approxInOsc) {
+                if (approxOscSawEsc) {
+                    approxOscSawEsc = false;
+                    approxInOsc = false;
+                    approxEscapeLen = 0;
+                    if (b == '\\') {
+                        continue;
+                    }
+                    if (b == '[') {
+                        approxInCsi = true;
+                    } else if (b == ']') {
+                        approxInOsc = true;
+                    }
+                    continue;
+                }
+                if (b == 0x07 || b == 0x9C || b == 0x18 || b == 0x1A) {
+                    approxInOsc = false;
+                    approxEscapeLen = 0;
+                } else if (b == 0x1B) {
+                    approxOscSawEsc = true;
+                } else if (++approxEscapeLen >= 4096) {
+                    approxInOsc = false;
+                    approxEscapeLen = 0;
                 }
                 continue;
             }
-            if (inCsi) {
-                if (b >= 0x40 && b <= 0x7E) {
-                    inCsi = false;
+            if (approxInCsi) {
+                if (b == 0x18 || b == 0x1A) {
+                    approxInCsi = false;
+                    approxEscapeLen = 0;
+                } else if (b == 0x1B) {
+                    approxInCsi = false;
+                    approxInEsc = true;
+                    approxEscapeLen = 0;
+                } else if (b >= 0x40 && b <= 0x7E) {
+                    approxInCsi = false;
+                    approxEscapeLen = 0;
+                } else if (b >= 0x20 && b <= 0x3F) {
+                    if (++approxEscapeLen >= 256) {
+                        approxInCsi = false;
+                        approxEscapeLen = 0;
+                    }
+                } else if (b >= 0x20 && b != 0x7F) {
+                    approxInCsi = false;
+                    approxEscapeLen = 0;
                 }
                 continue;
             }
-            if (inEsc) {
-                inEsc = false;
+            if (approxInEsc) {
+                approxInEsc = false;
+                approxEscapeLen = 0;
                 if (b == '[') {
-                    inCsi = true;
+                    approxInCsi = true;
                 } else if (b == ']') {
-                    inOsc = true;
+                    approxInOsc = true;
                 }
                 continue;
             }
             if (b == 0x1B) {
-                inEsc = true;
+                approxInEsc = true;
             } else if (b >= 0x20 && b != 0x7F && (b & 0xC0) != 0x80) {
                 count++;
             }

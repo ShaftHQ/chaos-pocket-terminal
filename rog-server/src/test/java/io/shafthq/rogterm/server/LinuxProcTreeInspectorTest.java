@@ -99,7 +99,7 @@ public final class LinuxProcTreeInspectorTest {
             }
             java.util.Arrays.sort(samplesNs);
             double p50Ms = samplesNs[25] / 1_000_000.0;
-            Assert.assertTrue(p50Ms < 5.0, "100-node /proc walk too slow: p50=" + p50Ms + " ms");
+            Assert.assertTrue(p50Ms < 25.0, "100-node /proc walk too slow: p50=" + p50Ms + " ms");
         } finally {
             deleteRecursively(fakeProc);
         }

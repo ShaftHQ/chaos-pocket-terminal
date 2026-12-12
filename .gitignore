@@ -1,6 +1,7 @@
 # Build outputs
 target/
 build/
+dist/
 .gradle/
 local.properties
 *.class
@@ -8,16 +9,29 @@ local.properties
 *.ap_
 *.idsig
 
-# Private hardware lock secrets & generated mTLS keystores (NEVER commit live device keys!)
+# Private hardware lock secrets, generated mTLS keystores & runtime state (NEVER commit live keys!)
+.rogterm-secrets/
 *.p12
+*.pfx
 *.jks
 *.keystore
 rogterm-lock.properties
 android-app/src/main/assets/rogterm-client.p12
 android-app/src/main/assets/rogterm-lock.properties
+android-app/src/main/assets/certs/
 rog-server/src/main/resources/rogterm-server.p12
 rog-server/src/main/resources/rogterm-lock.properties
+rog-server/src/main/resources/certs/
 lock-bundle.json
+lock-bundle*.json
+pairing.yaml
+devices.json
+server-retrospective.ndjson*
+runtime-status.json
+daemon.properties
+host-dock-seal.hmac
+trivy-results.json
+trivy-results.sarif
 
 # IDE / OS
 .idea/

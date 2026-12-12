@@ -9,7 +9,7 @@
         <version>1.0.0</version>
     </parent>
     <artifactId>protocol-core</artifactId>
-    <name>ROG Pocket Term :: Protocol &amp; Crypto Core</name>
+    <name>Chaos Pocket Terminal — Protocol Core</name>
 
     <dependencies>
         <dependency>
@@ -27,6 +27,10 @@
                 <version>3.13.0</version>
                 <configuration>
                     <release>17</release>
+                    <compilerArgs>
+                        <arg>-Xlint:all,-serial</arg>
+                        <arg>-Werror</arg>
+                    </compilerArgs>
                 </configuration>
             </plugin>
             <plugin>

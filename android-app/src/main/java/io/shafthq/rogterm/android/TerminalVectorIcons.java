@@ -12,7 +12,8 @@ import android.graphics.drawable.Drawable;
 /**
  * Pure anti-aliased {@link Canvas} vector {@link Path} icons for Chaos Pocket Terminal.
  * Eliminates OEM Android ROM font-glyph variance and optical off-centering on critical terminal
- * controls (Send action arrow, Backspace toolbar key, and Top-Bar Background Watch Bell).
+ * controls (Send action arrow, Backspace toolbar key, Watch Bell, Edit Pencil, Copy, More Vert,
+ * Plus, and Settings Gear).
  */
 public abstract class TerminalVectorIcons extends Drawable {
 
@@ -74,6 +75,36 @@ public abstract class TerminalVectorIcons extends Drawable {
      */
     public static Drawable createEditPencilDrawable(float density, int iconColor) {
         return new EditPencilVectorDrawable(density, iconColor);
+    }
+
+    /**
+     * Crisp geometric overlapping-sheets copy vector ({@code 20dp x 20dp},
+     * {@code strokeWidth = 1.75f * density}).
+     */
+    public static Drawable createCopyDrawable(float density, int iconColor) {
+        return new CopyVectorDrawable(density, iconColor);
+    }
+
+    /**
+     * Crisp geometric 3-dot vertical overflow vector ({@code 20dp x 20dp}, filled circles).
+     */
+    public static Drawable createMoreVertDrawable(float density, int iconColor) {
+        return new MoreVertVectorDrawable(density, iconColor);
+    }
+
+    /**
+     * Crisp geometric plus vector ({@code 20dp x 20dp}, {@code strokeWidth = 2.0f * density}).
+     */
+    public static Drawable createPlusDrawable(float density, int iconColor) {
+        return new PlusVectorDrawable(density, iconColor);
+    }
+
+    /**
+     * Crisp geometric 8-tooth settings gear vector ({@code 20dp x 20dp},
+     * {@code strokeWidth = 1.75f * density}).
+     */
+    public static Drawable createSettingsGearDrawable(float density, int iconColor) {
+        return new SettingsGearVectorDrawable(density, iconColor);
     }
 
     @Override
@@ -330,6 +361,153 @@ public abstract class TerminalVectorIcons extends Drawable {
             pencilPath.moveTo(cx + (0.6f * u), cy + (5.8f * u));
             pencilPath.lineTo(cx + (6.0f * u), cy + (5.8f * u));
             canvas.drawPath(pencilPath, strokePaint);
+        }
+    }
+
+    private static final class CopyVectorDrawable extends TerminalVectorIcons {
+        private final RectF frontRect = new RectF();
+        private final Path backSheetPath = new Path();
+
+        CopyVectorDrawable(float density, int iconColor) {
+            super(density, iconColor, 1.75f, 20f, 20f);
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            if (b.isEmpty()) {
+                return;
+            }
+            float span = Math.min(b.width(), b.height());
+            float scale = Math.min(1f, span / (20f * density));
+            strokePaint.setStrokeWidth(Math.max(1f, baseStrokeWidthPx * scale));
+            float u = density * scale;
+
+            float cx = b.exactCenterX();
+            float cy = b.exactCenterY();
+            float r = 1.8f * u;
+
+            // Back offset open path (left + top edges of second sheet behind front rect)
+            backSheetPath.rewind();
+            backSheetPath.moveTo(cx - (2.5f * u), cy + (3.0f * u));
+            backSheetPath.lineTo(cx - (6.5f * u) + r, cy + (3.0f * u));
+            backSheetPath.quadTo(
+                    cx - (6.5f * u),
+                    cy + (3.0f * u),
+                    cx - (6.5f * u),
+                    cy + (3.0f * u) - r);
+            backSheetPath.lineTo(cx - (6.5f * u), cy - (7.0f * u) + r);
+            backSheetPath.quadTo(
+                    cx - (6.5f * u),
+                    cy - (7.0f * u),
+                    cx - (6.5f * u) + r,
+                    cy - (7.0f * u));
+            backSheetPath.lineTo(cx + (2.5f * u) - r, cy - (7.0f * u));
+            backSheetPath.quadTo(
+                    cx + (2.5f * u),
+                    cy - (7.0f * u),
+                    cx + (2.5f * u),
+                    cy - (7.0f * u) + r);
+            backSheetPath.lineTo(cx + (2.5f * u), cy - (2.5f * u));
+            canvas.drawPath(backSheetPath, strokePaint);
+
+            // Front rounded rect
+            frontRect.set(
+                    cx - (2.5f * u),
+                    cy - (2.5f * u),
+                    cx + (6.5f * u),
+                    cy + (7.5f * u));
+            canvas.drawRoundRect(frontRect, r, r, strokePaint);
+        }
+    }
+
+    private static final class MoreVertVectorDrawable extends TerminalVectorIcons {
+        MoreVertVectorDrawable(float density, int iconColor) {
+            super(density, iconColor, 1.75f, 20f, 20f);
+            strokePaint.setStyle(Paint.Style.FILL);
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            if (b.isEmpty()) {
+                return;
+            }
+            float span = Math.min(b.width(), b.height());
+            float scale = Math.min(1f, span / (20f * density));
+            float u = density * scale;
+
+            float cx = b.exactCenterX();
+            float cy = b.exactCenterY();
+            float dotR = 1.65f * u;
+
+            canvas.drawCircle(cx, cy - (5.5f * u), dotR, strokePaint);
+            canvas.drawCircle(cx, cy, dotR, strokePaint);
+            canvas.drawCircle(cx, cy + (5.5f * u), dotR, strokePaint);
+        }
+    }
+
+    private static final class PlusVectorDrawable extends TerminalVectorIcons {
+        PlusVectorDrawable(float density, int iconColor) {
+            super(density, iconColor, 2.0f, 20f, 20f);
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            if (b.isEmpty()) {
+                return;
+            }
+            float span = Math.min(b.width(), b.height());
+            float scale = Math.min(1f, span / (20f * density));
+            strokePaint.setStrokeWidth(Math.max(1f, baseStrokeWidthPx * scale));
+            float u = density * scale;
+
+            float cx = b.exactCenterX();
+            float cy = b.exactCenterY();
+            float arm = 6.5f * u;
+
+            canvas.drawLine(cx - arm, cy, cx + arm, cy, strokePaint);
+            canvas.drawLine(cx, cy - arm, cx, cy + arm, strokePaint);
+        }
+    }
+
+    private static final class SettingsGearVectorDrawable extends TerminalVectorIcons {
+        SettingsGearVectorDrawable(float density, int iconColor) {
+            super(density, iconColor, 1.75f, 20f, 20f);
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            if (b.isEmpty()) {
+                return;
+            }
+            float span = Math.min(b.width(), b.height());
+            float scale = Math.min(1f, span / (20f * density));
+            strokePaint.setStrokeWidth(Math.max(1f, baseStrokeWidthPx * scale));
+            float u = density * scale;
+
+            float cx = b.exactCenterX();
+            float cy = b.exactCenterY();
+            float innerR = 2.6f * u;
+            float ringR = 5.4f * u;
+            float tipR = 7.6f * u;
+
+            canvas.drawCircle(cx, cy, innerR, strokePaint);
+            canvas.drawCircle(cx, cy, ringR, strokePaint);
+
+            for (int i = 0; i < 8; i++) {
+                double rad = i * (Math.PI / 4.0);
+                float cos = (float) Math.cos(rad);
+                float sin = (float) Math.sin(rad);
+                canvas.drawLine(
+                        cx + (ringR * cos),
+                        cy + (ringR * sin),
+                        cx + (tipR * cos),
+                        cy + (tipR * sin),
+                        strokePaint);
+            }
         }
     }
 }

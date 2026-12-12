@@ -1,0 +1,24 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(.rogterm-secrets/**)",
+      "Read(**/*.p12)",
+      "Read(**/*.pfx)",
+      "Read(**/*.jks)",
+      "Read(**/*.keystore)",
+      "Read(**/rogterm-lock.properties)",
+      "Read(lock-bundle*.json)",
+      "Read(pairing.yaml)",
+      "Read(devices.json)",
+      "Edit(.rogterm-secrets/**)",
+      "Edit(**/*.p12)",
+      "Edit(**/*.pfx)",
+      "Edit(**/*.jks)",
+      "Edit(**/*.keystore)",
+      "Edit(**/rogterm-lock.properties)",
+      "Edit(lock-bundle*.json)",
+      "Edit(pairing.yaml)",
+      "Edit(devices.json)"
+    ]
+  }
+}

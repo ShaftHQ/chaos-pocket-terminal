@@ -1,7 +1,10 @@
 package io.shafthq.rogterm.server;
 
 import io.shafthq.rogterm.core.LockHashEngine;
+import io.shafthq.rogterm.core.StrictJson;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.math.BigInteger;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -11,6 +14,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.AlgorithmParameters;
 import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
+import java.security.MessageDigest;
 import java.security.PublicKey;
 import java.security.Signature;
 import java.security.interfaces.ECPublicKey;
@@ -22,22 +26,23 @@ import java.security.spec.ECPublicKeySpec;
 import java.security.spec.RSAPublicKeySpec;
 import java.time.Clock;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Pure-Java 17 Google OIDC {@code id_token} JWT verifier with JWKS {@code Cache-Control: max-age}
- * caching, RS256 &amp; ES256 signature verification, strict OIDC claim validation, and constant-time
+ * Pure-Java 17 Google OIDC {@code id_token} JWT verifier with lock-free {@code Cache-Control: max-age}
+ * JWKS reads, single-flight HTTPS refresh outside read locks (RETRO-CARBON-11), {@code 256 KiB}
+ * HTTP body cap, {@code 15s} failure backoff, {@code 24h} pinned-{@code kid} stale-if-error resilience,
+ * RS256 &amp; ES256 signature verification, {@code azp}/{@code iat} validation, and constant-time
  * PBKDF2-HMAC-SHA256 identity lock matching.
  */
 public final class GoogleOidcVerifier {
@@ -46,21 +51,36 @@ public final class GoogleOidcVerifier {
     public static final String USER_AGENT =
             "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)";
     public static final long CLOCK_SKEW_SECONDS = 30L;
+    public static final int MAX_JWT_CHARS = 16_384;
+    public static final int MAX_JWKS_BYTES = 256 * 1024;
+    public static final int JWT_JSON_MAX_DEPTH = 16;
+    public static final long REFRESH_FAILURE_BACKOFF_SECONDS = 15L;
+    public static final long STALE_IF_ERROR_MAX_SECONDS = 86_400L;
+
     private static final long DEFAULT_CACHE_MAX_AGE_SECONDS = 300L;
     private static final long MIN_CACHE_MAX_AGE_SECONDS = 30L;
     private static final long MAX_CACHE_MAX_AGE_SECONDS = 86_400L;
     private static final long UNKNOWN_KID_REFRESH_COOLDOWN_SECONDS = 30L;
+    private static final long NO_FAILURE_SENTINEL_EPOCH_SEC = Long.MIN_VALUE / 4L;
     private static final Pattern MAX_AGE_PATTERN =
             Pattern.compile("(?i)(?:^|[\\s,])max-age\\s*=\\s*(\\d+)");
+
+    private record JwkKeyEntry(String kid, String alg, PublicKey publicKey) {
+    }
+
+    private record JwksCacheSnapshot(
+            Map<String, JwkKeyEntry> keysByKid,
+            long fetchedAtEpochSec,
+            long expiresAtEpochSec) {
+    }
 
     private final BuildLockConfig config;
     private final JwksProvider jwksProvider;
     private final Clock clock;
 
-    private final Object cacheLock = new Object();
-    private Map<String, JwkKeyEntry> cachedKeysByKid = Map.of();
-    private long cacheExpiresAtEpochSec = 0L;
-    private long lastFetchedAtEpochSec = 0L;
+    private final ReentrantLock refreshFetchLock = new ReentrantLock();
+    private volatile JwksCacheSnapshot cacheSnapshot = new JwksCacheSnapshot(Map.of(), 0L, 0L);
+    private volatile long lastFailedRefreshAtEpochSec = NO_FAILURE_SENTINEL_EPOCH_SEC;
 
     public GoogleOidcVerifier(BuildLockConfig config) {
         this(config, new HttpGoogleJwksProvider(), Clock.systemUTC());
@@ -95,7 +115,12 @@ public final class GoogleOidcVerifier {
         }
     }
 
-    private record JwkKeyEntry(String kid, String alg, PublicKey publicKey) {
+    public long jwksCacheAgeSeconds() {
+        JwksCacheSnapshot snap = this.cacheSnapshot;
+        if (snap.keysByKid().isEmpty()) {
+            return -1L;
+        }
+        return Math.max(0L, clock.instant().getEpochSecond() - snap.fetchedAtEpochSec());
     }
 
     /**
@@ -105,7 +130,13 @@ public final class GoogleOidcVerifier {
         if (idToken == null || idToken.isBlank()) {
             return new VerificationResult.Rejected("Missing id_token");
         }
+        if (idToken.length() > MAX_JWT_CHARS) {
+            return new VerificationResult.Rejected("JWT exceeds 16 KiB size cap");
+        }
         String token = idToken.trim();
+        if (token.length() > MAX_JWT_CHARS) {
+            return new VerificationResult.Rejected("JWT exceeds 16 KiB size cap");
+        }
         int firstDot = token.indexOf('.');
         int secondDot = (firstDot > 0) ? token.indexOf('.', firstDot + 1) : -1;
         if (firstDot <= 0 || secondDot <= firstDot + 1 || secondDot >= token.length() - 1) {
@@ -126,8 +157,10 @@ public final class GoogleOidcVerifier {
             byte[] headerBytes = Base64.getUrlDecoder().decode(headerB64);
             byte[] payloadBytes = Base64.getUrlDecoder().decode(payloadB64);
             signatureBytes = Base64.getUrlDecoder().decode(sigB64);
-            header = parseJsonObject(new String(headerBytes, StandardCharsets.UTF_8));
-            payload = parseJsonObject(new String(payloadBytes, StandardCharsets.UTF_8));
+            header = StrictJson.parseObject(
+                    new String(headerBytes, StandardCharsets.UTF_8), MAX_JWT_CHARS, JWT_JSON_MAX_DEPTH);
+            payload = StrictJson.parseObject(
+                    new String(payloadBytes, StandardCharsets.UTF_8), MAX_JWT_CHARS, JWT_JSON_MAX_DEPTH);
         } catch (IllegalArgumentException e) {
             return new VerificationResult.Rejected("Invalid Base64URL or JSON in JWT: " + e.getMessage());
         }
@@ -175,17 +208,40 @@ public final class GoogleOidcVerifier {
             return new VerificationResult.Rejected("JWT aud claim does not match configured googleOauthClientId");
         }
 
+        // RETRO-CARBON-11: Validate azp whenever present in payload
+        if (payload.containsKey("azp")) {
+            Object azpObj = payload.get("azp");
+            if (azpObj != null) {
+                String azp = asString(azpObj);
+                if (azp == null || !constantTimeEqualsUtf8(azp, config.googleOauthClientId())) {
+                    return new VerificationResult.Rejected(
+                            "JWT azp claim does not match configured googleOauthClientId");
+                }
+            }
+        }
+
         Long exp = asEpochSeconds(payload.get("exp"));
         if (exp == null) {
             return new VerificationResult.Rejected("Missing numeric JWT exp claim");
         }
         long nowSec = clock.instant().getEpochSecond();
-        if ((exp + CLOCK_SKEW_SECONDS) <= nowSec) {
+        if (exp <= (nowSec - CLOCK_SKEW_SECONDS)) {
             return new VerificationResult.Rejected("JWT id_token has expired");
         }
 
+        if (payload.containsKey("iat") && payload.get("iat") != null) {
+            Long iat = asEpochSeconds(payload.get("iat"));
+            if (iat == null) {
+                return new VerificationResult.Rejected("Malformed non-numeric JWT iat claim");
+            }
+            long maxFutureIatSkew = config.lockedBuild() ? CLOCK_SKEW_SECONDS : 1_800L;
+            if (iat > exp || iat > (nowSec + maxFutureIatSkew)) {
+                return new VerificationResult.Rejected("JWT id_token issued in the future (iat)");
+            }
+        }
+
         Long nbf = asEpochSeconds(payload.get("nbf"));
-        if (nbf != null && (nbf - CLOCK_SKEW_SECONDS) > nowSec) {
+        if (nbf != null && nbf > (nowSec + CLOCK_SKEW_SECONDS)) {
             return new VerificationResult.Rejected("JWT id_token is not yet valid (nbf)");
         }
 
@@ -205,7 +261,8 @@ public final class GoogleOidcVerifier {
         boolean identityMatched = LockHashEngine.matchesConstantTime(
                 config.installationSaltHex(),
                 identityPreimage,
-                config.allowedGoogleIdentityHash());
+                config.allowedGoogleIdentityHash(),
+                config.pbkdf2Iterations());
         if (!identityMatched) {
             return new VerificationResult.Rejected("Google identity hash does not match sealed owner account");
         }
@@ -249,28 +306,92 @@ public final class GoogleOidcVerifier {
         }
     }
 
+    /**
+     * Lock-free cached fast-path + single-flight {@link ReentrantLock} network refresh outside
+     * any read monitor (RETRO-CARBON-11).
+     */
     private JwkKeyEntry resolveJwkByKid(String kid)
             throws IOException, InterruptedException, GeneralSecurityException {
-        synchronized (cacheLock) {
-            long nowSec = clock.instant().getEpochSecond();
-            if (!cachedKeysByKid.isEmpty() && nowSec < cacheExpiresAtEpochSec) {
-                JwkKeyEntry hit = cachedKeysByKid.get(kid);
+        JwksCacheSnapshot snap = this.cacheSnapshot;
+        long nowSec = clock.instant().getEpochSecond();
+
+        if (!snap.keysByKid().isEmpty() && nowSec < snap.expiresAtEpochSec()) {
+            JwkKeyEntry hit = snap.keysByKid().get(kid);
+            if (hit != null) {
+                return hit;
+            }
+            if ((nowSec - snap.fetchedAtEpochSec()) < UNKNOWN_KID_REFRESH_COOLDOWN_SECONDS) {
+                return null;
+            }
+        }
+
+        long lastFail = this.lastFailedRefreshAtEpochSec;
+        if (lastFail > NO_FAILURE_SENTINEL_EPOCH_SEC
+                && (nowSec - lastFail) >= 0L
+                && (nowSec - lastFail) < REFRESH_FAILURE_BACKOFF_SECONDS) {
+            JwkKeyEntry staleHit = snap.keysByKid().get(kid);
+            if (staleHit != null && (nowSec - snap.fetchedAtEpochSec()) <= STALE_IF_ERROR_MAX_SECONDS) {
+                return staleHit;
+            }
+            throw new IOException("JWKS refresh throttled during 15s failure backoff");
+        }
+
+        if (!refreshFetchLock.tryLock()) {
+            JwkKeyEntry inFlightStaleHit = snap.keysByKid().get(kid);
+            if (inFlightStaleHit != null && (nowSec - snap.fetchedAtEpochSec()) <= STALE_IF_ERROR_MAX_SECONDS) {
+                return inFlightStaleHit;
+            }
+            refreshFetchLock.lockInterruptibly();
+        }
+        try {
+            snap = this.cacheSnapshot;
+            nowSec = clock.instant().getEpochSecond();
+            if (!snap.keysByKid().isEmpty() && nowSec < snap.expiresAtEpochSec()) {
+                JwkKeyEntry hit = snap.keysByKid().get(kid);
                 if (hit != null) {
                     return hit;
                 }
-                if ((nowSec - lastFetchedAtEpochSec) < UNKNOWN_KID_REFRESH_COOLDOWN_SECONDS) {
+                if ((nowSec - snap.fetchedAtEpochSec()) < UNKNOWN_KID_REFRESH_COOLDOWN_SECONDS) {
                     return null;
                 }
             }
-            refreshJwksLocked(nowSec);
-            return cachedKeysByKid.get(kid);
+            lastFail = this.lastFailedRefreshAtEpochSec;
+            if (lastFail > NO_FAILURE_SENTINEL_EPOCH_SEC
+                    && (nowSec - lastFail) >= 0L
+                    && (nowSec - lastFail) < REFRESH_FAILURE_BACKOFF_SECONDS) {
+                JwkKeyEntry staleHit = snap.keysByKid().get(kid);
+                if (staleHit != null && (nowSec - snap.fetchedAtEpochSec()) <= STALE_IF_ERROR_MAX_SECONDS) {
+                    return staleHit;
+                }
+                throw new IOException("JWKS refresh throttled during 15s failure backoff");
+            }
+
+            try {
+                JwksCacheSnapshot refreshed = fetchAndParseJwks(nowSec);
+                this.cacheSnapshot = refreshed;
+                this.lastFailedRefreshAtEpochSec = NO_FAILURE_SENTINEL_EPOCH_SEC;
+                return refreshed.keysByKid().get(kid);
+            } catch (IOException | GeneralSecurityException | RuntimeException e) {
+                this.lastFailedRefreshAtEpochSec = nowSec;
+                JwkKeyEntry staleHit = snap.keysByKid().get(kid);
+                if (staleHit != null && (nowSec - snap.fetchedAtEpochSec()) <= STALE_IF_ERROR_MAX_SECONDS) {
+                    return staleHit;
+                }
+                throw e;
+            }
+        } finally {
+            refreshFetchLock.unlock();
         }
     }
 
-    private void refreshJwksLocked(long nowSec)
+    private JwksCacheSnapshot fetchAndParseJwks(long nowSec)
             throws IOException, InterruptedException, GeneralSecurityException {
         JwksResponse resp = jwksProvider.fetchJwks();
-        Map<String, Object> root = parseJsonObject(resp.bodyJson());
+        String body = resp.bodyJson();
+        if (body.length() > MAX_JWKS_BYTES) {
+            throw new IllegalArgumentException("JWKS JSON exceeds 256 KiB cap");
+        }
+        Map<String, Object> root = StrictJson.parseObject(body, MAX_JWKS_BYTES, JWT_JSON_MAX_DEPTH);
         Object keysObj = root.get("keys");
         if (!(keysObj instanceof List<?> keysList)) {
             throw new IllegalArgumentException("JWKS JSON missing 'keys' array");
@@ -308,9 +429,10 @@ public final class GoogleOidcVerifier {
             }
         }
         long maxAgeSec = parseCacheMaxAgeSeconds(resp.cacheControlHeader().orElse(null));
-        this.cachedKeysByKid = Collections.unmodifiableMap(parsedMap);
-        this.lastFetchedAtEpochSec = nowSec;
-        this.cacheExpiresAtEpochSec = nowSec + maxAgeSec;
+        return new JwksCacheSnapshot(
+                Collections.unmodifiableMap(parsedMap),
+                nowSec,
+                nowSec + maxAgeSec);
     }
 
     public static RSAPublicKey reconstructRsaPublicKey(String modulusBase64Url, String exponentBase64Url)
@@ -361,12 +483,23 @@ public final class GoogleOidcVerifier {
 
     private static boolean audienceMatches(Object audClaim, String expectedClientId) {
         if (audClaim instanceof String s) {
-            return expectedClientId.equals(s);
+            return constantTimeEqualsUtf8(s, expectedClientId);
         }
         if (audClaim instanceof List<?> list) {
-            return list.size() == 1 && expectedClientId.equals(list.get(0));
+            return list.size() == 1
+                    && (list.get(0) instanceof String elem)
+                    && constantTimeEqualsUtf8(elem, expectedClientId);
         }
         return false;
+    }
+
+    private static boolean constantTimeEqualsUtf8(String a, String b) {
+        if (a == null || b == null) {
+            return false;
+        }
+        return MessageDigest.isEqual(
+                a.getBytes(StandardCharsets.UTF_8),
+                b.getBytes(StandardCharsets.UTF_8));
     }
 
     private static String asString(Object v) {
@@ -374,14 +507,24 @@ public final class GoogleOidcVerifier {
     }
 
     private static Long asEpochSeconds(Object v) {
+        if (v instanceof Long l) {
+            return l;
+        }
+        if (v instanceof Integer i) {
+            return i.longValue();
+        }
         if (v instanceof Number n) {
-            return n.longValue();
+            double d = n.doubleValue();
+            if (Double.isFinite(d) && d == Math.rint(d) && d >= Long.MIN_VALUE && d <= Long.MAX_VALUE) {
+                return n.longValue();
+            }
         }
         return null;
     }
 
     /**
-     * Live HTTPS JWKS provider using {@link HttpClient} with mandatory Google-Agent User-Agent.
+     * Live HTTPS JWKS provider using {@link HttpClient} with mandatory Google-Agent User-Agent
+     * and a strict {@code 256 KiB} input-stream cap (RETRO-CARBON-11).
      */
     public static final class HttpGoogleJwksProvider implements JwksProvider {
         private final HttpClient httpClient;
@@ -409,223 +552,33 @@ public final class GoogleOidcVerifier {
                     .header("Accept", "application/json")
                     .GET()
                     .build();
-            HttpResponse<String> response =
-                    httpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            HttpResponse<InputStream> response =
+                    httpClient.send(request, HttpResponse.BodyHandlers.ofInputStream());
+            String body;
+            try (InputStream in = response.body()) {
+                body = readBoundedUtf8(in, MAX_JWKS_BYTES);
+            }
             if (response.statusCode() != 200) {
                 throw new IOException("Google JWKS endpoint returned HTTP " + response.statusCode());
             }
             Optional<String> cc = response.headers().firstValue("Cache-Control");
-            return new JwksResponse(response.body(), cc);
-        }
-    }
-
-    @SuppressWarnings("unchecked")
-    private static Map<String, Object> parseJsonObject(String json) {
-        Object parsed = new StrictJsonParser(json).parseRoot();
-        if (!(parsed instanceof Map<?, ?> map)) {
-            throw new IllegalArgumentException("Expected JSON object");
-        }
-        return (Map<String, Object>) map;
-    }
-
-    /**
-     * Self-contained RFC 8259 JSON parser for JWT headers, JWT claims, and Google JWKS documents.
-     */
-    private static final class StrictJsonParser {
-        private final String s;
-        private int pos;
-
-        private StrictJsonParser(String s) {
-            this.s = Objects.requireNonNull(s);
+            return new JwksResponse(body, cc);
         }
 
-        Object parseRoot() {
-            skipWs();
-            Object v = parseValue();
-            skipWs();
-            if (pos != s.length()) {
-                throw new IllegalArgumentException("Unexpected trailing JSON tokens at index " + pos);
-            }
-            return v;
-        }
-
-        private Object parseValue() {
-            skipWs();
-            if (pos >= s.length()) {
-                throw new IllegalArgumentException("Unexpected end of JSON");
-            }
-            char c = s.charAt(pos);
-            return switch (c) {
-                case '{' -> parseObject();
-                case '[' -> parseArray();
-                case '"' -> parseString();
-                case 't', 'f' -> parseBoolean();
-                case 'n' -> parseNull();
-                default -> {
-                    if (c == '-' || (c >= '0' && c <= '9')) {
-                        yield parseNumber();
-                    }
-                    throw new IllegalArgumentException("Illegal JSON token at index " + pos);
+        static String readBoundedUtf8(InputStream in, int maxBytes) throws IOException {
+            ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(8192, maxBytes));
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                if (n == 0) {
+                    continue;
                 }
-            };
-        }
-
-        private Map<String, Object> parseObject() {
-            pos++;
-            Map<String, Object> map = new LinkedHashMap<>();
-            skipWs();
-            if (pos < s.length() && s.charAt(pos) == '}') {
-                pos++;
-                return map;
+                if (out.size() + n > maxBytes) {
+                    throw new IOException("JWKS HTTP response exceeded " + maxBytes + "-byte limit");
+                }
+                out.write(buf, 0, n);
             }
-            while (true) {
-                skipWs();
-                if (pos >= s.length() || s.charAt(pos) != '"') {
-                    throw new IllegalArgumentException("Expected string key at index " + pos);
-                }
-                String key = parseString();
-                skipWs();
-                if (pos >= s.length() || s.charAt(pos) != ':') {
-                    throw new IllegalArgumentException("Expected ':' at index " + pos);
-                }
-                pos++;
-                Object val = parseValue();
-                map.put(key, val);
-                skipWs();
-                if (pos >= s.length()) {
-                    throw new IllegalArgumentException("Unterminated JSON object");
-                }
-                char sep = s.charAt(pos++);
-                if (sep == '}') {
-                    return map;
-                }
-                if (sep != ',') {
-                    throw new IllegalArgumentException("Expected ',' or '}' at index " + (pos - 1));
-                }
-            }
-        }
-
-        private List<Object> parseArray() {
-            pos++;
-            List<Object> list = new ArrayList<>();
-            skipWs();
-            if (pos < s.length() && s.charAt(pos) == ']') {
-                pos++;
-                return list;
-            }
-            while (true) {
-                list.add(parseValue());
-                skipWs();
-                if (pos >= s.length()) {
-                    throw new IllegalArgumentException("Unterminated JSON array");
-                }
-                char sep = s.charAt(pos++);
-                if (sep == ']') {
-                    return list;
-                }
-                if (sep != ',') {
-                    throw new IllegalArgumentException("Expected ',' or ']' at index " + (pos - 1));
-                }
-            }
-        }
-
-        private String parseString() {
-            pos++;
-            StringBuilder sb = new StringBuilder();
-            while (pos < s.length()) {
-                char c = s.charAt(pos++);
-                if (c == '"') {
-                    return sb.toString();
-                }
-                if (c == '\\') {
-                    if (pos >= s.length()) {
-                        throw new IllegalArgumentException("Unterminated escape sequence");
-                    }
-                    char esc = s.charAt(pos++);
-                    switch (esc) {
-                        case '"' -> sb.append('"');
-                        case '\\' -> sb.append('\\');
-                        case '/' -> sb.append('/');
-                        case 'b' -> sb.append('\b');
-                        case 'f' -> sb.append('\f');
-                        case 'n' -> sb.append('\n');
-                        case 'r' -> sb.append('\r');
-                        case 't' -> sb.append('\t');
-                        case 'u' -> {
-                            if (pos + 4 > s.length()) {
-                                throw new IllegalArgumentException("Truncated \\uXXXX escape");
-                            }
-                            sb.append((char) Integer.parseInt(s.substring(pos, pos + 4), 16));
-                            pos += 4;
-                        }
-                        default -> throw new IllegalArgumentException("Invalid JSON escape \\" + esc);
-                    }
-                } else {
-                    sb.append(c);
-                }
-            }
-            throw new IllegalArgumentException("Unterminated JSON string");
-        }
-
-        private Boolean parseBoolean() {
-            if (s.startsWith("true", pos)) {
-                pos += 4;
-                return Boolean.TRUE;
-            }
-            if (s.startsWith("false", pos)) {
-                pos += 5;
-                return Boolean.FALSE;
-            }
-            throw new IllegalArgumentException("Invalid boolean literal at index " + pos);
-        }
-
-        private Object parseNull() {
-            if (s.startsWith("null", pos)) {
-                pos += 4;
-                return null;
-            }
-            throw new IllegalArgumentException("Invalid null literal at index " + pos);
-        }
-
-        private Number parseNumber() {
-            int start = pos;
-            if (s.charAt(pos) == '-') {
-                pos++;
-            }
-            while (pos < s.length() && Character.isDigit(s.charAt(pos))) {
-                pos++;
-            }
-            boolean floating = false;
-            if (pos < s.length() && s.charAt(pos) == '.') {
-                floating = true;
-                pos++;
-                while (pos < s.length() && Character.isDigit(s.charAt(pos))) {
-                    pos++;
-                }
-            }
-            if (pos < s.length() && (s.charAt(pos) == 'e' || s.charAt(pos) == 'E')) {
-                floating = true;
-                pos++;
-                if (pos < s.length() && (s.charAt(pos) == '+' || s.charAt(pos) == '-')) {
-                    pos++;
-                }
-                while (pos < s.length() && Character.isDigit(s.charAt(pos))) {
-                    pos++;
-                }
-            }
-            String token = s.substring(start, pos);
-            return floating ? Double.parseDouble(token) : Long.parseLong(token);
-        }
-
-        private void skipWs() {
-            while (pos < s.length()) {
-                char c = s.charAt(pos);
-                if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-                    pos++;
-                } else {
-                    break;
-                }
-            }
+            return out.toString(StandardCharsets.UTF_8);
         }
     }
 }

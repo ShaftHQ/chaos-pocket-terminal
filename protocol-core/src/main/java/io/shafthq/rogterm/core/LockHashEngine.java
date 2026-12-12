@@ -1,7 +1,5 @@
 package io.shafthq.rogterm.core;
 
-import java.nio.ByteBuffer;
-import java.nio.CharBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.InvalidKeyException;
@@ -15,12 +13,15 @@ import javax.crypto.spec.PBEKeySpec;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
- * Cryptographic lock hash, SHA-256, and HMAC-SHA256 engine using PBKDF2-HMAC-SHA256 (210,000 iterations)
- * and constant-time byte-array comparisons compatible with Java 17 and Android API 29-35 (d8).
+ * Cryptographic lock hash, SHA-256, and HMAC-SHA256 engine using PBKDF2-HMAC-SHA256
+ * (210,000-iteration default and floor, configurable up to 2,000,000) and constant-time
+ * byte-array comparisons compatible with Java 17 and Android API 29-35 (d8).
  */
 public final class LockHashEngine {
 
     public static final int PBKDF2_ITERATIONS = 210_000;
+    public static final int PBKDF2_MIN_ITERATIONS = 210_000;
+    public static final int PBKDF2_MAX_ITERATIONS = 2_000_000;
     public static final int PBKDF2_KEY_BITS = 256;
     private static final String PBKDF2_ALGORITHM = "PBKDF2WithHmacSHA256";
     private static final String HMAC_SHA256_ALGORITHM = "HmacSHA256";
@@ -91,7 +92,12 @@ public final class LockHashEngine {
     }
 
     public static String computeSaltedHashHex(String saltHex, String canonicalPayload) {
-        byte[] derived = derivePbkdf2Bytes(saltHex, canonicalPayload);
+        return computeSaltedHashHex(saltHex, canonicalPayload, PBKDF2_ITERATIONS);
+    }
+
+    public static String computeSaltedHashHex(String saltHex, String canonicalPayload, int iterations) {
+        validateIterations(iterations);
+        byte[] derived = derivePbkdf2Bytes(saltHex, canonicalPayload, iterations);
         try {
             return encodeHexLower(derived);
         } finally {
@@ -100,17 +106,27 @@ public final class LockHashEngine {
     }
 
     public static String deriveHashHex(String saltHex, String canonicalPayload) {
-        return computeSaltedHashHex(saltHex, canonicalPayload);
+        return computeSaltedHashHex(saltHex, canonicalPayload, PBKDF2_ITERATIONS);
     }
 
     public static String deriveHashHex(byte[] saltBytes, String canonicalPayload) {
         if (saltBytes == null || saltBytes.length == 0) {
             throw new IllegalArgumentException("saltBytes must not be null or empty");
         }
-        return computeSaltedHashHex(encodeHexLower(saltBytes), canonicalPayload);
+        return computeSaltedHashHex(encodeHexLower(saltBytes), canonicalPayload, PBKDF2_ITERATIONS);
     }
 
     public static LockVerdict verifyConstantTime(String saltHex, String candidatePayload, String expectedHashHex) {
+        return verifyConstantTime(saltHex, candidatePayload, expectedHashHex, PBKDF2_ITERATIONS);
+    }
+
+    public static LockVerdict verifyConstantTime(
+            String saltHex,
+            String candidatePayload,
+            String expectedHashHex,
+            int iterations
+    ) {
+        validateIterations(iterations);
         if (saltHex == null || saltHex.trim().isEmpty()) {
             return new LockVerdict.Rejected("INVALID_SALT");
         }
@@ -122,7 +138,7 @@ public final class LockHashEngine {
         }
         final byte[] actualBytes;
         try {
-            actualBytes = derivePbkdf2Bytes(saltHex.trim(), candidatePayload);
+            actualBytes = derivePbkdf2Bytes(saltHex.trim(), candidatePayload, iterations);
         } catch (IllegalArgumentException ex) {
             return new LockVerdict.Rejected("INVALID_SALT");
         }
@@ -148,14 +164,38 @@ public final class LockHashEngine {
     }
 
     public static boolean matchesConstantTime(String saltHex, String candidatePayload, String expectedHashHex) {
-        return verifyConstantTime(saltHex, candidatePayload, expectedHashHex).isVerified();
+        return verifyConstantTime(saltHex, candidatePayload, expectedHashHex, PBKDF2_ITERATIONS).isVerified();
+    }
+
+    public static boolean matchesConstantTime(
+            String saltHex,
+            String candidatePayload,
+            String expectedHashHex,
+            int iterations
+    ) {
+        return verifyConstantTime(saltHex, candidatePayload, expectedHashHex, iterations).isVerified();
     }
 
     public static boolean matchesConstantTimeMasked(
-            String saltHex, String candidatePayload, String expectedHashHex, String bitMaskHex) {
+            String saltHex,
+            String candidatePayload,
+            String expectedHashHex,
+            String bitMaskHex
+    ) {
+        return matchesConstantTimeMasked(saltHex, candidatePayload, expectedHashHex, bitMaskHex, PBKDF2_ITERATIONS);
+    }
+
+    public static boolean matchesConstantTimeMasked(
+            String saltHex,
+            String candidatePayload,
+            String expectedHashHex,
+            String bitMaskHex,
+            int iterations
+    ) {
+        validateIterations(iterations);
         if (bitMaskHex == null || bitMaskHex.trim().isEmpty()
                 || "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".equalsIgnoreCase(bitMaskHex.trim())) {
-            return matchesConstantTime(saltHex, candidatePayload, expectedHashHex);
+            return matchesConstantTime(saltHex, candidatePayload, expectedHashHex, iterations);
         }
         if (saltHex == null || candidatePayload == null || expectedHashHex == null) {
             return false;
@@ -164,7 +204,7 @@ public final class LockHashEngine {
         final byte[] expected;
         final byte[] mask;
         try {
-            actual = derivePbkdf2Bytes(saltHex.trim(), candidatePayload);
+            actual = derivePbkdf2Bytes(saltHex.trim(), candidatePayload, iterations);
             expected = decodeHex(expectedHashHex.trim());
             mask = decodeHex(bitMaskHex.trim());
         } catch (IllegalArgumentException ex) {
@@ -243,7 +283,16 @@ public final class LockHashEngine {
         return MessageDigest.isEqual(actualTag, expectedTag);
     }
 
-    private static byte[] derivePbkdf2Bytes(String saltHex, String canonicalPayload) {
+    private static void validateIterations(int iterations) {
+        if (iterations < PBKDF2_MIN_ITERATIONS || iterations > PBKDF2_MAX_ITERATIONS) {
+            throw new IllegalArgumentException(
+                    "PBKDF2 iterations must be within [" + PBKDF2_MIN_ITERATIONS + ".." + PBKDF2_MAX_ITERATIONS
+                            + "], got " + iterations);
+        }
+    }
+
+    private static byte[] derivePbkdf2Bytes(String saltHex, String canonicalPayload, int iterations) {
+        validateIterations(iterations);
         if (saltHex == null || saltHex.isEmpty()) {
             throw new IllegalArgumentException("saltHex must not be null or empty");
         }
@@ -254,12 +303,8 @@ public final class LockHashEngine {
         if (saltBytes.length == 0) {
             throw new IllegalArgumentException("Decoded salt must not be empty");
         }
-        byte[] utf8Bytes = canonicalPayload.getBytes(StandardCharsets.UTF_8);
-        CharBuffer decodedChars = StandardCharsets.UTF_8.decode(ByteBuffer.wrap(utf8Bytes));
-        char[] passwordChars = new char[decodedChars.remaining()];
-        decodedChars.get(passwordChars);
-
-        PBEKeySpec spec = new PBEKeySpec(passwordChars, saltBytes, PBKDF2_ITERATIONS, PBKDF2_KEY_BITS);
+        char[] passwordChars = canonicalPayload.toCharArray();
+        PBEKeySpec spec = new PBEKeySpec(passwordChars, saltBytes, iterations, PBKDF2_KEY_BITS);
         try {
             SecretKeyFactory skf = SecretKeyFactory.getInstance(PBKDF2_ALGORITHM);
             return skf.generateSecret(spec).getEncoded();
@@ -268,7 +313,7 @@ public final class LockHashEngine {
         } finally {
             spec.clearPassword();
             Arrays.fill(passwordChars, '\0');
-            Arrays.fill(utf8Bytes, (byte) 0);
+            Arrays.fill(saltBytes, (byte) 0);
         }
     }
 

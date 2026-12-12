@@ -1,5 +1,5 @@
 <!-- DO NOT EDIT MANUALLY: rendered by scripts/retro_ledger.py -->
-<!-- LEDGER-SHA256: 0002c6c8edc027a33b293d7dd3c4f4b647b870c30c4e884786c439311a2ef4ab -->
+<!-- LEDGER-SHA256: b7a2d70b24cddd6e0d55398389eaa35fef30f6e25ea3bc14b9cd0012f0d32727 -->
 # Active Engineering Invariants
 
 Digested from [ledger.jsonl](ledger.jsonl) | Hub: [docs/INDEX.md](../INDEX.md)
@@ -26,6 +26,7 @@ Digested from [ledger.jsonl](ledger.jsonl) | Hub: [docs/INDEX.md](../INDEX.md)
 - `RETRO-CARBON-10`: Open hooks with O_NOFOLLOW, fileKey cache & 10-digit sec
 - `RETRO-CARBON-11`: Unlocked 256KiB JWKS fetch, azp check & stdout drain
 - `RETRO-CARBON-12`: 0600 external config, env TUNNEL_TOKEN, bridges & --doctor
+- `RETRO-CARBON-17`: Loopback 0600 desktop mirror & atomic tmux exit
 
 ## android-app
 - `ADV1-AND-01`: Guard FGS tokens, zero Activity leak, fsync & UTF-8 chunks

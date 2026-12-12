@@ -1131,6 +1131,105 @@ public final class CarbonServerSecurityAndReplayTest {
                     docOkOut.toString(StandardCharsets.UTF_8), 65_536, 16);
             Assert.assertEquals(StrictJson.optBool(okJson, "healthy"), Boolean.TRUE);
             Assert.assertEquals(StrictJson.reqString(okJson, "version"), RogDaemonMain.VERSION);
+            String okGuiMode = StrictJson.reqString(okJson, "desktopGuiMode");
+            Assert.assertTrue(
+                    Set.of(
+                            DesktopTerminalLauncher.MODE_LINUX_X11_WAYLAND,
+                            DesktopTerminalLauncher.MODE_WINDOWS_WT,
+                            DesktopTerminalLauncher.MODE_WINDOWS_CONHOST,
+                            DesktopTerminalLauncher.MODE_MACOS_OSASCRIPT,
+                            DesktopTerminalLauncher.MODE_HEADLESS_ONLY).contains(okGuiMode),
+                    "Unexpected --doctor --json desktopGuiMode: " + okGuiMode);
+            Assert.assertTrue(
+                    docOkOut.toString(StandardCharsets.UTF_8).contains("desktopGui=" + okGuiMode),
+                    "pty_and_tmux gate detail must report desktopGui=" + okGuiMode);
+
+            // 7. RETRO-CARBON-17: ROG_DESKTOP_TERMINAL / desktop.terminal precedence & headless --doctor probe
+            Assert.assertEquals(RuntimeDaemonConfig.defaults().desktopTerminal(), "");
+            Assert.assertEquals(RuntimeDaemonConfig.defaults().desktopTerminalOverride(), "");
+            RuntimeDaemonConfig legacy23 = new RuntimeDaemonConfig(
+                    9443, "0.0.0.0", false, false, false, 9444, "",
+                    true, "https://relay.example.com", 90, 32, 2_097_152, 262_144,
+                    900, 24, 120_000, 8_000L, 25_000L, true, "", 1_200L,
+                    tempDir.resolve("legacy-hooks"), tempDir.resolve("legacy-state"));
+            Assert.assertEquals(legacy23.desktopTerminal(), "");
+
+            Path dtProps = tempDir.resolve("desktop-daemon.properties");
+            Files.writeString(dtProps, "desktop.terminal=conhost\n", StandardCharsets.UTF_8);
+            Files.setPosixFilePermissions(dtProps, PosixFilePermissions.fromString("rw-------"));
+
+            RuntimeDaemonConfig fromPropOnly =
+                    RuntimeDaemonConfig.builderWithFileAndEnv(dtProps, Map.of()).build();
+            Assert.assertEquals(fromPropOnly.desktopTerminal(), "conhost");
+            Assert.assertEquals(fromPropOnly.desktopTerminalOverride(), "conhost");
+
+            RuntimeDaemonConfig fromRogEnv = RuntimeDaemonConfig.builderWithFileAndEnv(
+                    dtProps, Map.of("ROG_DESKTOP_TERMINAL", "wt")).build();
+            Assert.assertEquals(fromRogEnv.desktopTerminal(), "wt");
+
+            RuntimeDaemonConfig.Builder cliOverrideBuilder = RuntimeDaemonConfig.builderWithFileAndEnv(
+                    dtProps, Map.of("ROG_DESKTOP_TERMINAL", "wt"));
+            RogDaemonMain.parseArgs(new String[]{"--desktop-terminal", "headless"})
+                    .runtimeOverrides()
+                    .applyTo(cliOverrideBuilder);
+            Assert.assertEquals(cliOverrideBuilder.build().desktopTerminal(), "headless");
+
+            Assert.expectThrows(
+                    IllegalArgumentException.class,
+                    () -> new RuntimeDaemonConfig.Builder(Map.of()).desktopTerminal("wt; echo unsafe"));
+            int badDesktopCliExit = RogDaemonMain.executeCli(
+                    new String[]{"--desktop-terminal", "wt;bad", "--version"},
+                    Map.of(),
+                    new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8),
+                    new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8));
+            Assert.assertEquals(badDesktopCliExit, RogDaemonMain.EX_USAGE);
+
+            ByteArrayOutputStream headlessJsonOut = new ByteArrayOutputStream();
+            ByteArrayOutputStream headlessHumanOut = new ByteArrayOutputStream();
+            String prevHome2 = System.getProperty("user.home");
+            try {
+                System.setProperty("user.home", tempDir.resolve("doc-home-2").toString());
+                int hlJsonExit = RogDaemonMain.executeCli(
+                        new String[]{
+                                "--config", secureProps.toString(),
+                                "--state-dir", tempDir.resolve("doc-state-hl").toString(),
+                                "--hooks-dir", tempDir.resolve("doc-hooks-hl").toString(),
+                                "--desktop-terminal", "headless",
+                                "--doctor", "--json", "--offline", "--port", "59445"
+                        },
+                        Map.of(),
+                        doctorProbe,
+                        new PrintStream(headlessJsonOut, true, StandardCharsets.UTF_8),
+                        new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8));
+                Assert.assertEquals(hlJsonExit, RogDaemonMain.EX_OK);
+
+                int hlTextExit = RogDaemonMain.executeCli(
+                        new String[]{
+                                "--config", secureProps.toString(),
+                                "--state-dir", tempDir.resolve("doc-state-hl2").toString(),
+                                "--hooks-dir", tempDir.resolve("doc-hooks-hl2").toString(),
+                                "--desktop-terminal", "headless",
+                                "--doctor", "--offline", "--port", "59446"
+                        },
+                        Map.of(),
+                        doctorProbe,
+                        new PrintStream(headlessHumanOut, true, StandardCharsets.UTF_8),
+                        new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8));
+                Assert.assertEquals(hlTextExit, RogDaemonMain.EX_OK);
+            } finally {
+                if (prevHome2 != null) {
+                    System.setProperty("user.home", prevHome2);
+                }
+            }
+            Map<String, Object> hlJson = StrictJson.parseObject(
+                    headlessJsonOut.toString(StandardCharsets.UTF_8), 65_536, 16);
+            Assert.assertEquals(
+                    StrictJson.reqString(hlJson, "desktopGuiMode"),
+                    DesktopTerminalLauncher.MODE_HEADLESS_ONLY);
+            Assert.assertTrue(
+                    headlessHumanOut.toString(StandardCharsets.UTF_8).contains("desktopGuiMode=headless-only"));
+            Assert.assertTrue(
+                    headlessHumanOut.toString(StandardCharsets.UTF_8).contains("desktopGui=headless-only"));
         } finally {
             deleteRecursively(tempDir);
         }

@@ -1798,12 +1798,6 @@ public final class MtlsWebSocketServer implements AutoCloseable {
 
                 String effReqSid = requiredSessionId;
                 long effReqWm = requiredOutputWatermark;
-                if (effReqSid != null
-                        && !CAUSAL_BARRIER_ALL_PRECEDING.equals(effReqSid)
-                        && (quietWatchMode || quietGatedSessions.contains(effReqSid))) {
-                    effReqSid = null;
-                    effReqWm = 0L;
-                }
                 // Keep post-exit unrequested SESSION_LIST ordered behind all queued SESSION_EXITED barriers
                 if (effReqSid == null
                         && WsEnvelope.TYPE_SESSION_LIST.equals(frame.type())
@@ -1841,11 +1835,7 @@ public final class MtlsWebSocketServer implements AutoCloseable {
         }
 
         private boolean hasBlockingOutputForWatermarkLocked(String sid, long watermark) {
-            if (sid == null
-                    || sid.isEmpty()
-                    || outputQueue.isEmpty()
-                    || quietWatchMode
-                    || quietGatedSessions.contains(sid)) {
+            if (sid == null || sid.isEmpty() || outputQueue.isEmpty() || this.quietWatchMode) {
                 return false;
             }
             for (PendingOutputChunk chunk : outputQueue) {

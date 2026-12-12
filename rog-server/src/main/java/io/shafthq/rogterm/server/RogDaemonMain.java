@@ -144,13 +144,47 @@ public final class RogDaemonMain {
             String tmuxSocket,
             Long tmuxPollMs,
             Path hooksDir,
-            Path stateDir) {
+            Path stateDir,
+            String desktopTerminal) {
+
+        public CliRuntimeOverrides(
+                Integer port,
+                String bindHost,
+                Boolean internetTunnel,
+                Boolean tunnelOnly,
+                Boolean lanOnly,
+                Integer relayPort,
+                String cloudflaredToken,
+                Path cloudflaredTokenFile,
+                Boolean beaconEnabled,
+                String beaconRelayUrl,
+                Integer beaconIntervalMin,
+                Integer maxSessions,
+                Integer scrollbackBytes,
+                Integer initialReplayBytes,
+                Integer exitedRetentionSec,
+                Integer maxExitedSessions,
+                Integer idleTimeoutMs,
+                Long authDeadlineMs,
+                Long pingIntervalMs,
+                Boolean tmuxDiscovery,
+                String tmuxSocket,
+                Long tmuxPollMs,
+                Path hooksDir,
+                Path stateDir) {
+            this(
+                    port, bindHost, internetTunnel, tunnelOnly, lanOnly,
+                    relayPort, cloudflaredToken, cloudflaredTokenFile, beaconEnabled, beaconRelayUrl,
+                    beaconIntervalMin, maxSessions, scrollbackBytes, initialReplayBytes, exitedRetentionSec,
+                    maxExitedSessions, idleTimeoutMs, authDeadlineMs, pingIntervalMs, tmuxDiscovery,
+                    tmuxSocket, tmuxPollMs, hooksDir, stateDir, null);
+        }
 
         public static CliRuntimeOverrides empty() {
             return new CliRuntimeOverrides(
                     null, null, null, null, null, null, null, null, null, null,
                     null, null, null, null, null, null, null, null, null, null,
-                    null, null, null, null);
+                    null, null, null, null, null);
         }
 
         public void applyTo(RuntimeDaemonConfig.Builder builder) {
@@ -182,6 +216,7 @@ public final class RogDaemonMain {
             if (tmuxPollMs != null) builder.tmuxPollMs(tmuxPollMs);
             if (hooksDir != null) builder.hooksDir(hooksDir);
             if (stateDir != null) builder.stateDir(stateDir);
+            if (desktopTerminal != null) builder.desktopTerminal(desktopTerminal);
         }
     }
 
@@ -324,6 +359,7 @@ public final class RogDaemonMain {
         Long ovTmuxPollMs = null;
         Path ovHooksDir = null;
         Path ovStateDir = null;
+        String ovDesktopTerminal = null;
 
         if (args != null) {
             for (int i = 0; i < args.length; i++) {
@@ -404,6 +440,9 @@ public final class RogDaemonMain {
                             ovHooksDir = Path.of(requireNextArg(args, ++i, "--hooks-dir"));
                     case "--state-dir" ->
                             ovStateDir = Path.of(requireNextArg(args, ++i, "--state-dir"));
+                    case "--desktop-terminal" ->
+                            ovDesktopTerminal = DesktopTerminalLauncher.validateConfiguredDesktopTerminal(
+                                    requireNextArg(args, ++i, "--desktop-terminal"));
                     default -> {
                         String low = arg.toLowerCase(Locale.ROOT);
                         if (low.startsWith("--dev") || low.contains("loopback") || low.contains("insecure")) {
@@ -439,7 +478,8 @@ public final class RogDaemonMain {
                 ovTmuxSocket,
                 ovTmuxPollMs,
                 ovHooksDir,
-                ovStateDir);
+                ovStateDir,
+                ovDesktopTerminal);
 
         return new CliOptions(
                 port,
@@ -495,6 +535,7 @@ public final class RogDaemonMain {
         out.println("  --beacon-interval-min <0..720>    Beacon refresh interval in minutes (default 90)");
         out.println("  --max-sessions <1..128>           Maximum concurrent PTY/tmux sessions (default 32)");
         out.println("  --state-dir <path>                0700 state directory for NDJSON & runtime status");
+        out.println("  --desktop-terminal <mode|bin>     Desktop GUI terminal override (auto|wt|conhost|iterm2|headless)");
     }
 
     private static int runDoctor(
@@ -609,7 +650,24 @@ public final class RogDaemonMain {
             }
         }
 
-        // Gate 6: pty_and_tmux
+        // Gate 6: pty_and_tmux (RETRO-CARBON-17: probe cross-OS desktop GUI mode without failing headless CI)
+        String configuredDesktopTerminal = (runtimeConfig != null)
+                ? runtimeConfig.desktopTerminal()
+                : ((options.runtimeOverrides().desktopTerminal() != null)
+                        ? options.runtimeOverrides().desktopTerminal()
+                        : RuntimeDaemonConfig.DEFAULT_DESKTOP_TERMINAL);
+        DesktopTerminalLauncher.DesktopCapabilityProbe desktopProbe;
+        try {
+            desktopProbe = DesktopTerminalLauncher.probeCapability(configuredDesktopTerminal, env);
+        } catch (RuntimeException e) {
+            desktopProbe = new DesktopTerminalLauncher.DesktopCapabilityProbe(
+                    DesktopTerminalLauncher.MODE_HEADLESS_ONLY,
+                    ServerRetrospectiveStore.redactSensitiveTokens(e.getMessage()));
+        }
+        String desktopGuiDetail = "desktopGui=" + desktopProbe.desktopGuiMode()
+                + ((desktopProbe.detail() == null || desktopProbe.detail().isBlank())
+                        ? ""
+                        : (" [" + desktopProbe.detail() + "]"));
         boolean isWin = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
         boolean pyOk = isWin || BoundedProcessRunner.run(List.of("python3", "--version"), 2_000L, 4_096)
                 .map(BoundedProcessRunner.ProcessResult::isSuccess)
@@ -618,13 +676,18 @@ public final class RogDaemonMain {
                 && !PtySessionManager.tmuxBridgeResourceSha256().isEmpty();
         if (!pyOk || !bridgesOk) {
             gates.put("pty_and_tmux", DoctorGateResult.unavailable(
-                    !pyOk ? "python3 runtime not found on PATH" : "Bundled PTY bridge resource missing"));
+                    (!pyOk ? "python3 runtime not found on PATH" : "Bundled PTY bridge resource missing")
+                            + " (" + desktopGuiDetail + ")"));
         } else {
             boolean tmuxOk = BoundedProcessRunner.run(List.of("tmux", "-V"), 1_500L, 4_096)
                     .map(BoundedProcessRunner.ProcessResult::isSuccess)
                     .orElse(false);
             gates.put("pty_and_tmux", DoctorGateResult.pass(
-                    "POSIX PTY bridge verified (" + (tmuxOk ? "tmux available" : "raw PTY standalone") + ")"));
+                    "POSIX PTY bridge verified ("
+                            + (tmuxOk ? "tmux available" : "raw PTY standalone")
+                            + ", "
+                            + desktopGuiDetail
+                            + ")"));
         }
 
         // Gate 7: tunnel_and_ports
@@ -674,10 +737,12 @@ public final class RogDaemonMain {
                         finalExitCode,
                         options.doctorOffline(),
                         config == null || config.lockedBuild(),
+                        desktopProbe.desktopGuiMode(),
                         gates));
             } else {
                 PrintStream target = (finalExitCode == EX_OK) ? out : err;
-                target.println("=== rog-term server v" + VERSION + " Doctor (" + overallStatus + ") ===");
+                target.println("=== rog-term server v" + VERSION + " Doctor ("
+                        + overallStatus + ", desktopGuiMode=" + desktopProbe.desktopGuiMode() + ") ===");
                 for (Map.Entry<String, DoctorGateResult> entry : gates.entrySet()) {
                     DoctorGateResult gr = entry.getValue();
                     target.println("  [" + gr.status() + "] " + entry.getKey() + ": " + gr.detail());
@@ -714,8 +779,9 @@ public final class RogDaemonMain {
             int exitCode,
             boolean offline,
             boolean lockedBuild,
+            String desktopGuiMode,
             Map<String, DoctorGateResult> gates) {
-        StringBuilder sb = new StringBuilder(640);
+        StringBuilder sb = new StringBuilder(704);
         sb.append("{\"version\":");
         StrictJson.appendEscapedString(sb, VERSION);
         sb.append(",\"healthy\":").append(exitCode == EX_OK);
@@ -724,6 +790,8 @@ public final class RogDaemonMain {
         sb.append(",\"exitCode\":").append(exitCode);
         sb.append(",\"offline\":").append(offline);
         sb.append(",\"lockedBuild\":").append(lockedBuild);
+        sb.append(",\"desktopGuiMode\":");
+        StrictJson.appendEscapedString(sb, desktopGuiMode);
         sb.append(",\"gates\":{");
         boolean first = true;
         for (Map.Entry<String, DoctorGateResult> entry : gates.entrySet()) {

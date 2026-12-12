@@ -6,6 +6,7 @@ import io.shafthq.rogterm.core.SessionSummary;
 import io.shafthq.rogterm.core.TerminalAgentStateDetector;
 import io.shafthq.rogterm.core.WsEnvelope;
 import java.io.DataOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -13,7 +14,6 @@ import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
-import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.OpenOption;
@@ -33,7 +33,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -77,6 +76,9 @@ public final class PtySessionManager implements AutoCloseable {
 
     public static final String POSIX_BRIDGE_RESOURCE = "/bridges/posix_pty_bridge.py";
     public static final String TMUX_BRIDGE_RESOURCE = "/bridges/tmux_raw_bridge.py";
+    public static final String WINDOWS_CONPTY_BRIDGE_RESOURCE = "/bridges/windows_conpty_bridge.ps1";
+    public static final String WINDOWS_DESKTOP_ATTACH_RESOURCE = "/bridges/windows_desktop_attach.ps1";
+    public static final String POSIX_DESKTOP_ATTACH_RESOURCE = "/bridges/posix_desktop_attach.py";
 
     private static final byte BRIDGE_OP_DATA = 0x01;
     private static final byte BRIDGE_OP_RESIZE = 0x02;
@@ -86,7 +88,6 @@ public final class PtySessionManager implements AutoCloseable {
 
     private static final int MAX_RETAINED_RECENT_ALERTS = 32;
     private static final long RECENT_ALERT_RETENTION_MS = 90_000L;
-    private static final long DESKTOP_ENV_CACHE_TTL_NANOS = TimeUnit.SECONDS.toNanos(30);
     private static final long DISCOVERY_MIN_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(350);
 
     private static final Set<PosixFilePermission> PERMS_0500 =
@@ -100,14 +101,27 @@ public final class PtySessionManager implements AutoCloseable {
     private static final String POSIX_BRIDGE_SHA256 = sha256Hex(POSIX_BRIDGE_BYTES);
     private static final byte[] TMUX_BRIDGE_BYTES = loadRequiredBridgeResource(TMUX_BRIDGE_RESOURCE);
     private static final String TMUX_BRIDGE_SHA256 = sha256Hex(TMUX_BRIDGE_BYTES);
+    private static final byte[] WINDOWS_CONPTY_BRIDGE_BYTES =
+            loadRequiredBridgeResource(WINDOWS_CONPTY_BRIDGE_RESOURCE);
+    private static final String WINDOWS_CONPTY_BRIDGE_SHA256 = sha256Hex(WINDOWS_CONPTY_BRIDGE_BYTES);
+    private static final byte[] WINDOWS_DESKTOP_ATTACH_BYTES =
+            loadRequiredBridgeResource(WINDOWS_DESKTOP_ATTACH_RESOURCE);
+    private static final String WINDOWS_DESKTOP_ATTACH_SHA256 = sha256Hex(WINDOWS_DESKTOP_ATTACH_BYTES);
+    private static final byte[] POSIX_DESKTOP_ATTACH_BYTES =
+            loadRequiredBridgeResource(POSIX_DESKTOP_ATTACH_RESOURCE);
+    private static final String POSIX_DESKTOP_ATTACH_SHA256 = sha256Hex(POSIX_DESKTOP_ATTACH_BYTES);
 
     private static final Object BRIDGE_MATERIALIZE_LOCK = new Object();
     private static Path sharedDefaultBridgeDir;
 
-    private static final String CACHED_PROCESS_UID = resolveCurrentProcessUidOnce();
-
-    private record CachedDesktopEnv(Map<String, String> env, long expiresAtNanos) {}
-    private static volatile CachedDesktopEnv cachedDesktopEnv;
+    private record MirrorOutputAdapter(BiConsumer<byte[], Boolean> delegate) implements SessionOutputListener {
+        @Override
+        public void onOutput(String sessionId, byte[] chunk, boolean isReplay) {
+            if (chunk != null && chunk.length > 0) {
+                delegate.accept(chunk, isReplay);
+            }
+        }
+    }
 
     @FunctionalInterface
     public interface SessionOutputListener {
@@ -195,6 +209,12 @@ public final class PtySessionManager implements AutoCloseable {
     private final int maxRecentExitedSessions;
     private final long recentExitedTtlMs;
     private final Path bridgeRuntimeDirOverride;
+    private final Path stateDirOverride;
+    private final String configuredDesktopTerminal;
+    private final ServerRetrospectiveStore retroStore;
+    private final Object mirrorServerLock = new Object();
+    private final DesktopConsoleMirrorServer.MirrorSessionHost mirrorSessionHost;
+    private volatile DesktopConsoleMirrorServer desktopMirrorServer;
 
     private final ConcurrentHashMap<String, ManagedSession> sessionsById = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, ExitedScrollbackSnapshot> recentlyExitedScrollbacks =
@@ -257,6 +277,9 @@ public final class PtySessionManager implements AutoCloseable {
                 MAX_RECENT_EXITED_SESSIONS,
                 RECENT_EXITED_SCROLLBACK_TTL_MS,
                 null,
+                null,
+                "",
+                ServerRetrospectiveStore.inMemory(),
                 procInspector,
                 hookSignalReader);
     }
@@ -273,6 +296,20 @@ public final class PtySessionManager implements AutoCloseable {
             LinuxProcTreeInspector procInspector,
             HookSignalReader hookSignalReader) {
         this(
+                runtimeConfig,
+                procInspector,
+                hookSignalReader,
+                Objects.requireNonNull(runtimeConfig, "runtimeConfig").stateDir() != null
+                        ? new ServerRetrospectiveStore(runtimeConfig.stateDir())
+                        : ServerRetrospectiveStore.inMemory());
+    }
+
+    public PtySessionManager(
+            RuntimeDaemonConfig runtimeConfig,
+            LinuxProcTreeInspector procInspector,
+            HookSignalReader hookSignalReader,
+            ServerRetrospectiveStore retroStore) {
+        this(
                 Objects.requireNonNull(runtimeConfig, "runtimeConfig").tmuxDiscovery(),
                 runtimeConfig.tmuxSocket(),
                 runtimeConfig.tmuxPollMs(),
@@ -282,6 +319,9 @@ public final class PtySessionManager implements AutoCloseable {
                 runtimeConfig.maxExitedSessions(),
                 TimeUnit.SECONDS.toMillis(runtimeConfig.exitedRetentionSec()),
                 runtimeConfig.stateDir() != null ? runtimeConfig.stateDir().resolve("bridges") : null,
+                runtimeConfig.stateDir(),
+                runtimeConfig.desktopTerminal(),
+                retroStore != null ? retroStore : ServerRetrospectiveStore.inMemory(),
                 procInspector,
                 hookSignalReader);
     }
@@ -296,11 +336,12 @@ public final class PtySessionManager implements AutoCloseable {
             int maxRecentExitedSessions,
             long recentExitedTtlMs,
             Path bridgeRuntimeDirOverride,
+            Path stateDirOverride,
+            String configuredDesktopTerminal,
+            ServerRetrospectiveStore retroStore,
             LinuxProcTreeInspector procInspector,
             HookSignalReader hookSignalReader) {
-        this.windowsFallbackMode = System.getProperty("os.name", "")
-                .toLowerCase(Locale.ROOT)
-                .contains("win");
+        this.windowsFallbackMode = isWindowsHost();
         this.enableTmuxDiscovery = enableTmuxDiscovery && !this.windowsFallbackMode;
         this.tmuxSocketName = (tmuxSocketName == null || tmuxSocketName.isBlank())
                 ? null
@@ -311,8 +352,12 @@ public final class PtySessionManager implements AutoCloseable {
         this.maxRecentExitedSessions = Math.max(0, maxRecentExitedSessions);
         this.recentExitedTtlMs = Math.max(1_000L, recentExitedTtlMs);
         this.bridgeRuntimeDirOverride = bridgeRuntimeDirOverride;
+        this.stateDirOverride = stateDirOverride;
+        this.configuredDesktopTerminal = configuredDesktopTerminal == null ? "" : configuredDesktopTerminal.trim();
+        this.retroStore = retroStore != null ? retroStore : ServerRetrospectiveStore.inMemory();
         this.procInspector = Objects.requireNonNull(procInspector, "procInspector must not be null");
         this.hookSignalReader = Objects.requireNonNull(hookSignalReader, "hookSignalReader must not be null");
+        this.mirrorSessionHost = createMirrorSessionHost();
         this.scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "rogterm-tmux-poller");
             t.setDaemon(true);
@@ -345,6 +390,12 @@ public final class PtySessionManager implements AutoCloseable {
         return recentlyExitedScrollbacks.size();
     }
 
+    public static boolean isWindowsHost() {
+        return System.getProperty("os.name", "")
+                .toLowerCase(Locale.ROOT)
+                .contains("win");
+    }
+
     public static String posixBridgeResourceSha256() {
         return POSIX_BRIDGE_SHA256;
     }
@@ -353,12 +404,39 @@ public final class PtySessionManager implements AutoCloseable {
         return TMUX_BRIDGE_SHA256;
     }
 
+    public static String windowsConptyBridgeResourceSha256() {
+        return WINDOWS_CONPTY_BRIDGE_SHA256;
+    }
+
+    public static String windowsDesktopAttachResourceSha256() {
+        return WINDOWS_DESKTOP_ATTACH_SHA256;
+    }
+
+    public static String posixDesktopAttachResourceSha256() {
+        return POSIX_DESKTOP_ATTACH_SHA256;
+    }
+
     public Path materializedPosixBridgePath() throws IOException {
         return ensureVerifiedBridgeFile("posix_pty_bridge.py", POSIX_BRIDGE_BYTES, POSIX_BRIDGE_SHA256);
     }
 
     public Path materializedTmuxBridgePath() throws IOException {
         return ensureVerifiedBridgeFile("tmux_raw_bridge.py", TMUX_BRIDGE_BYTES, TMUX_BRIDGE_SHA256);
+    }
+
+    public Path materializedWindowsConptyBridgePath() throws IOException {
+        return ensureVerifiedBridgeFile(
+                "windows_conpty_bridge.ps1", WINDOWS_CONPTY_BRIDGE_BYTES, WINDOWS_CONPTY_BRIDGE_SHA256);
+    }
+
+    public Path materializedWindowsDesktopAttachPath() throws IOException {
+        return ensureVerifiedBridgeFile(
+                "windows_desktop_attach.ps1", WINDOWS_DESKTOP_ATTACH_BYTES, WINDOWS_DESKTOP_ATTACH_SHA256);
+    }
+
+    public Path materializedPosixDesktopAttachPath() throws IOException {
+        return ensureVerifiedBridgeFile(
+                "posix_desktop_attach.py", POSIX_DESKTOP_ATTACH_BYTES, POSIX_DESKTOP_ATTACH_SHA256);
     }
 
     private Path ensureVerifiedBridgeFile(String filename, byte[] expectedBytes, String expectedSha256)
@@ -444,6 +522,10 @@ public final class PtySessionManager implements AutoCloseable {
 
     private static void enforcePosix0500Quietly(Path p) {
         if (!supportsPosix(p)) {
+            try {
+                DesktopConsoleMirrorServer.enforceOwnerOnlyPermissions(p, false);
+            } catch (IOException | RuntimeException ignored) {
+            }
             p.toFile().setExecutable(true, true);
             return;
         }
@@ -559,27 +641,20 @@ public final class PtySessionManager implements AutoCloseable {
             if (cleanSlug.length() > 14) cleanSlug = cleanSlug.substring(0, 14);
             String tmuxName = (wantHeaded ? "headed-" : "headless-") + cleanSlug + "-" + shortId;
 
-            ManagedSession session;
+            ManagedSession session = null;
             synchronized (spawnLock) {
                 if (sessionsById.size() >= maxSessions) {
                     throw new IllegalStateException("Maximum active sessions limit reached (" + maxSessions + ")");
                 }
                 spawningTmuxNames.add(tmuxName);
                 try {
-                    List<String> createCmd = new ArrayList<>(buildTmuxCommand(
+                    List<String> createCmd = buildTmuxCommand(
                             "new-session", "-d",
                             "-s", tmuxName,
                             "-c", resolvedCwd,
                             "-x", Integer.toString(safeCols),
-                            "-y", Integer.toString(safeRows)));
-                    createCmd.addAll(commandArgv);
-                    createCmd.add(";");
-                    createCmd.add("set-option");
-                    createCmd.add("-p");
-                    createCmd.add("-t");
-                    createCmd.add(tmuxName);
-                    createCmd.add("remain-on-exit");
-                    createCmd.add("on");
+                            "-y", Integer.toString(safeRows),
+                            "cat");
                     Map<String, String> createEnv = Map.of(
                             "TERM", "xterm-256color",
                             "COLORTERM", "truecolor",
@@ -589,23 +664,49 @@ public final class PtySessionManager implements AutoCloseable {
                     boolean createdOk = createRes.isPresent() && createRes.get().isSuccess();
 
                     if (createdOk) {
-                        BoundedProcessRunner.run(
-                                buildTmuxCommand("set-option", "-p", "-t", tmuxName, "remain-on-exit-format", ""),
-                                600L,
-                                4_096);
-                        configureTmuxSessionErgonomicsQuietly(tmuxName, !wantHeaded);
-                        List<String> attachCmd = buildTmuxCommand("attach-session", "-t", tmuxName);
-                        String badge = wantHeaded ? "headed" : "headless";
-                        String kind = wantHeaded ? "headed" : "headless";
-                        session = spawnManagedSession(
-                                effectiveTitle, effectiveTitle, resolvedCwd, safeCols, safeRows, badge, tmuxName, kind, true, attachCmd);
-                        long panePid = queryTmuxPanePidQuietly(tmuxName);
-                        if (panePid > 0L) {
-                            session.updateRootShellPid(panePid);
+                        List<String> preArmCmd = new ArrayList<>(buildTmuxCommand(
+                                "set-option", "-p", "-t", tmuxName, "remain-on-exit", "on",
+                                ";", "set-option", "-p", "-t", tmuxName, "remain-on-exit-format", "",
+                                ";", "set-option", "-t", tmuxName, "window-size", "latest",
+                                ";", "set-option", "-t", tmuxName, "history-limit", "20000"));
+                        if (!wantHeaded) {
+                            preArmCmd.addAll(List.of(";", "set-option", "-t", tmuxName, "mouse", "on"));
                         }
-                        attachedTmuxSessionIds.put(tmuxName, session.sessionId);
-                    } else {
-                        session = null;
+                        Optional<BoundedProcessRunner.ProcessResult> preArmRes =
+                                BoundedProcessRunner.run(preArmCmd, Path.of(resolvedCwd), createEnv, 3_000L, 16_384);
+                        boolean preArmedOk = preArmRes.isPresent() && preArmRes.get().isSuccess();
+
+                        List<String> respawnCmd = new ArrayList<>(
+                                buildTmuxCommand("respawn-pane", "-k", "-t", tmuxName, "-c", resolvedCwd, "--"));
+                        for (String arg : commandArgv) {
+                            respawnCmd.add(";".equals(arg) ? "\\;" : arg);
+                        }
+                        Optional<BoundedProcessRunner.ProcessResult> respawnRes = preArmedOk
+                                ? BoundedProcessRunner.run(respawnCmd, Path.of(resolvedCwd), createEnv, 3_000L, 32_768)
+                                : Optional.empty();
+                        if (preArmedOk && respawnRes.isPresent() && respawnRes.get().isSuccess()) {
+                            List<String> attachCmd = buildTmuxCommand("attach-session", "-t", tmuxName);
+                            String badge = wantHeaded ? "headed" : "headless";
+                            String kind = wantHeaded ? "headed" : "headless";
+                            session = spawnManagedSession(
+                                    effectiveTitle,
+                                    effectiveTitle,
+                                    resolvedCwd,
+                                    safeCols,
+                                    safeRows,
+                                    badge,
+                                    tmuxName,
+                                    kind,
+                                    true,
+                                    attachCmd);
+                            long panePid = queryTmuxPanePidQuietly(tmuxName);
+                            if (panePid > 0L) {
+                                session.updateRootShellPid(panePid);
+                            }
+                            attachedTmuxSessionIds.put(tmuxName, session.sessionId);
+                        } else {
+                            killTmuxServerSession(tmuxName);
+                        }
                     }
                 } finally {
                     spawningTmuxNames.remove(tmuxName);
@@ -615,16 +716,28 @@ public final class PtySessionManager implements AutoCloseable {
             if (session != null) {
                 notifyNewSessionAndListChanged(session.sessionId);
                 if (wantHeaded) {
-                    launchDesktopGuiTerminalAsync(effectiveTitle, resolvedCwd, tmuxName);
+                    launchDesktopGuiTerminalAsync(effectiveTitle, resolvedCwd, tmuxName, session.sessionId);
                 }
                 return session.toSummary();
             }
         }
 
-        String fallbackBadge = wantHeaded ? "pty" : "headless";
+        String fallbackBadge = wantHeaded ? "headed" : "headless";
+        String fallbackKind = wantHeaded ? "headed" : "pty";
         ManagedSession session = spawnManagedSession(
-                effectiveTitle, effectiveTitle, resolvedCwd, safeCols, safeRows, fallbackBadge, null, "pty", commandArgv);
+                effectiveTitle,
+                effectiveTitle,
+                resolvedCwd,
+                safeCols,
+                safeRows,
+                fallbackBadge,
+                null,
+                fallbackKind,
+                commandArgv);
         notifyNewSessionAndListChanged(session.sessionId);
+        if (wantHeaded) {
+            launchDesktopGuiTerminalAsync(effectiveTitle, resolvedCwd, null, session.sessionId);
+        }
         return session.toSummary();
     }
 
@@ -640,107 +753,147 @@ public final class PtySessionManager implements AutoCloseable {
         }
     }
 
-    private void launchDesktopGuiTerminalAsync(String title, String cwd, String tmuxName) {
-        Thread launcher = new Thread(() -> {
+    private void launchDesktopGuiTerminalAsync(
+            String title, String cwd, String tmuxName, String sessionId) {
+        try {
+            String configuredTerm = resolveConfiguredDesktopTerminal();
+            Path tempScriptDir = resolveDesktopTokenDirectory();
+            if (tmuxName != null) {
+                List<String> tmuxAttachArgv = buildTmuxCommand("attach-session", "-t", tmuxName);
+                DesktopTerminalLauncher.launchForTmuxSessionAsync(
+                        title,
+                        cwd,
+                        tmuxAttachArgv,
+                        configuredTerm,
+                        tempScriptDir,
+                        retroStore);
+            } else {
+                DesktopConsoleMirrorServer mirror = ensureDesktopMirrorServer();
+                DesktopConsoleMirrorServer.AttachGrant grant = mirror.createAttachGrant(sessionId, true);
+                Path winAttachPs1 = materializedWindowsDesktopAttachPath();
+                Path posixAttachPy = materializedPosixDesktopAttachPath();
+                DesktopTerminalLauncher.launchForMirrorSessionAsync(
+                        title,
+                        cwd,
+                        grant,
+                        winAttachPs1,
+                        posixAttachPy,
+                        configuredTerm,
+                        tempScriptDir,
+                        retroStore);
+            }
+        } catch (Exception e) {
+            retroStore.recordWarn(
+                    "DESKTOP_GUI",
+                    "DESKTOP_LAUNCH_SETUP_FAILED",
+                    "Skipped desktop terminal setup: " + e.getClass().getSimpleName());
+        }
+    }
+
+    private DesktopConsoleMirrorServer ensureDesktopMirrorServer() throws IOException {
+        DesktopConsoleMirrorServer existing = this.desktopMirrorServer;
+        if (existing != null) {
+            return existing;
+        }
+        synchronized (mirrorServerLock) {
+            ensureOpen();
+            if (this.desktopMirrorServer == null) {
+                Path tokenDir = resolveDesktopTokenDirectory();
+                this.desktopMirrorServer = new DesktopConsoleMirrorServer(
+                        mirrorSessionHost,
+                        tokenDir,
+                        initialTailReplayBytes,
+                        Math.max(4, maxSessions * 2),
+                        retroStore);
+            }
+            return this.desktopMirrorServer;
+        }
+    }
+
+    private Path resolveDesktopTokenDirectory() throws IOException {
+        if (stateDirOverride != null) {
+            return stateDirOverride.toAbsolutePath().normalize().resolve("desktop-tokens");
+        }
+        synchronized (BRIDGE_MATERIALIZE_LOCK) {
+            return resolveBridgeDirectoryLocked().resolve("desktop-tokens");
+        }
+    }
+
+    private String resolveConfiguredDesktopTerminal() {
+        if (configuredDesktopTerminal != null && !configuredDesktopTerminal.isBlank()) {
+            return configuredDesktopTerminal;
+        }
+        String envPrimary = System.getenv("ROG_DESKTOP_TERMINAL");
+        if (envPrimary != null && !envPrimary.isBlank()) {
             try {
-                Map<String, String> guiEnv = discoverActiveDesktopSessionEnv();
-                if (!guiEnv.containsKey("DISPLAY") && !guiEnv.containsKey("WAYLAND_DISPLAY")) {
+                return DesktopTerminalLauncher.validateConfiguredDesktopTerminal(envPrimary);
+            } catch (RuntimeException ignored) {
+                return "";
+            }
+        }
+        String envAlt = System.getenv("ROGTERM_DESKTOP_TERMINAL");
+        if (envAlt != null && !envAlt.isBlank()) {
+            try {
+                return DesktopTerminalLauncher.validateConfiguredDesktopTerminal(envAlt);
+            } catch (RuntimeException ignored) {
+                return "";
+            }
+        }
+        return "";
+    }
+
+    private DesktopConsoleMirrorServer.MirrorSessionHost createMirrorSessionHost() {
+        return new DesktopConsoleMirrorServer.MirrorSessionHost() {
+            @Override
+            public boolean subscribeMirror(
+                    String sessionId, int maxReplayBytes, BiConsumer<byte[], Boolean> chunkConsumer) {
+                if (sessionId == null || chunkConsumer == null || closed.get()) {
+                    return false;
+                }
+                ManagedSession session = sessionsById.get(sessionId);
+                if (session == null || !session.isAlive()) {
+                    return false;
+                }
+                int cap = maxReplayBytes > 0 ? maxReplayBytes : initialTailReplayBytes;
+                return session.subscribeAndReplayOutcome(new MirrorOutputAdapter(chunkConsumer), cap).subscribed();
+            }
+
+            @Override
+            public void unsubscribeMirror(String sessionId, BiConsumer<byte[], Boolean> chunkConsumer) {
+                if (sessionId == null || chunkConsumer == null) {
                     return;
                 }
-                String windowTitle = title + " [Chaos Pocket Terminal]";
-                String[] attachArgv = buildTmuxCommand("attach-session", "-t", tmuxName).toArray(new String[0]);
-
-                List<List<String>> candidates = new ArrayList<>();
-                if (isBinaryOnPath("gnome-terminal")) {
-                    List<String> c = new ArrayList<>(List.of(
-                            "gnome-terminal", "--title=" + windowTitle, "--working-directory=" + cwd, "--"));
-                    c.addAll(Arrays.asList(attachArgv));
-                    candidates.add(c);
+                ManagedSession session = sessionsById.get(sessionId);
+                if (session != null) {
+                    session.unsubscribe(new MirrorOutputAdapter(chunkConsumer));
                 }
-                if (isBinaryOnPath("xfce4-terminal")) {
-                    candidates.add(List.of(
-                            "xfce4-terminal", "--title=" + windowTitle, "--working-directory=" + cwd,
-                            "-x", "tmux", "attach-session", "-t", tmuxName));
-                }
-                if (isBinaryOnPath("mate-terminal")) {
-                    candidates.add(List.of(
-                            "mate-terminal", "--title=" + windowTitle, "--working-directory=" + cwd,
-                            "-x", "tmux", "attach-session", "-t", tmuxName));
-                }
-                if (isBinaryOnPath("konsole")) {
-                    List<String> c = new ArrayList<>(List.of("konsole", "--workdir", cwd, "-e"));
-                    c.addAll(Arrays.asList(attachArgv));
-                    candidates.add(c);
-                }
-                if (isBinaryOnPath("kitty")) {
-                    List<String> c = new ArrayList<>(List.of("kitty", "--title", windowTitle, "--directory", cwd));
-                    c.addAll(Arrays.asList(attachArgv));
-                    candidates.add(c);
-                }
-                if (isBinaryOnPath("alacritty")) {
-                    List<String> c = new ArrayList<>(List.of("alacritty", "--title", windowTitle, "--working-directory", cwd, "-e"));
-                    c.addAll(Arrays.asList(attachArgv));
-                    candidates.add(c);
-                }
-                if (isBinaryOnPath("x-terminal-emulator")) {
-                    List<String> c = new ArrayList<>(List.of("x-terminal-emulator", "-e"));
-                    c.addAll(Arrays.asList(attachArgv));
-                    candidates.add(c);
-                }
-                if (isBinaryOnPath("xterm")) {
-                    List<String> c = new ArrayList<>(List.of("xterm", "-T", windowTitle, "-e"));
-                    c.addAll(Arrays.asList(attachArgv));
-                    candidates.add(c);
-                }
-
-                for (List<String> cmd : candidates) {
-                    try {
-                        ProcessBuilder pb = new ProcessBuilder(cmd);
-                        pb.directory(Path.of(cwd).toFile());
-                        pb.environment().putAll(guiEnv);
-                        pb.redirectErrorStream(true);
-                        Process proc = pb.start();
-                        boolean exitedQuick = proc.waitFor(600, TimeUnit.MILLISECONDS);
-                        if (!exitedQuick || proc.exitValue() == 0) {
-                            return;
-                        }
-                    } catch (Exception ignored) {
-                    }
-                }
-            } catch (Exception ignored) {
             }
-        }, "rogterm-gui-window-launcher");
-        launcher.setDaemon(true);
-        launcher.start();
-    }
 
-    private static boolean isBinaryOnPath(String bin) {
-        String pathEnv = System.getenv("PATH");
-        String search = (pathEnv == null || pathEnv.isBlank())
-                ? "/usr/local/bin:/usr/bin:/bin"
-                : pathEnv + ":/usr/local/bin:/usr/bin:/bin";
-        for (String dir : search.split(":")) {
-            if (!dir.isEmpty() && Files.isExecutable(Path.of(dir, bin))) {
-                return true;
+            @Override
+            public void sendInput(String sessionId, byte[] utf8Bytes) throws IOException {
+                PtySessionManager.this.sendInput(sessionId, utf8Bytes);
             }
-        }
-        return false;
-    }
 
-    private static String resolveCurrentProcessUidOnce() {
-        Path selfStatus = Path.of("/proc/self/status");
-        if (Files.isReadable(selfStatus)) {
-            try {
-                String uid = parseUidFromProcSelfStatus(Files.readString(selfStatus, StandardCharsets.UTF_8));
-                if (!uid.isEmpty()) {
-                    return uid;
+            @Override
+            public void resizeSession(String sessionId, int cols, int rows) throws IOException {
+                PtySessionManager.this.resizeSession(sessionId, cols, rows);
+            }
+
+            @Override
+            public void onDesktopWindowClosed(String sessionId) {
+                if (sessionId == null || closed.get()) {
+                    return;
                 }
-            } catch (IOException ignored) {
+                ManagedSession session = sessionsById.get(sessionId);
+                if (session == null) {
+                    return;
+                }
+                if (session.tmuxSessionName != null) {
+                    killTmuxServerSession(session.tmuxSessionName);
+                }
+                session.terminate(false);
             }
-        }
-        return BoundedProcessRunner.runForSuccessStdout(List.of("id", "-u"), 500L, 1024)
-                .map(String::trim)
-                .orElse("");
+        };
     }
 
     static String parseUidFromProcSelfStatus(String statusText) {
@@ -759,93 +912,6 @@ public final class PtySessionManager implements AutoCloseable {
         return "";
     }
 
-    private static Map<String, String> discoverActiveDesktopSessionEnv() {
-        long nowNanos = System.nanoTime();
-        CachedDesktopEnv snap = cachedDesktopEnv;
-        if (snap != null && (nowNanos - snap.expiresAtNanos()) < 0L) {
-            return snap.env();
-        }
-
-        Map<String, String> result = new LinkedHashMap<>();
-        for (String k : List.of("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")) {
-            String v = System.getenv(k);
-            if (v != null && !v.isBlank()) {
-                result.put(k, v);
-            }
-        }
-
-        List<String> desktopCommMarkers = List.of(
-                "cinnamon", "gnome-shell", "xfce4-session", "plasmashell", "mate-session", "lxsession", "sway", "Hyprland");
-        if (!result.containsKey("DISPLAY") && !result.containsKey("WAYLAND_DISPLAY") && Files.isDirectory(Path.of("/proc"))) {
-            try (DirectoryStream<Path> procDirs = Files.newDirectoryStream(Path.of("/proc"))) {
-                for (Path p : procDirs) {
-                    String pidStr = p.getFileName().toString();
-                    if (LinuxProcTreeInspector.parsePositiveLong(pidStr) <= 0L) continue;
-                    Path commPath = p.resolve("comm");
-                    Path envPath = p.resolve("environ");
-                    if (!Files.isReadable(commPath) || !Files.isReadable(envPath)) continue;
-                    String comm = Files.readString(commPath, StandardCharsets.UTF_8).trim();
-                    boolean match = false;
-                    for (String marker : desktopCommMarkers) {
-                        if (comm.contains(marker)) {
-                            match = true;
-                            break;
-                        }
-                    }
-                    if (!match) continue;
-                    byte[] rawEnv = Files.readAllBytes(envPath);
-                    int start = 0;
-                    for (int i = 0; i < rawEnv.length; i++) {
-                        if (rawEnv[i] == 0) {
-                            String entry = new String(rawEnv, start, i - start, StandardCharsets.UTF_8);
-                            int eq = entry.indexOf('=');
-                            if (eq > 0) {
-                                String key = entry.substring(0, eq);
-                                String val = entry.substring(eq + 1);
-                                if (!val.isBlank() && List.of(
-                                        "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY",
-                                        "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "XDG_CURRENT_DESKTOP").contains(key)) {
-                                    result.putIfAbsent(key, val);
-                                }
-                            }
-                            start = i + 1;
-                        }
-                    }
-                    if (result.containsKey("DISPLAY") || result.containsKey("WAYLAND_DISPLAY")) {
-                        break;
-                    }
-                }
-            } catch (Exception ignored) {
-            }
-        }
-
-        if (!result.containsKey("DISPLAY")) {
-            for (String xnum : List.of("0", "1")) {
-                if (Files.exists(Path.of("/tmp/.X11-unix/X" + xnum))) {
-                    result.put("DISPLAY", ":" + xnum);
-                    break;
-                }
-            }
-        }
-        String home = System.getProperty("user.home", "");
-        if (!result.containsKey("XAUTHORITY") && !home.isBlank() && Files.isReadable(Path.of(home, ".Xauthority"))) {
-            result.put("XAUTHORITY", Path.of(home, ".Xauthority").toString());
-        }
-        if (!CACHED_PROCESS_UID.isEmpty()) {
-            Path runtimeDir = Path.of("/run/user", CACHED_PROCESS_UID);
-            if (Files.isDirectory(runtimeDir)) {
-                result.putIfAbsent("XDG_RUNTIME_DIR", runtimeDir.toString());
-                Path busPath = runtimeDir.resolve("bus");
-                if (Files.exists(busPath)) {
-                    result.putIfAbsent("DBUS_SESSION_BUS_ADDRESS", "unix:path=" + busPath);
-                }
-            }
-        }
-        Map<String, String> frozen = Collections.unmodifiableMap(result);
-        cachedDesktopEnv = new CachedDesktopEnv(frozen, System.nanoTime() + DESKTOP_ENV_CACHE_TTL_NANOS);
-        return frozen;
-    }
-
     public boolean stopSession(String id, boolean force) {
         Objects.requireNonNull(id, "id must not be null");
         ManagedSession session = sessionsById.remove(id);
@@ -853,6 +919,10 @@ public final class PtySessionManager implements AutoCloseable {
             return false;
         }
         session.markStopRequested();
+        DesktopConsoleMirrorServer mirror = this.desktopMirrorServer;
+        if (mirror != null) {
+            mirror.notifySessionStopped(id);
+        }
         if (session.tmuxSessionName != null) {
             attachedTmuxSessionIds.remove(session.tmuxSessionName, id);
             if (force) {
@@ -1349,6 +1419,14 @@ public final class PtySessionManager implements AutoCloseable {
             return;
         }
         scheduler.shutdownNow();
+        DesktopConsoleMirrorServer mirror;
+        synchronized (mirrorServerLock) {
+            mirror = this.desktopMirrorServer;
+            this.desktopMirrorServer = null;
+        }
+        if (mirror != null) {
+            mirror.close();
+        }
         List<String> ids = new ArrayList<>(sessionsById.keySet());
         for (String id : ids) {
             ManagedSession s = sessionsById.remove(id);
@@ -1445,22 +1523,56 @@ public final class PtySessionManager implements AutoCloseable {
             launchArgv.addAll(targetCommandArgv);
             usesFramedBridge = true;
         } else {
-            launchArgv = new ArrayList<>(targetCommandArgv);
-            usesFramedBridge = false;
+            String psExe = resolveWindowsPowerShellExecutable();
+            Path conptyBridge = null;
+            if (psExe != null) {
+                try {
+                    conptyBridge = materializedWindowsConptyBridgePath();
+                } catch (IOException ignored) {
+                    conptyBridge = null;
+                }
+            }
+            if (psExe != null && conptyBridge != null) {
+                launchArgv = new ArrayList<>(10 + targetCommandArgv.size());
+                launchArgv.add(psExe);
+                launchArgv.add("-NoLogo");
+                launchArgv.add("-NoProfile");
+                launchArgv.add("-ExecutionPolicy");
+                launchArgv.add("Bypass");
+                launchArgv.add("-File");
+                launchArgv.add(conptyBridge.toString());
+                launchArgv.add(Integer.toString(cols));
+                launchArgv.add(Integer.toString(rows));
+                launchArgv.add(resolvedCwd);
+                launchArgv.addAll(targetCommandArgv);
+                usesFramedBridge = true;
+            } else {
+                launchArgv = new ArrayList<>(targetCommandArgv);
+                usesFramedBridge = false;
+            }
         }
 
-        ProcessBuilder pb = new ProcessBuilder(launchArgv);
-        pb.directory(Path.of(resolvedCwd).toFile());
-        Map<String, String> env = pb.environment();
-        env.put("TERM", "xterm-256color");
-        env.put("COLORTERM", "truecolor");
-        env.put("CHAOS_TERM_SESSION_ID", sessionId);
-        env.put(HookSignalReader.ENV_SIGNALS_DIR, hookSignalReader.signalsDirectory().toString());
-        if (windowsFallbackMode) {
-            pb.redirectErrorStream(true);
+        Process process;
+        try {
+            process = startConfiguredProcess(
+                    launchArgv,
+                    resolvedCwd,
+                    sessionId,
+                    windowsFallbackMode && !usesFramedBridge,
+                    windowsFallbackMode && usesFramedBridge);
+        } catch (IOException primaryErr) {
+            if (windowsFallbackMode && usesFramedBridge) {
+                retroStore.recordWarn(
+                        "WINDOWS_CONPTY",
+                        "CONPTY_FALLBACK_RAW_PIPE",
+                        "PowerShell ConPTY spawn failed; falling back to raw process pipes");
+                launchArgv = new ArrayList<>(targetCommandArgv);
+                usesFramedBridge = false;
+                process = startConfiguredProcess(launchArgv, resolvedCwd, sessionId, true, false);
+            } else {
+                throw primaryErr;
+            }
         }
-
-        Process process = pb.start();
         ManagedSession managed = new ManagedSession(
                 sessionId,
                 baseTitle,
@@ -1475,6 +1587,63 @@ public final class PtySessionManager implements AutoCloseable {
         sessionsById.put(sessionId, managed);
         managed.startOutputPump();
         return managed;
+    }
+
+    private Process startConfiguredProcess(
+            List<String> launchArgv,
+            String resolvedCwd,
+            String sessionId,
+            boolean mergeStderr,
+            boolean discardBridgeStderr) throws IOException {
+        ProcessBuilder pb = new ProcessBuilder(launchArgv);
+        pb.directory(Path.of(resolvedCwd).toFile());
+        Map<String, String> env = pb.environment();
+        env.put("TERM", "xterm-256color");
+        env.put("COLORTERM", "truecolor");
+        env.put("CHAOS_TERM_SESSION_ID", sessionId);
+        env.put(HookSignalReader.ENV_SIGNALS_DIR, hookSignalReader.signalsDirectory().toString());
+        if (mergeStderr) {
+            pb.redirectErrorStream(true);
+        } else if (discardBridgeStderr) {
+            pb.redirectError(ProcessBuilder.Redirect.DISCARD);
+        }
+        return pb.start();
+    }
+
+    private static String resolveWindowsPowerShellExecutable() {
+        String sysRoot = System.getenv("SystemRoot");
+        if (sysRoot == null || sysRoot.isBlank()) {
+            sysRoot = System.getenv("WINDIR");
+        }
+        if (sysRoot != null && !sysRoot.isBlank()) {
+            Path winPs = Path.of(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+            if (Files.isRegularFile(winPs)) {
+                return winPs.toString();
+            }
+        }
+        String pathEnv = System.getenv("PATH");
+        if (pathEnv != null && !pathEnv.isBlank()) {
+            String[] names = {"powershell.exe", "pwsh.exe", "powershell", "pwsh"};
+            for (String dir : pathEnv.split(reQuotePathSep())) {
+                if (dir == null || dir.isBlank()) {
+                    continue;
+                }
+                for (String name : names) {
+                    try {
+                        Path candidate = Path.of(dir.trim(), name);
+                        if (Files.isRegularFile(candidate)) {
+                            return candidate.toString();
+                        }
+                    } catch (RuntimeException ignored) {
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String reQuotePathSep() {
+        return File.pathSeparator.equals(";") ? ";" : ":";
     }
 
     private static String classifyTmuxSessionKind(String sessionName) {
@@ -1551,6 +1720,51 @@ public final class PtySessionManager implements AutoCloseable {
             return cleanBase + " · " + cmd + " — " + folder;
         }
         return sessionName + " · " + cmd + " — " + folder;
+    }
+
+    private boolean preArmDiscoveredRootPaneRemainOnExitQuietly(String sessionName) {
+        Optional<String> panesOut = BoundedProcessRunner.runForSuccessStdout(
+                buildTmuxCommand("list-panes", "-t", sessionName, "-F", "#{pane_id}"), 1_500L, 4_096);
+        if (panesOut.isEmpty()) {
+            return false;
+        }
+        String rootPane = null;
+        int bestNum = Integer.MAX_VALUE;
+        for (String ln : panesOut.get().split("\\R")) {
+            String p = ln.trim();
+            if (p.startsWith("%") && p.length() > 1) {
+                try {
+                    int n = Integer.parseInt(p.substring(1));
+                    if (n < bestNum) {
+                        bestNum = n;
+                        rootPane = p;
+                    }
+                } catch (NumberFormatException ignored) {
+                    if (rootPane == null) {
+                        rootPane = p;
+                    }
+                }
+            }
+        }
+        if (rootPane == null) {
+            return false;
+        }
+        String prev = BoundedProcessRunner.runForSuccessStdout(
+                        buildTmuxCommand("show-options", "-p", "-v", "-t", rootPane, "remain-on-exit"),
+                        1_500L,
+                        1_024)
+                .map(s -> s.trim().toLowerCase(Locale.ROOT))
+                .orElse("");
+        if ("on".equals(prev) || "1".equals(prev) || "true".equals(prev) || "failed".equals(prev)) {
+            return false;
+        }
+        Optional<BoundedProcessRunner.ProcessResult> armRes = BoundedProcessRunner.run(
+                buildTmuxCommand(
+                        "set-option", "-p", "-t", rootPane, "remain-on-exit", "on",
+                        ";", "set-option", "-p", "-t", rootPane, "remain-on-exit-format", ""),
+                2_000L,
+                4_096);
+        return armRes.isPresent() && armRes.get().isSuccess();
     }
 
     private void discoverAndAttachTmuxSessionsSafe() {
@@ -1632,6 +1846,7 @@ public final class PtySessionManager implements AutoCloseable {
 
                 String kind = classifyTmuxSessionKind(sessionName);
                 configureTmuxSessionErgonomicsQuietly(sessionName, "headless".equals(kind));
+                boolean preArmedDiscoveredRoe = preArmDiscoveredRootPaneRemainOnExitQuietly(sessionName);
                 String displayTitle = formatTmuxDisplayTitle(
                         sessionName, sessionName, paneCmd, resolvedCwd, createdSec);
                 String badge = "desk".equals(kind)
@@ -1648,6 +1863,7 @@ public final class PtySessionManager implements AutoCloseable {
                             badge,
                             sessionName,
                             kind,
+                            preArmedDiscoveredRoe,
                             attachCmd);
                     if (panePid > 0L) {
                         attached.updateRootShellPid(panePid);
@@ -1735,6 +1951,8 @@ public final class PtySessionManager implements AutoCloseable {
         runShortTmuxCleanupCommandQuietly("set-hook", "-u", "-t", tmuxName, "pane-died");
         runShortTmuxCleanupCommandQuietly("set-option", "-u", "-t", tmuxName, "remain-on-exit");
         runShortTmuxCleanupCommandQuietly("set-option", "-p", "-u", "-t", tmuxName, "remain-on-exit");
+        runShortTmuxCleanupCommandQuietly("set-option", "-u", "-t", tmuxName, "remain-on-exit-format");
+        runShortTmuxCleanupCommandQuietly("set-option", "-p", "-u", "-t", tmuxName, "remain-on-exit-format");
 
         Optional<String> panesOut = BoundedProcessRunner.runForSuccessStdout(
                 buildTmuxCommand("list-panes", "-s", "-t", tmuxName, "-F", "#{pane_id}"), 500L, 16_384);
@@ -1744,6 +1962,7 @@ public final class PtySessionManager implements AutoCloseable {
                 if (pid.startsWith("%")) {
                     runShortTmuxCleanupCommandQuietly("pipe-pane", "-t", pid);
                     runShortTmuxCleanupCommandQuietly("set-option", "-p", "-u", "-t", pid, "remain-on-exit");
+                    runShortTmuxCleanupCommandQuietly("set-option", "-p", "-u", "-t", pid, "remain-on-exit-format");
                 }
             }
         }
@@ -2436,7 +2655,7 @@ public final class PtySessionManager implements AutoCloseable {
                 awaitAttachRegistrationQuietly();
                 int exitCode = 0;
                 try {
-                    if (process.waitFor(2_500, TimeUnit.MILLISECONDS)) {
+                    if (process.waitFor(5_000, TimeUnit.MILLISECONDS)) {
                         exitCode = process.exitValue();
                     }
                 } catch (InterruptedException e) {
@@ -2472,6 +2691,14 @@ public final class PtySessionManager implements AutoCloseable {
                         finalHealPrefix,
                         exitNow);
                 boolean wasActive = sessionsById.remove(sessionId, this);
+                DesktopConsoleMirrorServer mirror = PtySessionManager.this.desktopMirrorServer;
+                if (mirror != null) {
+                    if (stopRequested) {
+                        mirror.notifySessionStopped(sessionId);
+                    } else {
+                        mirror.notifySessionExited(sessionId, exitCode);
+                    }
+                }
                 if (wasActive && !stopRequested && !closed.get()) {
                     TerminalAgentStateDetector.AlertEmission exitEm =
                             stateDetector.onSessionExited(exitCode, exitNow);
@@ -2776,6 +3003,7 @@ public final class PtySessionManager implements AutoCloseable {
         }
 
         void writeInput(byte[] data) throws IOException {
+            this.testingActivityStatePinned = false;
             String prevState = this.activityState;
             stateDetector.onUserInput(data, System.currentTimeMillis());
             String nextState = stateDetector.currentState().name();

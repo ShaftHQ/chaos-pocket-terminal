@@ -35,32 +35,36 @@ def tmux_cmd(*args):
 
 uid = os.getuid() if hasattr(os, "getuid") else 0
 fifo_prefix = f"rogterm-tmux-{uid}-"
-try:
-    for fname in os.listdir("/tmp"):
-        if fname.startswith(fifo_prefix) and fname.endswith(".fifo"):
-            rem = fname[len(fifo_prefix) : -5]
-            dpid_str = rem.split("-", 1)[0]
-            if dpid_str.isdigit():
-                dpid = int(dpid_str)
-                if dpid != os.getpid():
-                    try:
-                        os.kill(dpid, 0)
-                    except ProcessLookupError:
+def _cleanup_stale_fifos():
+    try:
+        for fname in os.listdir("/tmp"):
+            if fname.startswith(fifo_prefix) and fname.endswith(".fifo"):
+                rem = fname[len(fifo_prefix) : -5]
+                dpid_str = rem.split("-", 1)[0]
+                if dpid_str.isdigit():
+                    dpid = int(dpid_str)
+                    if dpid != os.getpid():
                         try:
-                            os.unlink(os.path.join("/tmp", fname))
-                        except Exception:
+                            os.kill(dpid, 0)
+                        except ProcessLookupError:
+                            try:
+                                os.unlink(os.path.join("/tmp", fname))
+                            except Exception:
+                                pass
+                        except PermissionError:
                             pass
-                    except PermissionError:
-                        pass
-except Exception:
-    pass
+    except Exception:
+        pass
+
+
+threading.Thread(target=_cleanup_stale_fifos, daemon=True).start()
 
 run_token = f"{uid}-{os.getpid()}-{uuid.uuid4().hex[:10]}"
 fifo_path = f"/tmp/rogterm-tmux-{run_token}.fifo"
 exit_status_path = f"/tmp/rogterm-tmux-{run_token}.exit"
 os.mkfifo(fifo_path, 0o600)
 os.chmod(fifo_path, 0o600)
-fifo_fd = os.open(fifo_path, os.O_RDWR | os.O_NONBLOCK)
+fifo_fd = os.open(fifo_path, os.O_RDONLY | os.O_NONBLOCK)
 
 root_pane_id = ""
 alt_on = False
@@ -68,26 +72,35 @@ decckm_on = False
 cursor_hidden = False
 pane_cmd_name = ""
 try:
-    pinfo = subprocess.run(
+    lp = subprocess.run(
         tmux_cmd(
-            "display-message",
-            "-p",
+            "list-panes",
             "-t",
             tmux_target,
-            "#{pane_id},#{alternate_on},#{keypad_cursor_flag},#{cursor_flag},#{pane_current_command}",
+            "-F",
+            "#{pane_id}\t#{alternate_on}\t#{keypad_cursor_flag}\t#{cursor_flag}\t#{pane_current_command}",
         ),
         capture_output=True,
         text=True,
-        timeout=0.8,
+        timeout=2.0,
     )
-    if pinfo.returncode == 0 and pinfo.stdout:
-        pp = pinfo.stdout.strip().split(",", 4)
-        if len(pp) >= 5:
-            root_pane_id = pp[0].strip()
-            alt_on = pp[1].strip() == "1"
-            decckm_on = pp[2].strip() == "1"
-            cursor_hidden = pp[3].strip() == "0"
-            pane_cmd_name = os.path.basename(pp[4].strip()).lstrip("-").lower()
+    if lp.returncode == 0 and lp.stdout:
+        best_num = None
+        best_parts = None
+        for pln in lp.stdout.splitlines():
+            pp = pln.rstrip("\r\n").split("\t", 4)
+            if len(pp) >= 5 and pp[0].strip().startswith("%"):
+                raw_id = pp[0].strip()[1:]
+                pnum = int(raw_id) if raw_id.isdigit() else 999999999
+                if best_num is None or pnum < best_num:
+                    best_num = pnum
+                    best_parts = pp
+        if best_parts is not None:
+            root_pane_id = best_parts[0].strip()
+            alt_on = best_parts[1].strip() == "1"
+            decckm_on = best_parts[2].strip() == "1"
+            cursor_hidden = best_parts[3].strip() == "0"
+            pane_cmd_name = os.path.basename(best_parts[4].strip()).lstrip("-").lower()
 except Exception:
     pass
 
@@ -102,7 +115,7 @@ try:
         if root_pane_id
         else ["show-options", "-v", "-t", tmux_target, "remain-on-exit"]
     )
-    roe_q = subprocess.run(tmux_cmd(*roe_args), capture_output=True, text=True, timeout=0.6)
+    roe_q = subprocess.run(tmux_cmd(*roe_args), capture_output=True, text=True, timeout=2.0)
     prev_roe = roe_q.stdout.strip().lower() if roe_q.returncode == 0 else ""
     if prev_roe not in ("on", "1", "true", "failed"):
         set_args = (
@@ -110,7 +123,7 @@ try:
             if root_pane_id
             else ["set-option", "-t", tmux_target, "remain-on-exit", "on"]
         )
-        subprocess.run(tmux_cmd(*set_args), capture_output=True, timeout=0.6)
+        subprocess.run(tmux_cmd(*set_args), capture_output=True, timeout=2.0)
         managed_remain_on_exit = True
     if managed_remain_on_exit:
         fmt_args = (
@@ -118,7 +131,7 @@ try:
             if root_pane_id
             else ["set-option", "-t", tmux_target, "remain-on-exit-format", ""]
         )
-        subprocess.run(tmux_cmd(*fmt_args), capture_output=True, timeout=0.4)
+        subprocess.run(tmux_cmd(*fmt_args), capture_output=True, timeout=1.5)
 except Exception:
     pass
 
@@ -129,22 +142,22 @@ def check_and_reap_dead_pane(kill_when_dead=True):
             return True
         code = None
         pid_cur = ""
-        for _ in range(25):
+        for _ in range(80):
             dp = subprocess.run(
                 tmux_cmd(
                     "display-message",
                     "-p",
                     "-t",
                     pane_target,
-                    "#{pane_dead},#{pane_dead_status},#{pane_dead_signal},#{pane_id}",
+                    "#{pane_dead}\t#{pane_dead_status}\t#{pane_dead_signal}\t#{pane_id}",
                 ),
                 capture_output=True,
                 text=True,
-                timeout=0.6,
+                timeout=2.0,
             )
             if dp.returncode != 0 or not dp.stdout:
                 return False
-            parts = dp.stdout.strip().split(",")
+            parts = dp.stdout.rstrip("\r\n").split("\t")
             if not parts or parts[0].strip() != "1":
                 return False
             pid_cur = parts[3].strip() if len(parts) > 3 else ""
@@ -158,22 +171,21 @@ def check_and_reap_dead_pane(kill_when_dead=True):
             if dsig and dsig.isdigit():
                 code = (128 + int(dsig)) & 0xFF
                 break
-            # Nudge tmux server event loop to reap pending SIGCHLD (PANE_STATUSREADY)
             try:
-                subprocess.run(tmux_cmd("run-shell", "true"), capture_output=True, timeout=0.4)
+                subprocess.run(tmux_cmd("run-shell", "true"), capture_output=True, timeout=1.5)
             except Exception:
                 pass
-            time.sleep(0.01)
+            time.sleep(0.015)
         captured_exit_code[0] = 0 if code is None else code
         if kill_when_dead:
             kill_target = pid_cur if pid_cur else pane_target
             try:
-                subprocess.run(tmux_cmd("pipe-pane", "-t", kill_target), capture_output=True, timeout=0.5)
+                subprocess.run(tmux_cmd("pipe-pane", "-t", kill_target), capture_output=True, timeout=1.5)
             except Exception:
                 pass
-            subprocess.run(tmux_cmd("kill-pane", "-t", kill_target), capture_output=True, timeout=0.6)
+            close_fifo_writer_hold()
+            subprocess.run(tmux_cmd("kill-pane", "-t", kill_target), capture_output=True, timeout=2.0)
         return True
-
 
 def restore_tmux_exit_options():
     if exit_opts_restored[0]:
@@ -185,22 +197,22 @@ def restore_tmux_exit_options():
                 subprocess.run(
                     tmux_cmd("set-option", "-p", "-u", "-t", root_pane_id, "remain-on-exit"),
                     capture_output=True,
-                    timeout=0.4,
+                    timeout=1.5,
                 )
                 subprocess.run(
                     tmux_cmd("set-option", "-p", "-u", "-t", root_pane_id, "remain-on-exit-format"),
                     capture_output=True,
-                    timeout=0.4,
+                    timeout=1.5,
                 )
             subprocess.run(
                 tmux_cmd("set-option", "-u", "-t", tmux_target, "remain-on-exit"),
                 capture_output=True,
-                timeout=0.4,
+                timeout=1.5,
             )
             subprocess.run(
                 tmux_cmd("set-option", "-u", "-t", tmux_target, "remain-on-exit-format"),
                 capture_output=True,
-                timeout=0.4,
+                timeout=1.5,
             )
         except Exception:
             pass
@@ -418,11 +430,6 @@ write_all(1, bootstrap_hdr)
 if initial_bytes:
     write_all(1, initial_bytes)
 
-try:
-    check_and_reap_dead_pane()
-except Exception:
-    pass
-
 MAX_QUEUED_INPUT_BYTES = 1048576
 PTY_WRITE_SLICE_BYTES = 2048
 ICANON_VEOF_FLUSH_BYTES = 3072
@@ -506,7 +513,7 @@ def pty_input_flusher():
         while not stop_event.is_set():
             with input_cond:
                 while not input_deque and not stop_event.is_set():
-                    input_cond.wait(timeout=0.5)
+                    input_cond.wait(timeout=1.5)
                 if stop_event.is_set() and not input_deque:
                     break
                 if not input_deque:
@@ -594,8 +601,8 @@ def pty_input_flusher():
 
 
 def dead_pane_watchdog():
+    time.sleep(0.015)
     while not stop_event.is_set():
-        time.sleep(0.04)
         if stop_event.is_set():
             break
         try:
@@ -603,10 +610,23 @@ def dead_pane_watchdog():
                 break
         except Exception:
             pass
+        time.sleep(0.04)
 
 
 threading.Thread(target=dead_pane_watchdog, daemon=True).start()
-fifo_writer_hold_fd = os.open(fifo_path, os.O_WRONLY | os.O_NONBLOCK)
+_fifo_writer_hold_box = [os.open(fifo_path, os.O_WRONLY | os.O_NONBLOCK)]
+_fifo_hold_lock = threading.Lock()
+
+
+def close_fifo_writer_hold():
+    with _fifo_hold_lock:
+        wfd = _fifo_writer_hold_box[0]
+        if wfd is not None:
+            _fifo_writer_hold_box[0] = None
+            try:
+                os.close(wfd)
+            except OSError:
+                pass
 
 
 def drain_tmux_screen_diffs():
@@ -642,7 +662,7 @@ def drain_tmux_screen_diffs():
         with input_cond:
             input_cond.notify_all()
         try:
-            os.close(fifo_writer_hold_fd)
+            close_fifo_writer_hold()
         except Exception:
             pass
 
@@ -693,7 +713,7 @@ def _handle_bridge_shutdown(signum, frame):
     abort_gen[0] += 1
     stop_event.set()
     try:
-        subprocess.run(tmux_cmd("pipe-pane", "-t", pane_target), capture_output=True, timeout=0.4)
+        subprocess.run(tmux_cmd("pipe-pane", "-t", pane_target), capture_output=True, timeout=1.5)
     except Exception:
         pass
     restore_tmux_exit_options()
@@ -769,7 +789,7 @@ def external_gui_watchdog():
                 except Exception:
                     pass
                 try:
-                    subprocess.run(tmux_cmd("pipe-pane", "-t", pane_target), capture_output=True, timeout=0.4)
+                    subprocess.run(tmux_cmd("pipe-pane", "-t", pane_target), capture_output=True, timeout=1.5)
                 except Exception:
                     pass
                 restore_tmux_exit_options()
@@ -889,15 +909,16 @@ if captured_exit_code[0] is None:
 if captured_exit_code[0] is not None:
     exit_code = captured_exit_code[0]
 try:
-    subprocess.run(tmux_cmd("pipe-pane", "-t", pane_target), capture_output=True, timeout=0.6)
+    subprocess.run(tmux_cmd("pipe-pane", "-t", pane_target), capture_output=True, timeout=2.0)
 except Exception:
     pass
+close_fifo_writer_hold()
 restore_tmux_exit_options()
 try:
-    os.close(fifo_writer_hold_fd)
+    close_fifo_writer_hold()
 except Exception:
     pass
-t_fifo.join(timeout=0.5)
+t_fifo.join(timeout=1.5)
 try:
     os.close(fifo_fd)
 except Exception:

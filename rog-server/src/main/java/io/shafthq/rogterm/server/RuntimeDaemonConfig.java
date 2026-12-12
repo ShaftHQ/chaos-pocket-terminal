@@ -19,10 +19,11 @@ import java.util.Set;
 
 /**
  * Immutable operational configuration for {@code rog-server} resolved with strict precedence:
- * {@code defaults < 0600 daemon.properties < ROGTERM_* env < CLI flags} (RETRO-CARBON-12).
+ * {@code defaults < 0600 daemon.properties < ROG_* / ROGTERM_* env < CLI flags}
+ * (RETRO-CARBON-12, RETRO-CARBON-17).
  *
  * <p>Operational tuning never weakens cryptographic build locks; all numeric bounds are strictly
- * clamped to safe operational ranges.
+ * clamped to safe operational ranges and desktop terminal overrides reject shell metacharacters.
  */
 public record RuntimeDaemonConfig(
         int port,
@@ -47,11 +48,13 @@ public record RuntimeDaemonConfig(
         String tmuxSocket,
         long tmuxPollMs,
         Path hooksDir,
-        Path stateDir) {
+        Path stateDir,
+        String desktopTerminal) {
 
     public static final int DEFAULT_PORT = 9443;
     public static final int DEFAULT_RELAY_PORT = 9444;
     public static final String DEFAULT_BIND_HOST = "0.0.0.0";
+    public static final String DEFAULT_DESKTOP_TERMINAL = "";
 
     public static final int DEFAULT_MAX_SESSIONS = 32;
     public static final int MIN_MAX_SESSIONS = 1;
@@ -120,6 +123,65 @@ public record RuntimeDaemonConfig(
         tmuxPollMs = clampLong(tmuxPollMs, MIN_TMUX_POLL_MS, MAX_TMUX_POLL_MS);
         hooksDir = (hooksDir == null) ? defaultHooksDir(System.getenv()) : hooksDir.toAbsolutePath().normalize();
         stateDir = (stateDir == null) ? defaultStateDir(System.getenv()) : stateDir.toAbsolutePath().normalize();
+        desktopTerminal = DesktopTerminalLauncher.validateConfiguredDesktopTerminal(
+                desktopTerminal == null ? DEFAULT_DESKTOP_TERMINAL : desktopTerminal);
+    }
+
+    /** Backward-compatible 23-argument constructor delegating {@code desktopTerminal = ""}. */
+    public RuntimeDaemonConfig(
+            int port,
+            String bindHost,
+            boolean internetTunnel,
+            boolean tunnelOnly,
+            boolean lanOnly,
+            int relayPort,
+            String cloudflaredToken,
+            boolean beaconEnabled,
+            String beaconRelayUrl,
+            int beaconIntervalMin,
+            int maxSessions,
+            int scrollbackBytes,
+            int initialReplayBytes,
+            int exitedRetentionSec,
+            int maxExitedSessions,
+            int idleTimeoutMs,
+            long authDeadlineMs,
+            long pingIntervalMs,
+            boolean tmuxDiscovery,
+            String tmuxSocket,
+            long tmuxPollMs,
+            Path hooksDir,
+            Path stateDir) {
+        this(
+                port,
+                bindHost,
+                internetTunnel,
+                tunnelOnly,
+                lanOnly,
+                relayPort,
+                cloudflaredToken,
+                beaconEnabled,
+                beaconRelayUrl,
+                beaconIntervalMin,
+                maxSessions,
+                scrollbackBytes,
+                initialReplayBytes,
+                exitedRetentionSec,
+                maxExitedSessions,
+                idleTimeoutMs,
+                authDeadlineMs,
+                pingIntervalMs,
+                tmuxDiscovery,
+                tmuxSocket,
+                tmuxPollMs,
+                hooksDir,
+                stateDir,
+                DEFAULT_DESKTOP_TERMINAL);
+    }
+
+    /** Validated desktop GUI terminal override configured via {@code ROG_DESKTOP_TERMINAL}. */
+    public String desktopTerminalOverride() {
+        return desktopTerminal;
     }
 
     public static RuntimeDaemonConfig defaults() {
@@ -147,7 +209,8 @@ public record RuntimeDaemonConfig(
                 "",
                 DEFAULT_TMUX_POLL_MS,
                 defaultHooksDir(sysEnv),
-                defaultStateDir(sysEnv));
+                defaultStateDir(sysEnv),
+                DEFAULT_DESKTOP_TERMINAL);
     }
 
     public static final class Builder {
@@ -174,6 +237,7 @@ public record RuntimeDaemonConfig(
         private long tmuxPollMs = DEFAULT_TMUX_POLL_MS;
         private Path hooksDir;
         private Path stateDir;
+        private String desktopTerminal = DEFAULT_DESKTOP_TERMINAL;
 
         public Builder(Map<String, String> env) {
             Map<String, String> safeEnv = (env == null) ? System.getenv() : env;
@@ -212,6 +276,11 @@ public record RuntimeDaemonConfig(
         public Builder tmuxPollMs(long v) { this.tmuxPollMs = v; return this; }
         public Builder hooksDir(Path v) { if (v != null) this.hooksDir = v; return this; }
         public Builder stateDir(Path v) { if (v != null) this.stateDir = v; return this; }
+        public Builder desktopTerminal(String v) {
+            this.desktopTerminal = DesktopTerminalLauncher.validateConfiguredDesktopTerminal(
+                    v == null ? DEFAULT_DESKTOP_TERMINAL : v);
+            return this;
+        }
 
         public void applyProperties(Properties props) {
             if (props == null) {
@@ -242,6 +311,8 @@ public record RuntimeDaemonConfig(
             optProp(props, "tmuxPollMs", "ROGTERM_TMUX_POLL_MS").ifPresent(v -> tmuxPollMs(Long.parseLong(v)));
             optProp(props, "hooksDir", "ROGTERM_HOOKS_DIR").ifPresent(v -> hooksDir(Path.of(v)));
             optProp(props, "stateDir", "ROGTERM_STATE_DIR").ifPresent(v -> stateDir(Path.of(v)));
+            optProp(props, "desktopTerminal", "desktop.terminal", "ROG_DESKTOP_TERMINAL", "ROGTERM_DESKTOP_TERMINAL")
+                    .ifPresent(this::desktopTerminal);
         }
 
         public void applyEnvironment(Map<String, String> env) {
@@ -274,6 +345,8 @@ public record RuntimeDaemonConfig(
             optEnv(env, "CHAOS_TERM_SIGNALS_DIR").ifPresent(v -> hooksDir(Path.of(v)));
             optEnv(env, "ROGTERM_HOOKS_DIR").ifPresent(v -> hooksDir(Path.of(v)));
             optEnv(env, "ROGTERM_STATE_DIR").ifPresent(v -> stateDir(Path.of(v)));
+            optEnv(env, "ROGTERM_DESKTOP_TERMINAL").ifPresent(this::desktopTerminal);
+            optEnv(env, "ROG_DESKTOP_TERMINAL").ifPresent(this::desktopTerminal);
         }
 
         public RuntimeDaemonConfig build() {
@@ -300,7 +373,8 @@ public record RuntimeDaemonConfig(
                     tmuxSocket,
                     tmuxPollMs,
                     hooksDir,
-                    stateDir);
+                    stateDir,
+                    desktopTerminal);
         }
     }
 

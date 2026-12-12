@@ -36,6 +36,7 @@
     "GATE_2_E2EE": "PinnedEcdhE2eeChannel",
     "GATE_3_SERVER_OIDC": "GoogleOidcVerifier",
     "GATE_3_CLIENT_VAULT": "PhoneDeviceGuard",
-    "PTY_MULTIPLEXER": "PtySessionManager"
+    "PTY_MULTIPLEXER": "PtySessionManager",
+    "DESKTOP_MIRROR": "DesktopConsoleMirrorServer"
   }
 }

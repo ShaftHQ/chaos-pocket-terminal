@@ -8,6 +8,7 @@ import android.os.Build;
 import android.os.Debug;
 import android.provider.Settings;
 import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyInfo;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
 import io.shafthq.rogterm.core.LockHashEngine;
@@ -26,6 +27,7 @@ import javax.crypto.AEADBadTagException;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
+import javax.crypto.SecretKeyFactory;
 import javax.crypto.spec.GCMParameterSpec;
 
 /**
@@ -40,6 +42,8 @@ public final class PhoneDeviceGuard {
     private static final String ANDROID_KEYSTORE = "AndroidKeyStore";
     private static final String MASTER_KEY_ALIAS = "io.shafthq.rogterm.android.MASTER_AES256_GCM";
     private static final String PREFS_FILE = "rogterm_keystore_vault";
+    private static final String ENDPOINT_PREFS_FILE = "rogterm_endpoint_prefs";
+    private static final String AUTH_PROFILE_PREFS_FILE = "rogterm_auth_profile";
     private static final String AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding";
     private static final int GCM_IV_BYTES = 12;
     private static final int GCM_TAG_BITS = 128;
@@ -50,11 +54,28 @@ public final class PhoneDeviceGuard {
     }
 
     private static final String KEY_PHONE_SEAL_TOKEN = "phone_seal_token";
-    private static final String KEY_ROG_HOST = "rog_host";
-    private static final String KEY_ROG_PORT = "rog_port";
+    private static final String KEY_LAN_HOST = "lan_host";
+    private static final String KEY_LAN_PORT = "lan_port";
+    private static final String KEY_INTERNET_WSS_ENDPOINT = "internet_wss_endpoint";
+    private static final String KEY_ENDPOINT_V2_MIGRATED = "endpoint_v2_migrated";
+    private static final String KEY_AUTH_DISPLAY_PROFILE_JSON = "oauth_display_profile_json";
     private static final String KEY_DEFAULT_HEADED_MODE = "default_headed_mode";
     private static final String KEY_CLIENT_P12_B64 = "client_p12_b64";
     private static final String KEY_CLIENT_P12_PASS = "client_p12_pass";
+
+    // RETRO-CARBON-13: Process-wide ciphertext-validated per-domain caches eliminating stale cross-instance null poisoning without cross-key taint mixing.
+    private record CachedSecret(String rawCiphertext, String plaintext) {}
+
+    private static final java.util.concurrent.atomic.AtomicReference<CachedSecret> CACHE_PHONE_SEAL =
+            new java.util.concurrent.atomic.AtomicReference<>();
+    private static final java.util.concurrent.atomic.AtomicReference<CachedSecret> CACHE_AUTH_SESSION =
+            new java.util.concurrent.atomic.AtomicReference<>();
+    private static final java.util.concurrent.atomic.AtomicReference<CachedSecret> CACHE_CLIENT_P12_B64 =
+            new java.util.concurrent.atomic.AtomicReference<>();
+    private static final java.util.concurrent.atomic.AtomicReference<CachedSecret> CACHE_CLIENT_P12_PASS =
+            new java.util.concurrent.atomic.AtomicReference<>();
+    private static final ConcurrentHashMap<String, CachedSecret> DECRYPTED_CACHE =
+            new ConcurrentHashMap<>();
 
     public static final class IntegrityStatus {
         private final boolean allowed;
@@ -92,9 +113,9 @@ public final class PhoneDeviceGuard {
 
     private final Context appContext;
     private final AndroidLockConfig config;
-    private static final String CACHE_NULL_SENTINEL = "\u0000__NULL__";
     private final SharedPreferences prefs;
-    private final ConcurrentHashMap<String, String> decryptedCache = new ConcurrentHashMap<>();
+    private final SharedPreferences endpointPrefs;
+    private final SharedPreferences authProfilePrefs;
     private volatile SecretKey cachedMasterKey;
     private volatile boolean strongBoxActive;
 
@@ -102,6 +123,60 @@ public final class PhoneDeviceGuard {
         this.appContext = context.getApplicationContext();
         this.config = config;
         this.prefs = this.appContext.getSharedPreferences(PREFS_FILE, Context.MODE_PRIVATE);
+        this.endpointPrefs =
+                this.appContext.getSharedPreferences(ENDPOINT_PREFS_FILE, Context.MODE_PRIVATE);
+        this.authProfilePrefs =
+                this.appContext.getSharedPreferences(AUTH_PROFILE_PREFS_FILE, Context.MODE_PRIVATE);
+    }
+
+    static void clearProcessCacheForTesting() {
+        CACHE_PHONE_SEAL.set(null);
+        CACHE_AUTH_SESSION.set(null);
+        CACHE_CLIENT_P12_B64.set(null);
+        CACHE_CLIENT_P12_PASS.set(null);
+        DECRYPTED_CACHE.clear();
+    }
+
+    private static java.util.concurrent.atomic.AtomicReference<CachedSecret> cacheSlotForKey(String key) {
+        if (KEY_PHONE_SEAL_TOKEN.equals(key)) {
+            return CACHE_PHONE_SEAL;
+        }
+        if ("oauth_session_json".equals(key)) {
+            return CACHE_AUTH_SESSION;
+        }
+        if (KEY_CLIENT_P12_B64.equals(key)) {
+            return CACHE_CLIENT_P12_B64;
+        }
+        if (KEY_CLIENT_P12_PASS.equals(key)) {
+            return CACHE_CLIENT_P12_PASS;
+        }
+        return null;
+    }
+
+    private static void putCachedSecret(String key, CachedSecret entry) {
+        java.util.concurrent.atomic.AtomicReference<CachedSecret> slot = cacheSlotForKey(key);
+        if (slot != null) {
+            slot.set(entry);
+        } else if (!"oauth_pkce_verifier".equals(key) && !"oauth_pkce_state".equals(key)) {
+            DECRYPTED_CACHE.put(key, entry);
+        }
+    }
+
+    private static CachedSecret getCachedSecret(String key) {
+        java.util.concurrent.atomic.AtomicReference<CachedSecret> slot = cacheSlotForKey(key);
+        if (slot != null) {
+            return slot.get();
+        }
+        return DECRYPTED_CACHE.get(key);
+    }
+
+    private static void removeCachedSecret(String key) {
+        java.util.concurrent.atomic.AtomicReference<CachedSecret> slot = cacheSlotForKey(key);
+        if (slot != null) {
+            slot.set(null);
+        } else {
+            DECRYPTED_CACHE.remove(key);
+        }
     }
 
     /**
@@ -117,7 +192,8 @@ public final class PhoneDeviceGuard {
             return new IntegrityStatus(
                     false,
                     false,
-                    "Android Hardware Keystore initialization failed: " + e.getClass().getSimpleName(),
+                    "Android Hardware Keystore initialization failed: "
+                            + e.getClass().getSimpleName(),
                     diag);
         }
 
@@ -144,6 +220,7 @@ public final class PhoneDeviceGuard {
         String manufacturerLower = safeLower(Build.MANUFACTURER);
         String model = Build.MODEL == null ? "" : Build.MODEL.trim();
         String androidId = readAndroidId(appContext);
+        int iterations = config.pbkdf2Iterations();
 
         String expectedModelHash = config.expectedDeviceModelHash();
         String expectedAndroidIdHash = config.expectedAndroidIdHash();
@@ -164,7 +241,7 @@ public final class PhoneDeviceGuard {
         if (!isBlank(expectedModelHash)) {
             String modelCandidate = manufacturerLower + "|" + model;
             if (!LockHashEngine.matchesConstantTime(
-                    config.installationSaltHex(), modelCandidate, expectedModelHash)) {
+                    config.installationSaltHex(), modelCandidate, expectedModelHash, iterations)) {
                 return new IntegrityStatus(
                         false,
                         strongBoxActive,
@@ -177,7 +254,10 @@ public final class PhoneDeviceGuard {
         if (!isBlank(expectedAndroidIdHash)) {
             String deviceFingerprint = androidId + "|" + manufacturerLower + "|" + model;
             if (!LockHashEngine.matchesConstantTime(
-                    config.installationSaltHex(), deviceFingerprint, expectedAndroidIdHash)) {
+                    config.installationSaltHex(),
+                    deviceFingerprint,
+                    expectedAndroidIdHash,
+                    iterations)) {
                 return new IntegrityStatus(
                         false,
                         strongBoxActive,
@@ -186,14 +266,19 @@ public final class PhoneDeviceGuard {
             }
         }
 
-        // 5. Verify Enrollment Diagnostic Seal (XXXX-XXXX-XXXX-XXXX) or StrongBox provisioned seal against EXPECTED_PHONE_SEAL_HASH.
+        // 5. Verify Enrollment Diagnostic Seal (XXXX-XXXX-XXXX-XXXX) or StrongBox provisioned seal.
         if (!isBlank(expectedSealHash)) {
             String storedSeal = getEncryptedString(KEY_PHONE_SEAL_TOKEN);
-            boolean matchedDiag = LockHashEngine.matchesConstantTime(
-                    config.installationSaltHex(), diag, expectedSealHash);
-            boolean matchedStored = !isBlank(storedSeal)
-                    && LockHashEngine.matchesConstantTime(
-                            config.installationSaltHex(), storedSeal, expectedSealHash);
+            boolean matchedDiag =
+                    LockHashEngine.matchesConstantTime(
+                            config.installationSaltHex(), diag, expectedSealHash, iterations);
+            boolean matchedStored =
+                    !isBlank(storedSeal)
+                            && LockHashEngine.matchesConstantTime(
+                                    config.installationSaltHex(),
+                                    storedSeal,
+                                    expectedSealHash,
+                                    iterations);
             if (!matchedDiag && !matchedStored) {
                 return new IntegrityStatus(
                         false,
@@ -203,6 +288,7 @@ public final class PhoneDeviceGuard {
             }
         }
 
+        migrateLegacyEndpointIfNeeded();
         return new IntegrityStatus(true, strongBoxActive, "", diag);
     }
 
@@ -232,22 +318,24 @@ public final class PhoneDeviceGuard {
                         + safeLower(Build.MANUFACTURER)
                         + "|"
                         + (Build.MODEL == null ? "" : Build.MODEL.trim());
-        return LockHashEngine.deriveHashHex(config.installationSaltHex(), fingerprint);
+        return LockHashEngine.computeSaltedHashHex(
+                config.installationSaltHex(), fingerprint, config.pbkdf2Iterations());
     }
 
     public String computeClientDeviceSealHash() {
         String storedSeal = getEncryptedString(KEY_PHONE_SEAL_TOKEN);
-        String activeSeal = !isBlank(storedSeal)
-                ? storedSeal
-                : computeEnrollmentDiagnosticCode(appContext);
-        return LockHashEngine.deriveHashHex(config.installationSaltHex(), activeSeal);
+        String activeSeal =
+                !isBlank(storedSeal) ? storedSeal : computeEnrollmentDiagnosticCode(appContext);
+        return LockHashEngine.computeSaltedHashHex(
+                config.installationSaltHex(), activeSeal, config.pbkdf2Iterations());
     }
 
     public void provisionPhoneSealToken(String rawSealToken) {
         if (rawSealToken == null || rawSealToken.trim().isEmpty()) {
             removeEncryptedKey(KEY_PHONE_SEAL_TOKEN);
         } else {
-            putEncryptedString(KEY_PHONE_SEAL_TOKEN, rawSealToken.trim().toUpperCase(Locale.ROOT));
+            putEncryptedString(
+                    KEY_PHONE_SEAL_TOKEN, rawSealToken.trim().toUpperCase(Locale.ROOT));
         }
     }
 
@@ -281,7 +369,7 @@ public final class PhoneDeviceGuard {
                                 return Base64.encodeToString(packed.array(), Base64.NO_WRAP);
                             });
             prefs.edit().putString(key, encoded).apply();
-            decryptedCache.put(key, plaintext);
+            putCachedSecret(key, new CachedSecret(encoded, plaintext));
             return true;
         } catch (GeneralSecurityException | IOException | RuntimeException e) {
             return false;
@@ -292,10 +380,6 @@ public final class PhoneDeviceGuard {
         if (key == null) {
             return null;
         }
-        String cached = decryptedCache.get(key);
-        if (cached != null) {
-            return CACHE_NULL_SENTINEL.equals(cached) ? null : cached;
-        }
         final String encoded;
         try {
             encoded = prefs.getString(key, null);
@@ -304,22 +388,29 @@ public final class PhoneDeviceGuard {
             return null;
         }
         if (encoded == null || encoded.isEmpty()) {
-            decryptedCache.put(key, CACHE_NULL_SENTINEL);
+            removeCachedSecret(key);
             return null;
+        }
+        CachedSecret hit = getCachedSecret(key);
+        if (hit != null && encoded.equals(hit.rawCiphertext())) {
+            return hit.plaintext();
         }
         final byte[] raw;
         try {
             raw = Base64.decode(encoded, Base64.NO_WRAP);
         } catch (IllegalArgumentException badBase64) {
+            removeCachedSecret(key);
             prefs.edit().remove(key).apply();
             return null;
         }
         if (raw == null || raw.length <= 1 + GCM_IV_BYTES) {
+            removeCachedSecret(key);
             prefs.edit().remove(key).apply();
             return null;
         }
         final int ivLen = raw[0] & 0xFF;
         if (ivLen != GCM_IV_BYTES || raw.length <= 1 + ivLen) {
+            removeCachedSecret(key);
             prefs.edit().remove(key).apply();
             return null;
         }
@@ -337,18 +428,18 @@ public final class PhoneDeviceGuard {
                                 return new String(plain, StandardCharsets.UTF_8);
                             });
             if (plainText != null) {
-                decryptedCache.put(key, plainText);
+                putCachedSecret(key, new CachedSecret(encoded, plainText));
             }
             return plainText;
         } catch (AEADBadTagException | IllegalArgumentException corruptCiphertext) {
-            // Permanently tampered or key-invalidated ciphertext: purge entry and fail closed.
+            removeCachedSecret(key);
             prefs.edit().remove(key).apply();
             return null;
         } catch (ProviderException transientProviderEx) {
-            // Transient StrongBox/TEE wakeup exception after retry: preserve vault entry.
             return null;
         } catch (GeneralSecurityException | IOException | RuntimeException e) {
             if (hasPermanentCorruptionCause(e)) {
+                removeCachedSecret(key);
                 prefs.edit().remove(key).apply();
             }
             return null;
@@ -357,42 +448,100 @@ public final class PhoneDeviceGuard {
 
     public void removeEncryptedKey(String key) {
         if (key != null) {
-            decryptedCache.put(key, CACHE_NULL_SENTINEL);
+            removeCachedSecret(key);
             prefs.edit().remove(key).apply();
         }
     }
 
-    public void saveConnectionEndpoint(String host, int port) {
-        if (host != null && !host.trim().isEmpty()) {
-            putEncryptedString(KEY_ROG_HOST, host.trim());
+    // -------------------------------------------------------------------------
+    // Dual LAN + Internet WSS Endpoint Persistence (RETRO-CARBON-14)
+    // -------------------------------------------------------------------------
+
+    static boolean isWssOrHttpsEndpoint(String raw) {
+        if (raw == null) {
+            return false;
         }
-        if (port >= 1 && port <= 65535) {
-            putEncryptedString(KEY_ROG_PORT, Integer.toString(port));
+        String trimmed = raw.trim().toLowerCase(Locale.ROOT);
+        return trimmed.startsWith("wss://")
+                || trimmed.startsWith("https://")
+                || trimmed.startsWith("//");
+    }
+
+    static String normalizeInternetWssEndpoint(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) {
+            return "";
+        }
+        if (trimmed.startsWith("//")) {
+            return "wss:" + trimmed;
+        }
+        if (trimmed.regionMatches(true, 0, "https://", 0, "https://".length())) {
+            return "wss://" + trimmed.substring("https://".length());
+        }
+        if (trimmed.regionMatches(true, 0, "wss://", 0, "wss://".length())) {
+            return "wss://" + trimmed.substring("wss://".length());
+        }
+        return "";
+    }
+
+    private void migrateLegacyEndpointIfNeeded() {
+        try {
+            if (endpointPrefs.getBoolean(KEY_ENDPOINT_V2_MIGRATED, false)) {
+                return;
+            }
+            endpointPrefs.edit().putBoolean(KEY_ENDPOINT_V2_MIGRATED, true).apply();
+        } catch (RuntimeException ignored) {
         }
     }
 
-    public String loadRogHost() {
-        String saved = getEncryptedString(KEY_ROG_HOST);
-        if (!isBlank(saved)) {
-            return saved.trim();
+    public void saveAuthDisplayProfileJson(String rawJson) {
+        if (rawJson == null || rawJson.isEmpty()) {
+            clearAuthDisplayProfile();
+            return;
         }
-        if (!isBlank(config.defaultInternetEndpoint())) {
-            return config.defaultInternetEndpoint().trim();
+        authProfilePrefs.edit().putString(KEY_AUTH_DISPLAY_PROFILE_JSON, rawJson).apply();
+    }
+
+    public String loadAuthDisplayProfileJson() {
+        return authProfilePrefs.getString(KEY_AUTH_DISPLAY_PROFILE_JSON, null);
+    }
+
+    public void clearAuthDisplayProfile() {
+        authProfilePrefs.edit().remove(KEY_AUTH_DISPLAY_PROFILE_JSON).apply();
+    }
+
+    public void saveLanEndpoint(String host, int port) {
+        migrateLegacyEndpointIfNeeded();
+        SharedPreferences.Editor ed = endpointPrefs.edit();
+        if (host != null && !host.trim().isEmpty()) {
+            String trimmed = host.trim();
+            if (isWssOrHttpsEndpoint(trimmed)) {
+                saveInternetWssEndpoint(trimmed);
+            } else {
+                ed.putString(KEY_LAN_HOST, trimmed);
+            }
+        }
+        if (port >= 1 && port <= 65535) {
+            ed.putString(KEY_LAN_PORT, Integer.toString(port));
+        }
+        ed.apply();
+    }
+
+    public String loadLanHost() {
+        migrateLegacyEndpointIfNeeded();
+        String saved = endpointPrefs.getString(KEY_LAN_HOST, null);
+        if (!isBlank(saved) && !isWssOrHttpsEndpoint(saved)) {
+            return saved.trim();
         }
         return config.defaultRogHost();
     }
 
-
-    public boolean loadDefaultHeadedMode() {
-        return prefs.getBoolean(KEY_DEFAULT_HEADED_MODE, true);
-    }
-
-    public void saveDefaultHeadedMode(boolean headed) {
-        prefs.edit().putBoolean(KEY_DEFAULT_HEADED_MODE, headed).apply();
-    }
-
-    public int loadRogPort() {
-        String saved = getEncryptedString(KEY_ROG_PORT);
+    public int loadLanPort() {
+        migrateLegacyEndpointIfNeeded();
+        String saved = endpointPrefs.getString(KEY_LAN_PORT, null);
         if (!isBlank(saved)) {
             try {
                 int port = Integer.parseInt(saved.trim());
@@ -400,15 +549,70 @@ public final class PhoneDeviceGuard {
                     return port;
                 }
             } catch (NumberFormatException ignored) {
-                // Fall back to default port.
             }
         }
         return config.defaultRogPort();
     }
 
+    public void saveInternetWssEndpoint(String wssUrl) {
+        migrateLegacyEndpointIfNeeded();
+        String norm = normalizeInternetWssEndpoint(wssUrl);
+        if (norm.isEmpty()) {
+            endpointPrefs.edit().remove(KEY_INTERNET_WSS_ENDPOINT).apply();
+        } else {
+            endpointPrefs.edit().putString(KEY_INTERNET_WSS_ENDPOINT, norm).apply();
+        }
+    }
+
+    public String loadInternetWssEndpoint() {
+        migrateLegacyEndpointIfNeeded();
+        String saved = endpointPrefs.getString(KEY_INTERNET_WSS_ENDPOINT, null);
+        String normSaved = normalizeInternetWssEndpoint(saved);
+        if (!normSaved.isEmpty()) {
+            return normSaved;
+        }
+        return normalizeInternetWssEndpoint(config.defaultInternetEndpoint());
+    }
+
+    public void saveConnectionEndpoint(String host, int port) {
+        if (host != null && isWssOrHttpsEndpoint(host)) {
+            saveInternetWssEndpoint(host);
+            if (port >= 1 && port <= 65535) {
+                endpointPrefs.edit().putString(KEY_LAN_PORT, Integer.toString(port)).apply();
+            }
+            return;
+        }
+        saveLanEndpoint(host, port);
+    }
+
+    public String loadRogHost() {
+        String lan = loadLanHost();
+        if (!isBlank(lan)) {
+            return lan;
+        }
+        String wss = loadInternetWssEndpoint();
+        return !wss.isEmpty() ? wss : config.defaultRogHost();
+    }
+
+    public int loadRogPort() {
+        return loadLanPort();
+    }
+
+    public boolean loadDefaultHeadedMode() {
+        if (endpointPrefs.contains(KEY_DEFAULT_HEADED_MODE)) {
+            return endpointPrefs.getBoolean(KEY_DEFAULT_HEADED_MODE, true);
+        }
+        return prefs.getBoolean(KEY_DEFAULT_HEADED_MODE, true);
+    }
+
+    public void saveDefaultHeadedMode(boolean headed) {
+        endpointPrefs.edit().putBoolean(KEY_DEFAULT_HEADED_MODE, headed).apply();
+    }
+
     public void saveProvisionedClientPkcs12(byte[] pkcs12Bytes, String password) {
         if (pkcs12Bytes != null && pkcs12Bytes.length > 0) {
-            putEncryptedString(KEY_CLIENT_P12_B64, Base64.encodeToString(pkcs12Bytes, Base64.NO_WRAP));
+            putEncryptedString(
+                    KEY_CLIENT_P12_B64, Base64.encodeToString(pkcs12Bytes, Base64.NO_WRAP));
         }
         if (password != null) {
             putEncryptedString(KEY_CLIENT_P12_PASS, password);
@@ -424,7 +628,6 @@ public final class PhoneDeviceGuard {
                     return new ByteArrayInputStream(decoded);
                 }
             } catch (IllegalArgumentException ignored) {
-                // Fall through to bundled asset if present.
             }
         }
         try {
@@ -518,8 +721,8 @@ public final class PhoneDeviceGuard {
         if (ks.containsAlias(MASTER_KEY_ALIAS)) {
             KeyStore.Entry entry = ks.getEntry(MASTER_KEY_ALIAS, null);
             if (entry instanceof KeyStore.SecretKeyEntry) {
-                this.strongBoxActive = hasStrongBoxFeature;
                 SecretKey found = ((KeyStore.SecretKeyEntry) entry).getSecretKey();
+                this.strongBoxActive = inspectStrongBoxBacking(found, hasStrongBoxFeature);
                 this.cachedMasterKey = found;
                 return found;
             }
@@ -533,7 +736,6 @@ public final class PhoneDeviceGuard {
                 this.cachedMasterKey = sbKey256;
                 return sbKey256;
             } catch (Throwable ignored256) {
-                // Some OEM StrongBox eSE firmwares limit StrongBox AES to 128-bit before TEE fallback
                 try {
                     SecretKey sbKey128 = generateAesGcmKey(true, 128);
                     this.strongBoxActive = true;
@@ -550,7 +752,36 @@ public final class PhoneDeviceGuard {
         return teeKey;
     }
 
-    private static SecretKey generateAesGcmKey(boolean useStrongBox, int keyBits) throws GeneralSecurityException {
+    @SuppressWarnings("deprecation")
+    private static boolean inspectStrongBoxBacking(SecretKey secretKey, boolean hasStrongBoxFeature) {
+        if (secretKey == null || !hasStrongBoxFeature) {
+            return false;
+        }
+        try {
+            SecretKeyFactory skf =
+                    SecretKeyFactory.getInstance(secretKey.getAlgorithm(), ANDROID_KEYSTORE);
+            KeyInfo keyInfo = (KeyInfo) skf.getKeySpec(secretKey, KeyInfo.class);
+            if (keyInfo == null) {
+                return false;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                return Api31KeyInfoHelper.isStrongBoxSecurityLevel(keyInfo);
+            }
+            return keyInfo.isInsideSecureHardware();
+        } catch (GeneralSecurityException | RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    @android.annotation.TargetApi(Build.VERSION_CODES.S)
+    private static final class Api31KeyInfoHelper {
+        static boolean isStrongBoxSecurityLevel(KeyInfo keyInfo) {
+            return keyInfo.getSecurityLevel() == KeyProperties.SECURITY_LEVEL_STRONGBOX;
+        }
+    }
+
+    private static SecretKey generateAesGcmKey(boolean useStrongBox, int keyBits)
+            throws GeneralSecurityException {
         KeyGenerator keyGenerator =
                 KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE);
         KeyGenParameterSpec.Builder builder =
@@ -575,7 +806,9 @@ public final class PhoneDeviceGuard {
         String id =
                 Settings.Secure.getString(
                         context.getContentResolver(), Settings.Secure.ANDROID_ID);
-        return (id == null || id.trim().isEmpty()) ? "unknown" : id.trim().toLowerCase(Locale.ROOT);
+        return (id == null || id.trim().isEmpty())
+                ? "unknown"
+                : id.trim().toLowerCase(Locale.ROOT);
     }
 
     private static boolean isLikelyEmulator() {
@@ -605,8 +838,9 @@ public final class PhoneDeviceGuard {
     }
 
     public void prewarmCache() {
-        loadRogHost();
-        loadRogPort();
+        loadLanHost();
+        loadLanPort();
+        loadInternetWssEndpoint();
     }
 
     private static boolean isBlank(String s) {

@@ -3,7 +3,7 @@ package io.shafthq.rogterm.core;
 import java.util.Objects;
 
 /**
- * Immutable summary of a live PTY or tmux-attached terminal session on the ROG workstation.
+ * Immutable summary of a live PTY or tmux-attached terminal session on the workstation.
  */
 public final class SessionSummary {
     public static final String STATE_IDLE = "IDLE";
@@ -23,6 +23,9 @@ public final class SessionSummary {
     private final long createdEpochMillis;
     private final String activityState;
     private final String activeCommand;
+    private final long outputWatermark;
+    private final long exitedAtMs;
+    private final boolean customTitleLocked;
 
     public SessionSummary(
             String sessionId,
@@ -34,7 +37,8 @@ public final class SessionSummary {
             boolean alive,
             long createdEpochMillis
     ) {
-        this(sessionId, title, cwd, cols, rows, backend, alive, 0, "", createdEpochMillis, STATE_IDLE, "");
+        this(sessionId, title, cwd, cols, rows, backend, alive, 0, "", createdEpochMillis, STATE_IDLE, "",
+                0L, 0L, false);
     }
 
     public SessionSummary(
@@ -49,7 +53,8 @@ public final class SessionSummary {
             String lastLine,
             long createdEpochMillis
     ) {
-        this(sessionId, title, cwd, cols, rows, backend, alive, exitCode, lastLine, createdEpochMillis, STATE_IDLE, "");
+        this(sessionId, title, cwd, cols, rows, backend, alive, exitCode, lastLine, createdEpochMillis,
+                STATE_IDLE, "", 0L, 0L, false);
     }
 
     public SessionSummary(
@@ -65,6 +70,27 @@ public final class SessionSummary {
             long createdEpochMillis,
             String activityState,
             String activeCommand
+    ) {
+        this(sessionId, title, cwd, cols, rows, backend, alive, exitCode, lastLine, createdEpochMillis,
+                activityState, activeCommand, 0L, 0L, false);
+    }
+
+    public SessionSummary(
+            String sessionId,
+            String title,
+            String cwd,
+            int cols,
+            int rows,
+            String backend,
+            boolean alive,
+            int exitCode,
+            String lastLine,
+            long createdEpochMillis,
+            String activityState,
+            String activeCommand,
+            long outputWatermark,
+            long exitedAtMs,
+            boolean customTitleLocked
     ) {
         if (sessionId == null || sessionId.trim().isEmpty()) {
             throw new IllegalArgumentException("SessionSummary id must not be null or blank");
@@ -83,6 +109,9 @@ public final class SessionSummary {
                 ? STATE_IDLE
                 : activityState.trim();
         this.activeCommand = activeCommand == null ? "" : activeCommand;
+        this.outputWatermark = Math.max(0L, outputWatermark);
+        this.exitedAtMs = Math.max(0L, exitedAtMs);
+        this.customTitleLocked = customTitleLocked;
     }
 
     public String sessionId() { return sessionId; }
@@ -100,6 +129,29 @@ public final class SessionSummary {
     public long startedAtMs() { return createdEpochMillis; }
     public String activityState() { return activityState; }
     public String activeCommand() { return activeCommand; }
+    public long outputWatermark() { return outputWatermark; }
+    public long exitedAtMs() { return exitedAtMs; }
+    public boolean customTitleLocked() { return customTitleLocked; }
+
+    public WireFrame.SessionSummary toWireSessionSummary() {
+        return new WireFrame.SessionSummary(
+                sessionId, title, cwd, backend, alive, exitCode, lastLine, createdEpochMillis);
+    }
+
+    public static SessionSummary fromWireSessionSummary(WireFrame.SessionSummary wire) {
+        Objects.requireNonNull(wire, "wire SessionSummary must not be null");
+        return new SessionSummary(
+                wire.id(),
+                wire.title(),
+                wire.cwd(),
+                80,
+                24,
+                wire.backend(),
+                wire.running(),
+                wire.exitCode(),
+                wire.lastLine(),
+                wire.startedAtMs());
+    }
 
     @Override
     public boolean equals(Object o) {
@@ -107,6 +159,9 @@ public final class SessionSummary {
         if (!(o instanceof SessionSummary that)) return false;
         return cols == that.cols && rows == that.rows && alive == that.alive
                 && exitCode == that.exitCode && createdEpochMillis == that.createdEpochMillis
+                && outputWatermark == that.outputWatermark
+                && exitedAtMs == that.exitedAtMs
+                && customTitleLocked == that.customTitleLocked
                 && Objects.equals(sessionId, that.sessionId)
                 && Objects.equals(title, that.title)
                 && Objects.equals(cwd, that.cwd)
@@ -120,7 +175,8 @@ public final class SessionSummary {
     public int hashCode() {
         return Objects.hash(
                 sessionId, title, cwd, cols, rows, backend, alive, exitCode,
-                lastLine, createdEpochMillis, activityState, activeCommand);
+                lastLine, createdEpochMillis, activityState, activeCommand,
+                outputWatermark, exitedAtMs, customTitleLocked);
     }
 
     @Override
@@ -130,6 +186,9 @@ public final class SessionSummary {
                 + ", backend=" + backend
                 + ", alive=" + alive
                 + ", activityState=" + activityState
-                + ", activeCommand=" + activeCommand + "]";
+                + ", activeCommand=" + activeCommand
+                + ", outputWatermark=" + outputWatermark
+                + ", exitedAtMs=" + exitedAtMs
+                + ", customTitleLocked=" + customTitleLocked + "]";
     }
 }

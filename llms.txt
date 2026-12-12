@@ -1,0 +1,31 @@
+# Chaos Pocket Terminal
+
+> Zero-trust hardware-locked mobile terminal control plane (`ShaftHQ/chaos-pocket-terminal`) for workstations and Android (API 29-35) via TLS 1.3 SPKI pinning, ECDH P-256 E2EE, L2 ARP MAC gates, and Google OIDC PKCE S256.
+
+## Core Governance
+
+- [AGENTS.md](AGENTS.md): Canonical slim L0 multi-agent contract and invariants.
+- [docs/INDEX.md](docs/INDEX.md): Central L1 docs, governance, scripts, and brand index.
+- [docs/retrospectives/ACTIVE_INVARIANTS.md](docs/retrospectives/ACTIVE_INVARIANTS.md): Module-grouped active retrospective invariants.
+- [CLAUDE.md](CLAUDE.md): Claude Code L0 shim.
+- [GEMINI.md](GEMINI.md): Gemini CLI / Antigravity L0 shim.
+- [.github/copilot-instructions.md](.github/copilot-instructions.md): GitHub Copilot L0 shim.
+- [.grok/instructions.md](.grok/instructions.md): Grok CLI L0 shim.
+
+## Architecture & Security
+
+- [ARCHITECTURE.md](ARCHITECTURE.md): Module topology, naming bridge, 4-gate admission, and replay.
+- [SECURITY.md](SECURITY.md): STRIDE threat model, CWE/ASVS/MASVS matrix, and rotation runbook.
+- [GLOSSARY.md](GLOSSARY.md): Cryptographic, PTY multiplexing, L0/L1/L2, and UI terminology.
+
+## Architecture Decision Records
+
+- [ADR-001](docs/ADR-001-defense-in-depth-mtls-and-mac-binding.md): Hardware seal, L2 ARP/IPv6 MAC gate, mTLS 1.3 SPKI, and E2EE.
+- [ADR-002](docs/ADR-002-google-oidc-pkce-native-auth.md): Google OIDC PKCE S256 and pure-Java RS256/ES256 JWKS verification.
+- [ADR-003](docs/ADR-003-posix-pty-and-tmux-live-multiplexer.md): POSIX PTY, shell-free `tmux`, and 2 MiB watermarked replay.
+- [Configurable Pairing Plan](docs/CONFIGURABLE-PAIRING-PLAN.md): External `0600` runtime config and QR pairing roadmap.
+
+## Setup & Verification
+
+- [README.md](README.md): Overview, security proof matrix, manual pairing, and CI/CD releases.
+- [Agentic Setup Prompt](docs/setup/AGENTIC-SETUP-PROMPT.md): Interactive workstation and Android setup prompt.

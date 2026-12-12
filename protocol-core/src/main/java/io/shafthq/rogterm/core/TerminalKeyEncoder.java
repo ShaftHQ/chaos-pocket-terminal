@@ -9,8 +9,8 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Pure-Java ECMA-48 / VT100 / VT220 / xterm / CSI-u terminal key wire encoder, bracketed-paste
- * sanitizer, and actionable CLI token extractor.
+ * Pure-Java ECMA-48 / VT100 / VT220 / xterm / CSI-u terminal key wire encoder, bracketed and raw
+ * paste-jacking sanitizer, and actionable CLI token extractor.
  */
 public final class TerminalKeyEncoder {
 
@@ -258,10 +258,11 @@ public final class TerminalKeyEncoder {
         if (text == null || text.length() == 0) {
             return "";
         }
+        String sanitized = sanitizePastePayload(text);
         if (!bracketedPasteActive) {
-            return text.toString();
+            return sanitized;
         }
-        return "\033[200~" + sanitizePastePayload(text) + "\033[201~";
+        return "\033[200~" + sanitized + "\033[201~";
     }
 
     public static List<String> extractActionableTokens(String plainLine) {

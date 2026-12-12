@@ -1,0 +1,6 @@
+---
+description: Canonical repository governance and zero-trust invariants
+alwaysApply: true
+---
+<!-- GOVERNANCE-CONTRACT-SHA256: d23010925d3d7399add4f913f4b6d1329a50371f86df7a512e61bb687ca3e814 -->
+Read and strictly enforce `@AGENTS.md`. Query `python3 scripts/retro_ledger.py query --path <file>` before editing.

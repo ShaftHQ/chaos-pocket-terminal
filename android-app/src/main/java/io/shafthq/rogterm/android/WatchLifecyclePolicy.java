@@ -15,7 +15,8 @@ import java.util.Set;
 import java.util.function.LongSupplier;
 
 /**
- * Pure-Java deterministic state and monotonic timer calculator for ROG Pocket Term v3.1.0
+ * Pure-Java deterministic state, server-clock-calibrated alert freshness validator
+ * ({@code RETRO-CARBON-14}), and monotonic timer calculator for Chaos Pocket Terminal
  * background watch mode. Zero Android UI/framework dependencies so pure-JVM tests can verify
  * every boundary-value branch without wall-clock sleeps.
  */
@@ -65,7 +66,8 @@ final class WatchLifecyclePolicy {
     }
 
     interface Actions {
-        void startWatchFgsImmediate(List<String> watchedSessionIds, int workingCount, boolean pinned);
+        void startWatchFgsImmediate(
+                List<String> watchedSessionIds, int workingCount, boolean pinned);
 
         void updateWatchFgsStatus(int workingCount, boolean pinned);
 
@@ -87,6 +89,7 @@ final class WatchLifecyclePolicy {
     }
 
     private final LongSupplier elapsedClock;
+    private final LongSupplier wallClockMs;
     private final Actions actions;
 
     private boolean notificationsEnabled = true;
@@ -98,6 +101,11 @@ final class WatchLifecyclePolicy {
     private boolean quietWatchActive = false;
     private boolean unpinnedObservedWorking = false;
     private boolean observedAlertWhileBackgrounded = false;
+
+    // RETRO-CARBON-14: Calibrated server->client wall-clock offset from AUTH_OK / PONG serverTimestampMs.
+    private boolean hasServerClockOffset = false;
+    private long serverToClientClockOffsetMs = 0L;
+    private long highestObservedAlertSeq = 0L;
 
     private long idleDisconnectAtElapsedMs = -1L;
     private long postAlertShutdownAtElapsedMs = -1L;
@@ -115,8 +123,38 @@ final class WatchLifecyclePolicy {
             };
 
     WatchLifecyclePolicy(LongSupplier elapsedClock, Actions actions) {
+        this(elapsedClock, System::currentTimeMillis, actions);
+    }
+
+    WatchLifecyclePolicy(
+            LongSupplier elapsedClock, LongSupplier wallClockMs, Actions actions) {
         this.elapsedClock = Objects.requireNonNull(elapsedClock, "elapsedClock");
+        this.wallClockMs = Objects.requireNonNull(wallClockMs, "wallClockMs");
         this.actions = Objects.requireNonNull(actions, "actions");
+    }
+
+    void updateServerClockSample(long serverTimestampMs, long clientNowWallMs) {
+        if (serverTimestampMs <= 0L || clientNowWallMs <= 0L) {
+            return;
+        }
+        this.serverToClientClockOffsetMs = clientNowWallMs - serverTimestampMs;
+        this.hasServerClockOffset = true;
+    }
+
+    void updateServerClockSample(long serverTimestampMs) {
+        updateServerClockSample(serverTimestampMs, wallClockMs.getAsLong());
+    }
+
+    boolean hasServerClockOffset() {
+        return hasServerClockOffset;
+    }
+
+    long serverToClientClockOffsetMs() {
+        return serverToClientClockOffsetMs;
+    }
+
+    long highestObservedAlertSeq() {
+        return highestObservedAlertSeq;
     }
 
     boolean isNotificationsEnabled() {
@@ -134,7 +172,6 @@ final class WatchLifecyclePolicy {
             this.serverAlertedTurnKeys.clear();
             this.activeNeedsInputPreviewHashBySession.clear();
             this.quietWatchActive = false;
-            // Always send explicit WATCH_MODE_SET with watchedSessionIds=[] so server mutes alerts
             actions.setQuietWatchMode(false, Collections.emptyList());
             if (this.fgsRunning) {
                 this.fgsRunning = false;
@@ -248,7 +285,7 @@ final class WatchLifecyclePolicy {
         if (rawPreview == null) {
             return "empty";
         }
-        String normalized = rawPreview.trim().replaceAll("\s+", " ");
+        String normalized = rawPreview.trim().replaceAll("\\s+", " ");
         if (normalized.isEmpty()) {
             return "empty";
         }
@@ -353,7 +390,6 @@ final class WatchLifecyclePolicy {
             return;
         }
 
-        // Immediate 0ms synchronous promotion while holding Android 12-15 TOP transition allowance
         this.idleDisconnectAtElapsedMs = -1L;
         this.postAlertShutdownAtElapsedMs = -1L;
         this.safetyFuseDeadlineElapsedMs = now + SAFETY_FUSE_DURATION_MS;
@@ -367,8 +403,6 @@ final class WatchLifecyclePolicy {
 
         this.fgsRunning = true;
         actions.startWatchFgsImmediate(watchedIds, workingCount, watchPinned);
-        // Note: if startWatchFgsImmediate synchronously invoked onFgsStartDeniedByOs(),
-        // fgsRunning is now false and idleDisconnectAtElapsedMs is already scheduled.
         if (this.fgsRunning) {
             rescheduleNextTimer(now);
         }
@@ -411,7 +445,6 @@ final class WatchLifecyclePolicy {
                 this.unpinnedObservedWorking = true;
             }
             if (this.postAlertShutdownAtElapsedMs >= 0L) {
-                // Chained command resumed WORKING within 3s grace window — cancel shutdown!
                 this.postAlertShutdownAtElapsedMs = -1L;
             }
             actions.updateWatchFgsStatus(workingCount, watchPinned);
@@ -429,8 +462,9 @@ final class WatchLifecyclePolicy {
     }
 
     /**
-     * Processes an inbound {@code SESSION_ALERT}. Returns {@code true} if the alert is new (not a
-     * reconnect duplicate), or {@code false} if suppressed by the 64-entry {@code alertSeq} LRU.
+     * Processes an inbound {@code SESSION_ALERT}. Evaluates {@link #STALE_ALERT_MAX_AGE_MS}
+     * against {@code alert.timestampMs() + serverToClientClockOffsetMs} when calibrated
+     * ({@code RETRO-CARBON-14}) so workstation clock lag >90s never drops live alerts.
      */
     boolean onSessionAlert(AlertSignal alert, List<String> remainingWorkingSessionIds) {
         if (!this.notificationsEnabled
@@ -438,6 +472,9 @@ final class WatchLifecyclePolicy {
                 || alert.sessionId() == null
                 || alert.sessionId().trim().isEmpty()) {
             return false;
+        }
+        if (alert.alertSeq() > this.highestObservedAlertSeq) {
+            this.highestObservedAlertSeq = alert.alertSeq();
         }
         String safeSid = alert.sessionId().trim();
         String safeKind = (alert.alertKind() == null) ? "" : alert.alertKind().trim();
@@ -457,11 +494,16 @@ final class WatchLifecyclePolicy {
         if (seenAlertKeysLru.containsKey(dedupKey)) {
             return false;
         }
-        // Suppress stale replayed alerts (e.g. old server event arriving after reconnect/resume).
-        long nowWallMs = System.currentTimeMillis();
-        if (alert.timestampMs() > 0L && (nowWallMs - alert.timestampMs()) > STALE_ALERT_MAX_AGE_MS) {
-            seenAlertKeysLru.put(dedupKey, Boolean.TRUE);
-            return false;
+
+        // RETRO-CARBON-14: Evaluate 90s freshness window against calibrated server clock offset
+        // (or treat uncalibrated inbound alerts at monotonic client receipt time).
+        long nowWallMs = wallClockMs.getAsLong();
+        if (alert.timestampMs() > 0L && !isSynthetic && this.hasServerClockOffset) {
+            long calibratedClientWallMs = safeAddWallMs(alert.timestampMs(), serverToClientClockOffsetMs);
+            if ((nowWallMs - calibratedClientWallMs) > STALE_ALERT_MAX_AGE_MS) {
+                seenAlertKeysLru.put(dedupKey, Boolean.TRUE);
+                return false;
+            }
         }
 
         String sessionKindKey = safeSid + "|" + safeKind;
@@ -469,18 +511,14 @@ final class WatchLifecyclePolicy {
         String contentDedupKey = safeSid + "|" + safeKind + "|h:" + previewHash;
 
         if (isSynthetic) {
-            // Never synthesize a catch-up alert if the server already sent a matching alert for this turn.
             if (serverAlertedTurnKeys.contains(sessionKindKey)) {
                 seenAlertKeysLru.put(dedupKey, Boolean.TRUE);
                 return false;
             }
         } else {
-            // Record that the server emitted a real alert for this session/turn.
             if ("NEEDS_INPUT".equals(safeKind) || "TASK_FINISHED".equals(safeKind)) {
                 serverAlertedTurnKeys.add(sessionKindKey);
             }
-            // If a synthetic reconnect/state-catchup alert already notified for this exact turn/state,
-            // avoid double-buzzing on TASK_FINISHED; for NEEDS_INPUT only suppress if preview matches.
             if ("TASK_FINISHED".equals(safeKind)
                     && seenAlertKeysLru.containsKey(
                             safeSid + "|state-" + safeSid + "-TASK_FINISHED")) {
@@ -491,8 +529,6 @@ final class WatchLifecyclePolicy {
 
         long now = elapsedClock.getAsLong();
         if ("NEEDS_INPUT".equals(safeKind)) {
-            // Deduplicate NEEDS_INPUT strictly by (sessionId, alertKind, previewHash):
-            // identical duplicate prompts never spam, while a genuinely new prompt ALWAYS notifies.
             String prevHash = activeNeedsInputPreviewHashBySession.get(safeSid);
             if (previewHash.equals(prevHash) || seenAlertKeysLru.containsKey(contentDedupKey)) {
                 seenAlertKeysLru.put(dedupKey, Boolean.TRUE);
@@ -531,14 +567,29 @@ final class WatchLifecyclePolicy {
             return true;
         }
 
-        // Only post OS notifications when background watch is actively running (not during idle 1.5s disconnect).
         if (!this.fgsRunning) {
             return false;
         }
 
         this.observedAlertWhileBackgrounded = true;
         if (this.notificationsPermitted) {
-            actions.postSessionAlertNotification(alert);
+            long calibratedNotifTs =
+                    (alert.timestampMs() > 0L && this.hasServerClockOffset)
+                            ? safeAddWallMs(alert.timestampMs(), serverToClientClockOffsetMs)
+                            : nowWallMs;
+            AlertSignal displayAlert =
+                    new AlertSignal(
+                            alert.sessionId(),
+                            alert.title(),
+                            alert.alertKind(),
+                            alert.message(),
+                            calibratedNotifTs,
+                            alert.alertSeq(),
+                            alert.alertSeqToken(),
+                            alert.activityState(),
+                            alert.activeCommand(),
+                            alert.exitCode());
+            actions.postSessionAlertNotification(displayAlert);
         }
 
         int remainingWorking = sanitizeIds(remainingWorkingSessionIds).size();
@@ -550,6 +601,16 @@ final class WatchLifecyclePolicy {
         }
         rescheduleNextTimer(now);
         return true;
+    }
+
+    private static long safeAddWallMs(long base, long delta) {
+        if (delta > 0L && base > Long.MAX_VALUE - delta) {
+            return Long.MAX_VALUE;
+        }
+        if (delta < 0L && base < Long.MIN_VALUE - delta) {
+            return Long.MIN_VALUE;
+        }
+        return base + delta;
     }
 
     void onTimerTick() {
@@ -590,6 +651,9 @@ final class WatchLifecyclePolicy {
         this.lastAlertElapsedBySessionKind.clear();
         this.serverAlertedTurnKeys.clear();
         this.activeNeedsInputPreviewHashBySession.clear();
+        this.hasServerClockOffset = false;
+        this.serverToClientClockOffsetMs = 0L;
+        this.highestObservedAlertSeq = 0L;
         shutdownBackgroundWatchAndSocket();
     }
 

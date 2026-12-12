@@ -1,36 +1,49 @@
 package io.shafthq.rogterm.android;
 
 import android.content.Context;
+import java.util.Collection;
 import java.util.Collections;
-import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
  * Thread-safe SharedPreferences-backed store for user-defined custom chat/session names in
- * Chaos Pocket Terminal. Persists a JSON map under {@code rogterm_app_prefs} key
- * {@code custom_session_names} keyed by {@code sessionId} so custom names survive app restarts,
- * backgrounding, and WebSocket reconnects.
+ * Chaos Pocket Terminal. Maintains a lock-free immutable snapshot for 250ms drawer renders,
+ * 64-entry LRU pruning, and bidirectional server {@code SESSION_RENAME} sync.
  */
 public final class SessionNameStore {
 
     public static final String KEY_CUSTOM_SESSION_NAMES = "custom_session_names";
     public static final int MAX_CUSTOM_NAME_LENGTH = 80;
+    public static final int MAX_RECENT_CUSTOM_NAMES = 64;
 
     private static final Object LOCK = new Object();
-    private static Map<String, String> cachedNames = null;
+    private static LinkedHashMap<String, String> cachedNames = null;
+    private static volatile Map<String, String> immutableSnapshot = null;
 
     private SessionNameStore() {}
 
+    static void resetForTesting() {
+        synchronized (LOCK) {
+            cachedNames = null;
+            immutableSnapshot = null;
+        }
+    }
+
     public static Map<String, String> loadAll(Context context) {
+        Map<String, String> fast = immutableSnapshot;
+        if (fast != null) {
+            return fast;
+        }
         synchronized (LOCK) {
             ensureLoadedLocked(context);
-            if (cachedNames == null || cachedNames.isEmpty()) {
-                return Collections.emptyMap();
-            }
-            return Collections.unmodifiableMap(new HashMap<>(cachedNames));
+            return immutableSnapshot;
         }
     }
 
@@ -39,9 +52,13 @@ public final class SessionNameStore {
         if (key == null) {
             return null;
         }
+        Map<String, String> fast = immutableSnapshot;
+        if (fast != null) {
+            return fast.get(key);
+        }
         synchronized (LOCK) {
             ensureLoadedLocked(context);
-            return (cachedNames != null) ? cachedNames.get(key) : null;
+            return immutableSnapshot.get(key);
         }
     }
 
@@ -57,20 +74,91 @@ public final class SessionNameStore {
         String sanitized = sanitizeName(rawCustomName);
         synchronized (LOCK) {
             ensureLoadedLocked(context);
-            if (cachedNames == null) {
-                cachedNames = new HashMap<>();
-            }
+            boolean changed;
             if (sanitized == null) {
-                cachedNames.remove(key);
+                changed = (cachedNames.remove(key) != null);
             } else {
+                String prev = cachedNames.remove(key);
                 cachedNames.put(key, sanitized);
+                trimToCapLocked(Collections.singleton(key));
+                changed = !Objects.equals(prev, sanitized);
             }
-            persistLocked(context);
+            if (changed) {
+                refreshImmutableSnapshotLocked();
+                persistLocked(context);
+            }
         }
     }
 
     public static void clearCustomName(Context context, String sessionId) {
         setCustomName(context, sessionId, null);
+    }
+
+    /**
+     * Synchronizes server-reported {@code customTitleLocked} renames from {@code SESSION_RENAME}
+     * / {@code SESSION_LIST} without overwriting local names when unlocked.
+     */
+    public static void syncServerCustomTitle(
+            Context context, String sessionId, String serverTitle, boolean customTitleLocked) {
+        if (!customTitleLocked) {
+            clearCustomName(context, sessionId);
+            return;
+        }
+        String sanitized = sanitizeName(serverTitle);
+        if (sanitized != null) {
+            setCustomName(context, sessionId, sanitized);
+        }
+    }
+
+    /**
+     * Prunes stale session IDs down to at most {@link #MAX_RECENT_CUSTOM_NAMES} entries while
+     * preserving all currently active live/cached session IDs.
+     */
+    public static void pruneStaleIds(Context context, Collection<String> activeSessionIds) {
+        synchronized (LOCK) {
+            ensureLoadedLocked(context);
+            if (cachedNames.size() <= MAX_RECENT_CUSTOM_NAMES) {
+                return;
+            }
+            Set<String> keepActive = new HashSet<>();
+            if (activeSessionIds != null) {
+                for (String id : activeSessionIds) {
+                    String norm = normalizeSessionId(id);
+                    if (norm != null) {
+                        keepActive.add(norm);
+                    }
+                }
+            }
+            if (trimToCapLocked(keepActive)) {
+                refreshImmutableSnapshotLocked();
+                persistLocked(context);
+            }
+        }
+    }
+
+    private static boolean trimToCapLocked(Set<String> protectedIds) {
+        if (cachedNames == null || cachedNames.size() <= MAX_RECENT_CUSTOM_NAMES) {
+            return false;
+        }
+        boolean removedAny = false;
+        Iterator<Map.Entry<String, String>> it = cachedNames.entrySet().iterator();
+        while (it.hasNext() && cachedNames.size() > MAX_RECENT_CUSTOM_NAMES) {
+            Map.Entry<String, String> entry = it.next();
+            if (protectedIds == null || !protectedIds.contains(entry.getKey())) {
+                it.remove();
+                removedAny = true;
+            }
+        }
+        while (cachedNames.size() > MAX_RECENT_CUSTOM_NAMES) {
+            Iterator<Map.Entry<String, String>> forceIt = cachedNames.entrySet().iterator();
+            if (!forceIt.hasNext()) {
+                break;
+            }
+            forceIt.next();
+            forceIt.remove();
+            removedAny = true;
+        }
+        return removedAny;
     }
 
     public static String resolveDisplayName(
@@ -116,11 +204,19 @@ public final class SessionNameStore {
         return trimmed.isEmpty() ? null : trimmed;
     }
 
+    private static void refreshImmutableSnapshotLocked() {
+        if (cachedNames == null || cachedNames.isEmpty()) {
+            immutableSnapshot = Collections.emptyMap();
+        } else {
+            immutableSnapshot = Collections.unmodifiableMap(new LinkedHashMap<>(cachedNames));
+        }
+    }
+
     private static void ensureLoadedLocked(Context context) {
-        if (cachedNames != null) {
+        if (cachedNames != null && immutableSnapshot != null) {
             return;
         }
-        Map<String, String> parsed = new HashMap<>();
+        LinkedHashMap<String, String> parsed = new LinkedHashMap<>();
         if (context != null) {
             try {
                 String rawJson =
@@ -140,10 +236,11 @@ public final class SessionNameStore {
                     }
                 }
             } catch (JSONException | RuntimeException ignored) {
-                // Gracefully fall back to empty map on malformed or unavailable prefs.
             }
         }
         cachedNames = parsed;
+        trimToCapLocked(Collections.emptySet());
+        refreshImmutableSnapshotLocked();
     }
 
     private static void persistLocked(Context context) {

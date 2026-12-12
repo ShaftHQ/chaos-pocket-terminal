@@ -1,5 +1,6 @@
 package io.shafthq.rogterm.server;
 
+import io.shafthq.rogterm.core.ClockSkewValidator;
 import io.shafthq.rogterm.core.LockHashEngine;
 import io.shafthq.rogterm.core.PinnedEcdhE2eeChannel;
 import io.shafthq.rogterm.core.PinnedMtlsFactory;
@@ -18,8 +19,10 @@ import java.net.Socket;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
 import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
 import java.util.ArrayDeque;
@@ -34,13 +37,19 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLSession;
@@ -48,16 +57,22 @@ import javax.net.ssl.SSLSocket;
 
 /**
  * Pure-Java 17 RFC 6455 WebSocket server running directly over TLS 1.3 SPKI-pinned mutual-TLS
- * ({@link SSLServerSocket}) with immediate Layer-2 {@link KernelArpMacGate} checks on {@code accept()}
- * and a strict 5-second {@code AUTH_HELLO} Google OIDC + phone device seal deadline.
+ * ({@link SSLServerSocket}) and optional loopback mandatory-E2EE relay ({@link PinnedEcdhE2eeChannel}),
+ * enforcing locked-build {@code transcriptHmacHex} + {@code >=32-hex} anti-replay nonces (RETRO-CARBON-07),
+ * causal per-session output-before-exit frame ordering while preserving {@code ADV1-09} priority
+ * {@code PONG} responses (RETRO-CARBON-08), sequence-watermarked reconnect delta catch-up, and proactive
+ * server heartbeat eviction.
  */
 public final class MtlsWebSocketServer implements AutoCloseable {
 
     public static final String RFC6455_ACCEPT_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     public static final int MAX_FRAME_PAYLOAD_BYTES = 1024 * 1024; // 1 MiB DoS cap
-    public static final int MAX_HTTP_HEADER_BYTES = 16 * 1024;
+    public static final int MAX_HTTP_HEADER_BYTES = 32 * 1024;
+    public static final int MAX_HTTP_HEADER_LINE_BYTES = 8 * 1024;
     public static final long AUTH_HELLO_DEADLINE_MS = 5_000L;
     public static final int POST_AUTH_READ_TIMEOUT_MS = 120_000;
+    public static final int DEFAULT_MAX_CONCURRENT_HANDSHAKES = 64;
+    public static final long DEFAULT_PONG_TIMEOUT_MS = 15_000L;
 
     private static final int WS_OP_CONTINUATION = 0x0;
     private static final int WS_OP_TEXT = 0x1;
@@ -71,24 +86,54 @@ public final class MtlsWebSocketServer implements AutoCloseable {
     private static final int WS_CLOSE_POLICY_VIOLATION = 1008;
     private static final int WS_CLOSE_MESSAGE_TOO_BIG = 1009;
 
+    private static final long NONCE_REPLAY_WINDOW_MS = 120_000L;
+    private static final long AUTH_TIMESTAMP_SKEW_WINDOW_MS = 60_000L;
+    private static final int MAX_TRACKED_AUTH_NONCES = 4096;
+    private static final int MIN_AUTH_NONCE_HEX_CHARS = 32;
+
+    public record ExternalTunnelHealth(
+            boolean cloudflaredAlive,
+            long lastBeaconPublishAtMs,
+            String lastBeaconStatus) {
+        public static ExternalTunnelHealth idle() {
+            return new ExternalTunnelHealth(false, 0L, "IDLE");
+        }
+    }
+
     private final BuildLockConfig config;
     private final SSLServerSocket serverSocket;
     private final KernelArpMacGate arpMacGate;
     private final GoogleOidcVerifier oidcVerifier;
     private final PtySessionManager ptyManager;
+    private final ServerRetrospectiveStore retroStore;
+    private final Supplier<ExternalTunnelHealth> tunnelHealthSupplier;
 
+    private final long authDeadlineMs;
+    private final int postAuthIdleTimeoutMs;
+    private volatile long pingIntervalMs;
+    private volatile long pongTimeoutMs;
+    private final long serverStartedAtMs = System.currentTimeMillis();
+
+    private final Semaphore handshakePermits;
     private final ExecutorService connectionPool;
+    private final ScheduledExecutorService heartbeatScheduler;
     private final Set<ClientConnection> authenticatedClients = ConcurrentHashMap.newKeySet();
     private final Set<Socket> openSockets = ConcurrentHashMap.newKeySet();
-    private final Map<String, Long> seenAuthNonces = new ConcurrentHashMap<>();
-    private static final long NONCE_REPLAY_WINDOW_MS = 120_000L;
-    private static final int MAX_TRACKED_AUTH_NONCES = 4096;
+    private final ClockSkewValidator.NonceReplayCache authNonceCache =
+            new ClockSkewValidator.NonceReplayCache(MAX_TRACKED_AUTH_NONCES, NONCE_REPLAY_WINDOW_MS);
+    private final ClockSkewValidator.NonceReplayCache e2eeNonceCache =
+            new ClockSkewValidator.NonceReplayCache(MAX_TRACKED_AUTH_NONCES, NONCE_REPLAY_WINDOW_MS);
+    private final SecureRandom secureRandom = new SecureRandom();
+    private final AtomicLong totalDroppedOutputBytes = new AtomicLong(0L);
+    private final AtomicLong totalEvictedChunkCount = new AtomicLong(0L);
+    private final ThreadLocal<ClientConnection> suppressListBroadcastForCaller = new ThreadLocal<>();
+
     private final PinnedEcdhE2eeChannel.IdentityMaterial serverIdentity;
     private ServerSocket loopbackRelaySocket;
     private Thread relayAcceptThread;
     private final Consumer<List<SessionSummary>> sessionListBroadcastHook;
     private final Consumer<String> newSessionAutoAttachHook;
-    private final java.util.function.BiConsumer<String, Integer> sessionExitBroadcastHook;
+    private final BiConsumer<String, Integer> sessionExitBroadcastHook;
     private final PtySessionManager.SessionAlertListener sessionAlertBroadcastHook;
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean closed = new AtomicBoolean(false);
@@ -115,12 +160,54 @@ public final class MtlsWebSocketServer implements AutoCloseable {
             GoogleOidcVerifier oidcVerifier,
             PtySessionManager ptyManager,
             PinnedEcdhE2eeChannel.IdentityMaterial serverIdentity) throws IOException {
+        this(
+                config,
+                sslContext,
+                port,
+                bindAddress,
+                arpMacGate,
+                oidcVerifier,
+                ptyManager,
+                serverIdentity,
+                null,
+                ServerRetrospectiveStore.inMemory(),
+                ExternalTunnelHealth::idle);
+    }
+
+    public MtlsWebSocketServer(
+            BuildLockConfig config,
+            SSLContext sslContext,
+            int port,
+            InetAddress bindAddress,
+            KernelArpMacGate arpMacGate,
+            GoogleOidcVerifier oidcVerifier,
+            PtySessionManager ptyManager,
+            PinnedEcdhE2eeChannel.IdentityMaterial serverIdentity,
+            RuntimeDaemonConfig runtimeConfig,
+            ServerRetrospectiveStore retroStore,
+            Supplier<ExternalTunnelHealth> tunnelHealthSupplier) throws IOException {
         this.serverIdentity = serverIdentity;
         this.config = Objects.requireNonNull(config, "config must not be null");
         Objects.requireNonNull(sslContext, "sslContext must not be null");
         this.arpMacGate = Objects.requireNonNull(arpMacGate, "arpMacGate must not be null");
         this.oidcVerifier = Objects.requireNonNull(oidcVerifier, "oidcVerifier must not be null");
         this.ptyManager = Objects.requireNonNull(ptyManager, "ptyManager must not be null");
+        this.retroStore = (retroStore == null) ? ServerRetrospectiveStore.inMemory() : retroStore;
+        this.tunnelHealthSupplier = (tunnelHealthSupplier == null)
+                ? ExternalTunnelHealth::idle
+                : tunnelHealthSupplier;
+
+        this.authDeadlineMs = (runtimeConfig != null)
+                ? runtimeConfig.authDeadlineMs()
+                : AUTH_HELLO_DEADLINE_MS;
+        this.postAuthIdleTimeoutMs = (runtimeConfig != null)
+                ? runtimeConfig.idleTimeoutMs()
+                : POST_AUTH_READ_TIMEOUT_MS;
+        this.pingIntervalMs = (runtimeConfig != null)
+                ? runtimeConfig.pingIntervalMs()
+                : RuntimeDaemonConfig.DEFAULT_PING_INTERVAL_MS;
+        this.pongTimeoutMs = DEFAULT_PONG_TIMEOUT_MS;
+        this.handshakePermits = new Semaphore(DEFAULT_MAX_CONCURRENT_HANDSHAKES);
 
         this.serverSocket = PinnedMtlsFactory.createPinnedServerSocket(sslContext, port, 32, bindAddress);
         this.connectionPool = Executors.newCachedThreadPool(r -> {
@@ -128,28 +215,58 @@ public final class MtlsWebSocketServer implements AutoCloseable {
             t.setDaemon(true);
             return t;
         });
+        this.heartbeatScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "rogterm-ws-heartbeat");
+            t.setDaemon(true);
+            return t;
+        });
+        this.heartbeatScheduler.scheduleWithFixedDelay(
+                this::sweepClientHeartbeatsSafe,
+                250L,
+                250L,
+                TimeUnit.MILLISECONDS);
 
-        this.sessionListBroadcastHook = summaries -> broadcastToAuthenticated(
-                WsEnvelope.sessionList(null, summaries));
+        this.sessionListBroadcastHook = summaries -> {
+            ClientConnection excluded = suppressListBroadcastForCaller.get();
+            WsEnvelope listFrame = WsEnvelope.sessionList(null, summaries);
+            for (ClientConnection client : authenticatedClients) {
+                if (client != excluded) {
+                    client.enqueueFrame(listFrame);
+                }
+            }
+        };
         this.newSessionAutoAttachHook = sessionId -> {
             for (ClientConnection client : authenticatedClients) {
                 if (client.attachNewSessionQuietlyIfArmed(sessionId)) {
                     continue;
                 }
-                PtySessionManager.SubscribeReplayOutcome outcome = ptyManager.subscribeWithTailReplayOutcome(
-                        sessionId, PtySessionManager.INITIAL_TAIL_REPLAY_BYTES, client.outputListener);
+                PtySessionManager.SubscribeReplayOutcome outcome = ptyManager.subscribeIfAbsentWithTailReplayOutcome(
+                        sessionId, ptyManager.initialTailReplayBytes(), client.outputListener);
                 if (outcome.subscribed()) {
-                    client.enqueueReplayCompleteMarker(sessionId, outcome.truncated());
+                    client.enqueueReplayCompleteMarker(sessionId, outcome.truncated(), outcome.endOffset());
                 }
             }
         };
         this.sessionExitBroadcastHook = (sessionId, exitCode) -> {
+            long finalWatermark = ptyManager.currentOutputWatermark(sessionId);
             for (ClientConnection client : authenticatedClients) {
                 client.onSessionExited(sessionId);
-                client.enqueueFrame(WsEnvelope.sessionExited(sessionId, exitCode));
+                client.enqueueCausalSessionControlFrame(
+                        WsEnvelope.sessionExited(sessionId, exitCode),
+                        sessionId,
+                        finalWatermark);
             }
         };
-        this.sessionAlertBroadcastHook = this::broadcastToAuthenticated;
+        this.sessionAlertBroadcastHook = alert -> {
+            if (WsEnvelope.ALERT_SESSION_EXITED.equals(alert.alertKind()) && alert.sessionId() != null) {
+                long finalWatermark = ptyManager.currentOutputWatermark(alert.sessionId());
+                for (ClientConnection client : authenticatedClients) {
+                    client.enqueueCausalSessionControlFrame(alert, alert.sessionId(), finalWatermark);
+                }
+            } else {
+                broadcastToAuthenticated(alert);
+            }
+        };
         this.ptyManager.addSessionListListener(this.sessionListBroadcastHook);
         this.ptyManager.addNewSessionListener(this.newSessionAutoAttachHook);
         this.ptyManager.addSessionExitListener(this.sessionExitBroadcastHook);
@@ -158,6 +275,15 @@ public final class MtlsWebSocketServer implements AutoCloseable {
 
     public int boundPort() {
         return serverSocket.getLocalPort();
+    }
+
+    public int activeClientCount() {
+        return authenticatedClients.size();
+    }
+
+    void setHeartbeatIntervalsForTesting(long pingIntervalMillis, long pongTimeoutMillis) {
+        this.pingIntervalMs = Math.max(50L, pingIntervalMillis);
+        this.pongTimeoutMs = Math.max(50L, pongTimeoutMillis);
     }
 
     void setPauseOutputWriterForTesting(boolean paused) {
@@ -173,21 +299,44 @@ public final class MtlsWebSocketServer implements AutoCloseable {
         return loopbackRelaySocket != null ? loopbackRelaySocket.getLocalPort() : -1;
     }
 
-    /**
-     * Starts a strictly loopback-only (127.0.0.1) WebSocket listener for outbound Internet WSS tunnels
-     * (such as {@code cloudflared tunnel --url http://127.0.0.1:9444}). Every connection on this port
-     * MUST complete the SPKI-pinned {@link PinnedEcdhE2eeChannel} forward-secret {@code AES-256-GCM}
-     * mutual signature handshake before {@code AUTH_HELLO}, keeping the tunnel provider 100% blind.
-     */
     public int startLoopbackInternetRelay(int relayPort) throws IOException {
         if (serverIdentity == null) {
             throw new IllegalStateException("serverIdentity is required to run mandatory-E2EE Internet relay");
         }
         this.loopbackRelaySocket = new ServerSocket(relayPort, 32, InetAddress.getLoopbackAddress());
-        this.relayAcceptThread = new Thread(this::relayAcceptLoop, "rogterm-e2ee-relay-" + loopbackRelaySocket.getLocalPort());
+        this.relayAcceptThread = new Thread(
+                this::relayAcceptLoop,
+                "rogterm-e2ee-relay-" + loopbackRelaySocket.getLocalPort());
         this.relayAcceptThread.setDaemon(true);
         this.relayAcceptThread.start();
         return loopbackRelaySocket.getLocalPort();
+    }
+
+    private void sweepClientHeartbeatsSafe() {
+        if (closed.get()) {
+            return;
+        }
+        long nowNanos = System.nanoTime();
+        long pingIntervalNanos = TimeUnit.MILLISECONDS.toNanos(this.pingIntervalMs);
+        long pongWaitNanos = TimeUnit.MILLISECONDS.toNanos(this.pongTimeoutMs);
+
+        for (ClientConnection client : authenticatedClients) {
+            if (client.writerClosed.get()) {
+                continue;
+            }
+            long deadline = client.awaitingPongDeadlineNanos;
+            if (deadline != 0L) {
+                if ((nowNanos - deadline) >= 0L) {
+                    retroStore.recordWarn("WS", "HEARTBEAT_EVICT", "Evicted unresponsive WebSocket peer");
+                    client.releaseActiveMobileSizeIfNeeded();
+                    client.shutdownWriter();
+                    closeQuietly(client.socket);
+                }
+            } else if ((nowNanos - client.lastInboundFrameAtNanos) >= pingIntervalNanos) {
+                client.awaitingPongDeadlineNanos = nowNanos + pongWaitNanos;
+                client.sendProactivePingSafe();
+            }
+        }
     }
 
     private void relayAcceptLoop() {
@@ -203,6 +352,11 @@ public final class MtlsWebSocketServer implements AutoCloseable {
                 closeQuietly(rawSock);
                 continue;
             }
+            if (!handshakePermits.tryAcquire()) {
+                retroStore.recordWarn("WS", "HANDSHAKE_SHED", "Relay handshake concurrency cap reached");
+                closeQuietly(rawSock);
+                continue;
+            }
             openSockets.add(rawSock);
             connectionPool.submit(() -> handleLoopbackE2eeSocket(rawSock));
         }
@@ -210,10 +364,11 @@ public final class MtlsWebSocketServer implements AutoCloseable {
 
     private void handleLoopbackE2eeSocket(Socket rawSocket) {
         ClientConnection clientConn = null;
+        boolean permitReleased = false;
         try (Socket sock = rawSocket) {
             sock.setTcpNoDelay(true);
             sock.setKeepAlive(true);
-            long authDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(AUTH_HELLO_DEADLINE_MS);
+            long authDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(authDeadlineMs);
             applyRemainingDeadlineTimeout(sock, authDeadlineNanos);
 
             InputStream in = sock.getInputStream();
@@ -233,11 +388,13 @@ public final class MtlsWebSocketServer implements AutoCloseable {
                     initJson,
                     serverIdentity,
                     config.pinnedClientSpkiSha256Hex(),
-                    hkdfContext);
+                    hkdfContext,
+                    System.currentTimeMillis(),
+                    e2eeNonceCache);
             clientConn.writeRawTextDirect(hs.replyFrameJson());
             clientConn.enableE2eeChannel(hs.channel(), serverIdentity.spkiSha256Hex());
 
-            // Mandatory Step 2 (Now inside AES-256-GCM E2EE!): Google OIDC + Phone Hardware Seal AUTH_HELLO
+            // Mandatory Step 2 (inside AES-256-GCM E2EE): Google OIDC + Phone Hardware Seal AUTH_HELLO
             applyRemainingDeadlineTimeout(sock, authDeadlineNanos);
             WsEnvelope firstFrame = clientConn.readNextDataWsEnvelope(authDeadlineNanos);
             if (firstFrame == null) return;
@@ -251,54 +408,22 @@ public final class MtlsWebSocketServer implements AutoCloseable {
                 return;
             }
 
-            sock.setSoTimeout(POST_AUTH_READ_TIMEOUT_MS);
-            List<SessionSummary> initialSessions = ptyManager.listSessions(true);
-            byte[] srvNonceBytes = new byte[16];
-            new java.security.SecureRandom().nextBytes(srvNonceBytes);
-            String serverNonceHex = LockHashEngine.encodeHex(srvNonceBytes);
-            String clientNonceHex = firstFrame.nonceHex() != null ? firstFrame.nonceHex() : "";
-            String macProofTranscript = "AUTH_OK|" + clientNonceHex + "|" + serverNonceHex + "|" + serverIdentity.spkiSha256Hex();
-            String rogMacProofHmacHex = LockHashEngine.hmacSha256Hex(
-                    LockHashEngine.decodeHex(config.rogHardwareLockHash()), macProofTranscript);
-            clientConn.enqueueFrame(WsEnvelope.authOk(
-                    firstFrame.requestId(), initialSessions, "rog-server authenticated (Internet E2EE)",
-                    serverNonceHex, rogMacProofHmacHex));
-            clientConn.enqueueFrame(WsEnvelope.sessionList(firstFrame.requestId(), initialSessions));
-            clientConn.startWriterThread();
+            handshakePermits.release();
+            permitReleased = true;
 
-            Set<String> subscribedIds = new HashSet<>(initialSessions.size() + 4);
-            for (SessionSummary summary : initialSessions) {
-                subscribedIds.add(summary.sessionId());
-                PtySessionManager.SubscribeReplayOutcome outcome = ptyManager.subscribeWithTailReplayOutcome(
-                        summary.sessionId(),
-                        PtySessionManager.INITIAL_TAIL_REPLAY_BYTES,
-                        clientConn.outputListener);
-                if (outcome.subscribed()) {
-                    clientConn.enqueueReplayCompleteMarker(summary.sessionId(), outcome.truncated());
-                }
-            }
-            authenticatedClients.add(clientConn);
-            List<SessionSummary> postAddSessions = ptyManager.listSessions(false);
-            boolean anyMissed = false;
-            for (SessionSummary summary : postAddSessions) {
-                if (subscribedIds.add(summary.sessionId())) {
-                    anyMissed = true;
-                    PtySessionManager.SubscribeReplayOutcome outcome = ptyManager.subscribeWithTailReplayOutcome(
-                            summary.sessionId(),
-                            PtySessionManager.INITIAL_TAIL_REPLAY_BYTES,
-                            clientConn.outputListener);
-                    if (outcome.subscribed()) {
-                        clientConn.enqueueReplayCompleteMarker(summary.sessionId(), outcome.truncated());
-                    }
-                }
-            }
-            if (anyMissed) {
-                clientConn.enqueueFrame(WsEnvelope.sessionList(null, postAddSessions));
-            }
+            sock.setSoTimeout(postAuthIdleTimeoutMs);
+            completePostAuthHandshakeAndSubscribe(
+                    clientConn,
+                    firstFrame,
+                    serverIdentity.spkiSha256Hex(),
+                    "rog-server authenticated (Internet E2EE)");
             clientConn.runPostAuthDispatchLoop();
         } catch (Exception | StackOverflowError ignored) {
             // Drop immediately on any E2EE SPKI / GCM / OIDC / timeout / malformed pre-auth violation
         } finally {
+            if (!permitReleased) {
+                handshakePermits.release();
+            }
             openSockets.remove(rawSocket);
             if (clientConn != null) {
                 authenticatedClients.remove(clientConn);
@@ -343,9 +468,8 @@ public final class MtlsWebSocketServer implements AutoCloseable {
                 continue;
             }
 
-            // Gate 1: Immediate Layer-2 Kernel ARP MAC verification right on accept() BEFORE TLS/HTTP!
-            KernelArpMacGate.GateDecision arpDecision = arpMacGate.evaluate(sslSocket.getInetAddress());
-            if (arpDecision instanceof KernelArpMacGate.GateDecision.Rejected) {
+            if (!handshakePermits.tryAcquire()) {
+                retroStore.recordWarn("WS", "HANDSHAKE_SHED", "Direct mTLS handshake concurrency cap reached");
                 closeQuietly(sslSocket);
                 continue;
             }
@@ -357,13 +481,21 @@ public final class MtlsWebSocketServer implements AutoCloseable {
 
     private void handleAcceptedSocket(SSLSocket sslSocket) {
         ClientConnection clientConn = null;
+        boolean permitReleased = false;
         try (SSLSocket sock = sslSocket) {
+            // Gate 1 (off accept thread so slow PBKDF2 / ip neigh never stalls acceptLoop!):
+            KernelArpMacGate.GateDecision arpDecision = arpMacGate.evaluate(sock.getInetAddress());
+            if (arpDecision instanceof KernelArpMacGate.GateDecision.Rejected rejected) {
+                retroStore.recordSecurity("ARP_GATE_1", "PEER_REJECTED", rejected.reason());
+                return;
+            }
+
             sock.setTcpNoDelay(true);
             sock.setKeepAlive(true);
             sock.setEnabledProtocols(new String[]{PinnedMtlsFactory.TLS_PROTOCOL});
             sock.setNeedClientAuth(true);
 
-            long authDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(AUTH_HELLO_DEADLINE_MS);
+            long authDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(authDeadlineMs);
             applyRemainingDeadlineTimeout(sock, authDeadlineNanos);
 
             // Gate 2: Mutual TLS 1.3 handshake + defense-in-depth SPKI pin check
@@ -373,13 +505,13 @@ public final class MtlsWebSocketServer implements AutoCloseable {
             InputStream in = sock.getInputStream();
             OutputStream out = sock.getOutputStream();
 
-            // Gate 3: RFC 6455 HTTP/1.1 WebSocket Upgrade within remaining 5s deadline
+            // Gate 3: RFC 6455 HTTP/1.1 WebSocket Upgrade within remaining deadline
             applyRemainingDeadlineTimeout(sock, authDeadlineNanos);
             performHttpWebSocketUpgrade(in, out);
 
             clientConn = new ClientConnection(sock, in, out);
 
-            // Gate 4: Mandatory AUTH_HELLO frame within remaining 5s deadline (zero PTY access before!)
+            // Gate 4: Mandatory AUTH_HELLO frame within remaining deadline (zero PTY access before!)
             applyRemainingDeadlineTimeout(sock, authDeadlineNanos);
             WsEnvelope firstFrame = clientConn.readNextDataWsEnvelope(authDeadlineNanos);
             if (firstFrame == null) {
@@ -392,56 +524,20 @@ public final class MtlsWebSocketServer implements AutoCloseable {
                 return;
             }
 
-            if (!authenticateHello(clientConn, firstFrame, extractLocalServerSpkiHex(sock))) {
+            String serverSpkiHex = extractLocalServerSpkiHex(sock);
+            if (!authenticateHello(clientConn, firstFrame, serverSpkiHex)) {
                 return;
             }
 
-            sock.setSoTimeout(POST_AUTH_READ_TIMEOUT_MS);
-            List<SessionSummary> initialSessions = ptyManager.listSessions(true);
-            String serverSpkiHex = extractLocalServerSpkiHex(sock);
-            byte[] srvNonceBytes = new byte[16];
-            new java.security.SecureRandom().nextBytes(srvNonceBytes);
-            String serverNonceHex = LockHashEngine.encodeHex(srvNonceBytes);
-            String clientNonceHex = firstFrame.nonceHex() != null ? firstFrame.nonceHex() : "";
-            String macProofTranscript = "AUTH_OK|" + clientNonceHex + "|" + serverNonceHex + "|" + serverSpkiHex;
-            String rogMacProofHmacHex = LockHashEngine.hmacSha256Hex(
-                    LockHashEngine.decodeHex(config.rogHardwareLockHash()), macProofTranscript);
-            clientConn.enqueueFrame(WsEnvelope.authOk(
-                    firstFrame.requestId(), initialSessions, "rog-server authenticated",
-                    serverNonceHex, rogMacProofHmacHex));
-            clientConn.enqueueFrame(WsEnvelope.sessionList(firstFrame.requestId(), initialSessions));
-            clientConn.startWriterThread();
+            handshakePermits.release();
+            permitReleased = true;
 
-            Set<String> subscribedIds = new HashSet<>(initialSessions.size() + 4);
-            for (SessionSummary summary : initialSessions) {
-                subscribedIds.add(summary.sessionId());
-                PtySessionManager.SubscribeReplayOutcome outcome = ptyManager.subscribeWithTailReplayOutcome(
-                        summary.sessionId(),
-                        PtySessionManager.INITIAL_TAIL_REPLAY_BYTES,
-                        clientConn.outputListener);
-                if (outcome.subscribed()) {
-                    clientConn.enqueueReplayCompleteMarker(summary.sessionId(), outcome.truncated());
-                }
-            }
-            authenticatedClients.add(clientConn);
-            List<SessionSummary> postAddSessions = ptyManager.listSessions(false);
-            boolean anyMissed = false;
-            for (SessionSummary summary : postAddSessions) {
-                if (subscribedIds.add(summary.sessionId())) {
-                    anyMissed = true;
-                    PtySessionManager.SubscribeReplayOutcome outcome = ptyManager.subscribeWithTailReplayOutcome(
-                            summary.sessionId(),
-                            PtySessionManager.INITIAL_TAIL_REPLAY_BYTES,
-                            clientConn.outputListener);
-                    if (outcome.subscribed()) {
-                        clientConn.enqueueReplayCompleteMarker(summary.sessionId(), outcome.truncated());
-                    }
-                }
-            }
-            if (anyMissed) {
-                clientConn.enqueueFrame(WsEnvelope.sessionList(null, postAddSessions));
-            }
-
+            sock.setSoTimeout(postAuthIdleTimeoutMs);
+            completePostAuthHandshakeAndSubscribe(
+                    clientConn,
+                    firstFrame,
+                    serverSpkiHex,
+                    "rog-server authenticated");
             clientConn.runPostAuthDispatchLoop();
         } catch (SocketTimeoutException e) {
             if (clientConn != null && !clientConn.isAuthenticated()) {
@@ -454,6 +550,9 @@ public final class MtlsWebSocketServer implements AutoCloseable {
         } catch (IOException | RuntimeException | StackOverflowError ignored) {
             // Connection dropped immediately on TLS/SPKI/upgrade/security/malformed-frame failure.
         } finally {
+            if (!permitReleased) {
+                handshakePermits.release();
+            }
             openSockets.remove(sslSocket);
             if (clientConn != null) {
                 authenticatedClients.remove(clientConn);
@@ -465,6 +564,141 @@ public final class MtlsWebSocketServer implements AutoCloseable {
         }
     }
 
+    private void completePostAuthHandshakeAndSubscribe(
+            ClientConnection clientConn,
+            WsEnvelope firstFrame,
+            String serverSpkiHex,
+            String welcomeMessage) {
+        List<SessionSummary> initialSessions = ptyManager.listSessions(true);
+        byte[] srvNonceBytes = new byte[16];
+        secureRandom.nextBytes(srvNonceBytes);
+        String serverNonceHex = LockHashEngine.encodeHex(srvNonceBytes);
+        String clientNonceHex = firstFrame.nonceHex() != null ? firstFrame.nonceHex() : "";
+        String macProofTranscript =
+                "AUTH_OK|" + clientNonceHex + "|" + serverNonceHex + "|" + serverSpkiHex;
+        String rogMacProofHmacHex = LockHashEngine.hmacSha256Hex(
+                LockHashEngine.decodeHex(config.rogHardwareLockHash()), macProofTranscript);
+        long nowMs = System.currentTimeMillis();
+
+        clientConn.enqueueFrame(WsEnvelope.authOkWithServerTime(
+                firstFrame.requestId(),
+                initialSessions,
+                welcomeMessage,
+                serverNonceHex,
+                rogMacProofHmacHex,
+                nowMs));
+
+        Map<String, Long> resumeWatermarks = firstFrame.resumeWatermarks();
+        int tailCap = ptyManager.initialTailReplayBytes();
+        Set<String> subscribedIds = new HashSet<>(initialSessions.size() + 4);
+
+        for (SessionSummary summary : initialSessions) {
+            String sid = summary.sessionId();
+            subscribedIds.add(sid);
+            Long wm = (resumeWatermarks != null) ? resumeWatermarks.get(sid) : null;
+            PtySessionManager.SubscribeReplayOutcome outcome = (wm != null && wm >= 0L)
+                    ? ptyManager.subscribeFromResumeWatermark(sid, wm, tailCap, clientConn.outputListener)
+                    : ptyManager.subscribeWithTailReplayOutcome(sid, tailCap, clientConn.outputListener);
+            if (outcome.subscribed()) {
+                clientConn.enqueueReplayCompleteMarker(sid, outcome.truncated(), outcome.endOffset());
+            }
+        }
+
+        // RETRO-CARBON-08 & Stage5-A01: Catch up any session in resumeWatermarks that exited while client was offline
+        // BEFORE enqueuing the initial SESSION_LIST, and barrier SESSION_LIST behind all queued SESSION_EXITED frames.
+        boolean caughtUpAnyOfflineExited = false;
+        if (resumeWatermarks != null && !resumeWatermarks.isEmpty()) {
+            for (Map.Entry<String, Long> entry : resumeWatermarks.entrySet()) {
+                String resumeSid = entry.getKey();
+                Long wm = entry.getValue();
+                if (resumeSid == null || resumeSid.isBlank() || wm == null || wm < 0L || subscribedIds.contains(resumeSid)) {
+                    continue;
+                }
+                ClientConnection connRef = clientConn;
+                Optional<PtySessionManager.ExitedScrollbackSnapshot> exitedOpt =
+                        ptyManager.catchUpOfflineExitedSession(
+                                resumeSid,
+                                wm,
+                                tailCap,
+                                new PtySessionManager.QuietResumeConsumer() {
+                                    @Override
+                                    public void onCatchup(
+                                            byte[] chunk,
+                                            boolean isReplay,
+                                            boolean partialReplay,
+                                            boolean replayComplete) {
+                                        onCatchupWatermarked(
+                                                chunk,
+                                                isReplay,
+                                                partialReplay,
+                                                replayComplete,
+                                                ClientConnection.UNWATERMARKED_OFFSET,
+                                                ClientConnection.UNWATERMARKED_OFFSET);
+                                    }
+
+                                    @Override
+                                    public void onCatchupWatermarked(
+                                            byte[] chunk,
+                                            boolean isReplay,
+                                            boolean partialReplay,
+                                            boolean replayComplete,
+                                            long startOffset,
+                                            long endOffset) {
+                                        if (replayComplete) {
+                                            connRef.enqueueReplayCompleteMarker(resumeSid, partialReplay, endOffset);
+                                        } else {
+                                            connRef.enqueueSessionOutputWatermarked(
+                                                    resumeSid, chunk, isReplay, partialReplay, startOffset, endOffset);
+                                        }
+                                    }
+                                });
+                if (exitedOpt.isPresent()) {
+                    caughtUpAnyOfflineExited = true;
+                    PtySessionManager.ExitedScrollbackSnapshot exited = exitedOpt.get();
+                    clientConn.enqueueCausalSessionControlFrame(
+                            WsEnvelope.sessionExited(resumeSid, exited.exitCode()),
+                            resumeSid,
+                            exited.totalBytesWritten());
+                }
+            }
+        }
+
+        clientConn.enqueueCausalSessionControlFrame(
+                WsEnvelope.sessionList(firstFrame.requestId(), initialSessions),
+                caughtUpAnyOfflineExited ? ClientConnection.CAUSAL_BARRIER_ALL_PRECEDING : null,
+                0L);
+
+        // Replay any missed recent alerts after lastAlertSeq
+        if (firstFrame.lastAlertSeq() != null && firstFrame.lastAlertSeq() >= 0L) {
+            for (WsEnvelope missedAlert : ptyManager.recentAlertsAfterSeq(firstFrame.lastAlertSeq(), nowMs)) {
+                clientConn.enqueueFrame(missedAlert);
+            }
+        }
+        clientConn.startWriterThread();
+
+        authenticatedClients.add(clientConn);
+        List<SessionSummary> postAddSessions = ptyManager.listSessions(false);
+        boolean anyMissed = false;
+        for (SessionSummary summary : postAddSessions) {
+            String sid = summary.sessionId();
+            if (subscribedIds.add(sid)) {
+                anyMissed = true;
+                PtySessionManager.SubscribeReplayOutcome outcome = ptyManager.subscribeIfAbsentWithTailReplayOutcome(
+                        sid, tailCap, clientConn.outputListener);
+                if (outcome.subscribed()) {
+                    clientConn.enqueueReplayCompleteMarker(sid, outcome.truncated(), outcome.endOffset());
+                }
+            }
+        }
+        if (anyMissed) {
+            clientConn.enqueueFrame(WsEnvelope.sessionList(null, postAddSessions));
+        }
+        retroStore.recordInfo(
+                "AUTH",
+                "CLIENT_AUTHENTICATED",
+                clientConn.e2eeChannel != null ? "Internet E2EE session established" : "Direct mTLS 1.3 session established");
+    }
+
     private static String extractLocalServerSpkiHex(SSLSocket sock) {
         Certificate[] localCerts = sock.getSession().getLocalCertificates();
         if (localCerts != null && localCerts.length > 0 && localCerts[0] instanceof X509Certificate x509) {
@@ -473,15 +707,56 @@ public final class MtlsWebSocketServer implements AutoCloseable {
         return "";
     }
 
-    private boolean authenticateHello(ClientConnection clientConn, WsEnvelope hello, String serverSpkiHex) throws IOException {
-        if (hello.transcriptHmacHex() != null && !hello.transcriptHmacHex().isEmpty()) {
-            long ts = hello.timestampMs() != null ? hello.timestampMs() : 0L;
-            if (Math.abs(System.currentTimeMillis() - ts) > 60_000L) {
+    /**
+     * Enforces mandatory locked-build transcript HMAC + {@code >=32-hex} nonce anti-replay
+     * (RETRO-CARBON-07), overflow-safe clock skew via {@link ClockSkewValidator}, device seal hash,
+     * and Google OIDC JWT verification.
+     */
+    private boolean authenticateHello(ClientConnection clientConn, WsEnvelope hello, String serverSpkiHex)
+            throws IOException {
+        boolean hasTranscriptHmac = hello.transcriptHmacHex() != null && !hello.transcriptHmacHex().isBlank();
+        if (config.lockedBuild()) {
+            if (!hasTranscriptHmac) {
+                retroStore.recordSecurity("AUTH", "MISSING_TRANSCRIPT_HMAC", "Locked build rejected unsigned AUTH_HELLO");
+                clientConn.writeFrameDirect(WsEnvelope.authError(
+                        hello.requestId(),
+                        "MISSING_TRANSCRIPT_HMAC",
+                        "Locked build requires AUTH_HELLO transcriptHmacHex"));
+                clientConn.sendCloseDirect(WS_CLOSE_POLICY_VIOLATION, "Missing transcript HMAC");
+                return false;
+            }
+            if (hello.timestampMs() == null) {
+                retroStore.recordSecurity("AUTH", "MISSING_TIMESTAMP", "Locked build rejected timeless AUTH_HELLO");
+                clientConn.writeFrameDirect(WsEnvelope.authError(
+                        hello.requestId(),
+                        "CLOCK_SKEW",
+                        "Locked build requires AUTH_HELLO timestampMs"));
+                clientConn.sendCloseDirect(WS_CLOSE_POLICY_VIOLATION, "Missing timestampMs");
+                return false;
+            }
+            if (hello.nonceHex() == null || !isValidHexAtLeast(hello.nonceHex(), MIN_AUTH_NONCE_HEX_CHARS)) {
+                retroStore.recordSecurity("AUTH", "INVALID_NONCE", "Locked build rejected short/non-hex AUTH_HELLO nonce");
+                clientConn.writeFrameDirect(WsEnvelope.authError(
+                        hello.requestId(),
+                        "INVALID_NONCE",
+                        "Locked build requires >= 32-hex AUTH_HELLO nonceHex"));
+                clientConn.sendCloseDirect(WS_CLOSE_POLICY_VIOLATION, "Invalid nonce");
+                return false;
+            }
+        }
+
+        if (hasTranscriptHmac) {
+            long nowMs = System.currentTimeMillis();
+            Long tsObj = hello.timestampMs();
+            if (tsObj == null
+                    || !ClockSkewValidator.isWithinSymmetricWindow(nowMs, tsObj, AUTH_TIMESTAMP_SKEW_WINDOW_MS)) {
+                retroStore.recordSecurity("AUTH", "CLOCK_SKEW", "AUTH_HELLO timestamp outside 60s window");
                 clientConn.writeFrameDirect(WsEnvelope.authError(
                         hello.requestId(), "CLOCK_SKEW", "AUTH_HELLO timestamp outside 60s replay window"));
                 clientConn.sendCloseDirect(WS_CLOSE_POLICY_VIOLATION, "Clock skew");
                 return false;
             }
+            long ts = tsObj;
             String expectedTranscript = "AUTH_HELLO|"
                     + (hello.idToken() == null ? "" : hello.idToken()) + "|"
                     + (hello.clientAndroidIdHash() == null ? "" : hello.clientAndroidIdHash()) + "|"
@@ -492,27 +767,38 @@ public final class MtlsWebSocketServer implements AutoCloseable {
             boolean validHmac = LockHashEngine.verifyHmacConstantTime(
                     LockHashEngine.decodeHex(config.installationSaltHex()),
                     expectedTranscript,
-                    hello.transcriptHmacHex());
+                    hello.transcriptHmacHex().trim());
             if (!validHmac) {
+                retroStore.recordSecurity("AUTH", "BAD_TRANSCRIPT_HMAC", "AUTH_HELLO transcript HMAC mismatch");
                 clientConn.writeFrameDirect(WsEnvelope.authError(
                         hello.requestId(), "BAD_TRANSCRIPT_HMAC", "AUTH_HELLO transcript HMAC mismatch"));
                 clientConn.sendCloseDirect(WS_CLOSE_POLICY_VIOLATION, "Bad transcript HMAC");
                 return false;
             }
-            if (hello.nonceHex() != null && !hello.nonceHex().isBlank()) {
-                long nowMs = System.currentTimeMillis();
-                if (seenAuthNonces.size() >= MAX_TRACKED_AUTH_NONCES) {
-                    seenAuthNonces.entrySet().removeIf(e -> (nowMs - e.getValue()) > NONCE_REPLAY_WINDOW_MS);
-                }
-                Long prev = seenAuthNonces.putIfAbsent(hello.nonceHex().trim(), nowMs);
-                if (prev != null && (nowMs - prev) <= NONCE_REPLAY_WINDOW_MS) {
+            if (config.lockedBuild() || (hello.nonceHex() != null && !hello.nonceHex().isBlank())) {
+                String rawNonce = hello.nonceHex() == null ? "" : hello.nonceHex().trim();
+                ClockSkewValidator.NonceReplayCache.Verdict nonceVerdict =
+                        authNonceCache.recordIfFresh(rawNonce, nowMs, MIN_AUTH_NONCE_HEX_CHARS);
+                if (nonceVerdict == ClockSkewValidator.NonceReplayCache.Verdict.REPLAYED) {
+                    retroStore.recordSecurity("AUTH", "NONCE_REPLAY", "AUTH_HELLO nonce replay blocked");
                     clientConn.writeFrameDirect(WsEnvelope.authError(
                             hello.requestId(), "NONCE_REPLAY", "AUTH_HELLO nonce replay detected"));
                     clientConn.sendCloseDirect(WS_CLOSE_POLICY_VIOLATION, "Nonce replay");
                     return false;
                 }
-                if (prev != null) {
-                    seenAuthNonces.put(hello.nonceHex().trim(), nowMs);
+                if (nonceVerdict == ClockSkewValidator.NonceReplayCache.Verdict.CACHE_FULL) {
+                    retroStore.recordWarn("AUTH", "AUTH_BUSY", "AUTH_HELLO nonce replay cache saturated");
+                    clientConn.writeFrameDirect(WsEnvelope.authError(
+                            hello.requestId(), "AUTH_BUSY", "Authentication replay cache saturated; retry shortly"));
+                    clientConn.sendCloseDirect(WS_CLOSE_POLICY_VIOLATION, "Auth busy");
+                    return false;
+                }
+                if (nonceVerdict == ClockSkewValidator.NonceReplayCache.Verdict.INVALID_NONCE) {
+                    retroStore.recordSecurity("AUTH", "INVALID_NONCE", "AUTH_HELLO nonce format rejected");
+                    clientConn.writeFrameDirect(WsEnvelope.authError(
+                            hello.requestId(), "INVALID_NONCE", "AUTH_HELLO nonceHex must be >= 32 hex chars"));
+                    clientConn.sendCloseDirect(WS_CLOSE_POLICY_VIOLATION, "Invalid nonce");
+                    return false;
                 }
             }
         }
@@ -528,17 +814,20 @@ public final class MtlsWebSocketServer implements AutoCloseable {
             deviceMatched = LockHashEngine.matchesConstantTime(
                     config.installationSaltHex(),
                     hello.deviceSeal(),
-                    config.allowedPhoneDeviceHash());
+                    config.allowedPhoneDeviceHash(),
+                    config.pbkdf2Iterations());
         }
         GoogleOidcVerifier.VerificationResult oidcResult = oidcVerifier.verify(hello.idToken());
 
         if (!deviceMatched) {
+            retroStore.recordSecurity("AUTH", "DEVICE_LOCK_REJECTED", "Phone hardware seal rejected");
             clientConn.writeFrameDirect(WsEnvelope.authError(
                     hello.requestId(), "DEVICE_LOCK_REJECTED", "Phone hardware seal rejected"));
             clientConn.sendCloseDirect(WS_CLOSE_POLICY_VIOLATION, "Device lock mismatch");
             return false;
         }
         if (oidcResult instanceof GoogleOidcVerifier.VerificationResult.Rejected rejected) {
+            retroStore.recordSecurity("AUTH", "OIDC_REJECTED", rejected.reason());
             clientConn.writeFrameDirect(WsEnvelope.authError(
                     hello.requestId(), "OIDC_REJECTED", rejected.reason()));
             clientConn.sendCloseDirect(WS_CLOSE_POLICY_VIOLATION, "OIDC verification failed");
@@ -546,6 +835,53 @@ public final class MtlsWebSocketServer implements AutoCloseable {
         }
         clientConn.markAuthenticated();
         return true;
+    }
+
+    private static boolean isValidHexAtLeast(String raw, int minChars) {
+        if (raw == null) {
+            return false;
+        }
+        String s = raw.trim();
+        if (s.length() < minChars || (s.length() & 1) != 0) {
+            return false;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            boolean hex = (c >= '0' && c <= '9')
+                    || (c >= 'a' && c <= 'f')
+                    || (c >= 'A' && c <= 'F');
+            if (!hex) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private WsEnvelope.ServerHealthSnapshot buildServerHealthSnapshot(ClientConnection conn) {
+        Runtime rt = Runtime.getRuntime();
+        long heapUsed = Math.max(0L, rt.totalMemory() - rt.freeMemory());
+        long heapMax = rt.maxMemory();
+        ExternalTunnelHealth ext = tunnelHealthSupplier.get();
+        if (ext == null) {
+            ext = ExternalTunnelHealth.idle();
+        }
+        String mode = (conn != null && conn.e2eeChannel != null) ? "INTERNET_E2EE" : "DIRECT_MTLS_1_3";
+        return new WsEnvelope.ServerHealthSnapshot(
+                RogDaemonMain.VERSION,
+                Math.max(0L, System.currentTimeMillis() - serverStartedAtMs),
+                mode,
+                authenticatedClients.size(),
+                heapUsed,
+                heapMax,
+                ptyManager.activeSessionsCount(),
+                ptyManager.retainedExitedSessionsCount(),
+                totalDroppedOutputBytes.get(),
+                totalEvictedChunkCount.get(),
+                ext.cloudflaredAlive(),
+                ext.lastBeaconPublishAtMs(),
+                ext.lastBeaconStatus(),
+                oidcVerifier.jwksCacheAgeSeconds(),
+                retroStore.recentEventSummaries(20));
     }
 
     private void verifyPostHandshakeSessionPin(SSLSocket sock) throws IOException {
@@ -565,13 +901,13 @@ public final class MtlsWebSocketServer implements AutoCloseable {
     private static void applyRemainingDeadlineTimeout(Socket sock, long deadlineNanos) throws IOException {
         long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
         if (remainingMs <= 0) {
-            throw new SocketTimeoutException("5-second AUTH_HELLO deadline elapsed");
+            throw new SocketTimeoutException("AUTH_HELLO deadline elapsed");
         }
         sock.setSoTimeout((int) Math.min(Integer.MAX_VALUE, Math.max(1L, remainingMs)));
     }
 
     static void performHttpWebSocketUpgrade(InputStream in, OutputStream out) throws IOException {
-        byte[] rawHeaderBytes = readHttpHeadersBounded(in, MAX_HTTP_HEADER_BYTES);
+        byte[] rawHeaderBytes = readHttpHeadersBounded(in, MAX_HTTP_HEADER_BYTES, MAX_HTTP_HEADER_LINE_BYTES);
         String headerBlock = new String(rawHeaderBytes, StandardCharsets.US_ASCII);
         String[] lines = headerBlock.split("\r\n");
         if (lines.length == 0) {
@@ -653,15 +989,24 @@ public final class MtlsWebSocketServer implements AutoCloseable {
         out.flush();
     }
 
-    private static byte[] readHttpHeadersBounded(InputStream in, int maxBytes) throws IOException {
+    static byte[] readHttpHeadersBounded(InputStream in, int maxTotalBytes, int maxLineBytes) throws IOException {
         ByteArrayOutputStream buf = new ByteArrayOutputStream(512);
         int state = 0; // matches \r\n\r\n
-        while (buf.size() < maxBytes) {
+        int currentLineLen = 0;
+        while (buf.size() < maxTotalBytes) {
             int b = in.read();
             if (b == -1) {
                 throw new EOFException("EOF while reading HTTP Upgrade headers");
             }
             buf.write(b);
+            if (b == '\n') {
+                currentLineLen = 0;
+            } else if (b != '\r') {
+                currentLineLen++;
+                if (currentLineLen > maxLineBytes) {
+                    throw new IOException("HTTP Upgrade header line exceeded " + maxLineBytes + " bytes");
+                }
+            }
             state = switch (state) {
                 case 0 -> (b == '\r') ? 1 : 0;
                 case 1 -> (b == '\n') ? 2 : ((b == '\r') ? 1 : 0);
@@ -673,7 +1018,7 @@ public final class MtlsWebSocketServer implements AutoCloseable {
                 return buf.toByteArray();
             }
         }
-        throw new IOException("HTTP Upgrade headers exceeded " + maxBytes + " bytes");
+        throw new IOException("HTTP Upgrade headers exceeded " + maxTotalBytes + " bytes");
     }
 
     private void broadcastToAuthenticated(WsEnvelope frame) {
@@ -687,6 +1032,7 @@ public final class MtlsWebSocketServer implements AutoCloseable {
         if (!closed.compareAndSet(false, true)) {
             return;
         }
+        heartbeatScheduler.shutdownNow();
         ptyManager.removeSessionListListener(sessionListBroadcastHook);
         ptyManager.removeNewSessionListener(newSessionAutoAttachHook);
         ptyManager.removeSessionExitListener(sessionExitBroadcastHook);
@@ -700,7 +1046,12 @@ public final class MtlsWebSocketServer implements AutoCloseable {
             client.shutdownWriter();
         }
         authenticatedClients.clear();
-        if (loopbackRelaySocket != null) { try { loopbackRelaySocket.close(); } catch (IOException ignored) {} }
+        if (loopbackRelaySocket != null) {
+            try {
+                loopbackRelaySocket.close();
+            } catch (IOException ignored) {
+            }
+        }
         for (Socket sock : openSockets) {
             closeQuietly(sock);
         }
@@ -732,44 +1083,61 @@ public final class MtlsWebSocketServer implements AutoCloseable {
     private record RawWsFrame(boolean fin, int opcode, byte[] payload) {
     }
 
-    private static final class PendingOutputChunk {
-            final String sessionId;
-            byte[] data;
-            final boolean isReplay;
-            final boolean partialReplay;
-            final boolean replayComplete;
+    private record PendingControlFrame(
+            WsEnvelope envelope,
+            String requiredSessionId,
+            long requiredOutputWatermark) {
+    }
 
-            PendingOutputChunk(
-                    String sessionId,
-                    byte[] data,
-                    boolean isReplay,
-                    boolean partialReplay,
-                    boolean replayComplete) {
-                this.sessionId = sessionId;
-                this.data = data;
-                this.isReplay = isReplay;
-                this.partialReplay = partialReplay;
-                this.replayComplete = replayComplete;
-            }
+    private static final class PendingOutputChunk {
+        final String sessionId;
+        byte[] data;
+        final boolean isReplay;
+        final boolean partialReplay;
+        final boolean replayComplete;
+        final long startOffset;
+        long endOffset;
+
+        PendingOutputChunk(
+                String sessionId,
+                byte[] data,
+                boolean isReplay,
+                boolean partialReplay,
+                boolean replayComplete,
+                long startOffset,
+                long endOffset) {
+            this.sessionId = sessionId;
+            this.data = data;
+            this.isReplay = isReplay;
+            this.partialReplay = partialReplay;
+            this.replayComplete = replayComplete;
+            this.startOffset = startOffset;
+            this.endOffset = endOffset;
         }
+    }
 
     private final class ClientConnection {
+        static final long UNWATERMARKED_OFFSET = -1L;
+        static final String CAUSAL_BARRIER_ALL_PRECEDING = "*";
         private static final int MAX_CONTROL_QUEUE_FRAMES = 1024;
         private static final int MAX_QUEUED_OUTPUT_BYTES = 4 * 1024 * 1024;
         private static final int COALESCE_CHUNK_TARGET_BYTES = 64 * 1024;
         private static final byte[] PARSER_SELF_HEAL_SYNC =
                 "\u001B\\\u001B[0m".getBytes(StandardCharsets.US_ASCII);
+        private static final byte[] PROACTIVE_PING_PAYLOAD =
+                "rogterm-hb".getBytes(StandardCharsets.US_ASCII);
 
         private final Socket socket;
         private volatile PinnedEcdhE2eeChannel e2eeChannel;
-        private volatile String pinnedServerSpkiHex;
         private volatile String activeMobileSizedSessionId;
+        private volatile long lastInboundFrameAtNanos = System.nanoTime();
+        private volatile long awaitingPongDeadlineNanos = 0L;
         private final InputStream in;
         private final OutputStream out;
         private final Object writeMonitor = new Object();
 
         private final Object queueLock = new Object();
-        private final ArrayDeque<WsEnvelope> controlQueue = new ArrayDeque<>(64);
+        private final ArrayDeque<PendingControlFrame> controlQueue = new ArrayDeque<>(64);
         private final ArrayDeque<PendingOutputChunk> outputQueue = new ArrayDeque<>(256);
         private final Map<String, Integer> perSessionQueuedBytes = new HashMap<>();
         private final Set<String> sessionsNeedingSelfHeal = new HashSet<>();
@@ -792,8 +1160,21 @@ public final class MtlsWebSocketServer implements AutoCloseable {
         }
 
         void enableE2eeChannel(PinnedEcdhE2eeChannel ch, String srvSpki) {
+            Objects.requireNonNull(srvSpki);
             this.e2eeChannel = ch;
-            this.pinnedServerSpkiHex = srvSpki;
+        }
+
+        void sendProactivePingSafe() {
+            if (writerClosed.get()) {
+                return;
+            }
+            try {
+                writeRawServerFrame(WS_OP_PING, PROACTIVE_PING_PAYLOAD);
+            } catch (IOException e) {
+                releaseActiveMobileSizeIfNeeded();
+                shutdownWriter();
+                closeQuietly(socket);
+            }
         }
 
         void writeRawTextDirect(String rawJson) throws IOException {
@@ -801,17 +1182,48 @@ public final class MtlsWebSocketServer implements AutoCloseable {
         }
 
         String readNextRawTextFrame(long deadlineNanos) throws IOException {
+            ByteArrayOutputStream fragmentedBuffer = null;
+            int fragmentedOpcode = -1;
             while (true) {
                 if (deadlineNanos > 0L) applyRemainingDeadlineTimeout(socket, deadlineNanos);
                 RawWsFrame raw = readSingleRfc6455Frame();
                 if (raw == null) return null;
-                if (raw.opcode == WS_OP_PING) {
-                    writeRawServerFrame(WS_OP_PONG, raw.payload);
-                    continue;
-                }
-                if (raw.opcode == WS_OP_CLOSE) return null;
-                if (raw.opcode == WS_OP_TEXT || raw.opcode == WS_OP_BINARY) {
-                    return new String(raw.payload, StandardCharsets.UTF_8);
+                switch (raw.opcode) {
+                    case WS_OP_PING -> writeRawServerFrame(WS_OP_PONG, raw.payload);
+                    case WS_OP_PONG -> {
+                        // Heartbeat acknowledged.
+                    }
+                    case WS_OP_CLOSE -> {
+                        return null;
+                    }
+                    case WS_OP_TEXT, WS_OP_BINARY -> {
+                        if (fragmentedBuffer != null) {
+                            throw new WebSocketProtocolException(
+                                    WS_CLOSE_PROTOCOL_ERROR, "New data frame started before FIN");
+                        }
+                        if (raw.fin) {
+                            return new String(raw.payload, StandardCharsets.UTF_8);
+                        }
+                        fragmentedOpcode = raw.opcode;
+                        fragmentedBuffer = new ByteArrayOutputStream(Math.max(256, raw.payload.length));
+                        fragmentedBuffer.write(raw.payload);
+                    }
+                    case WS_OP_CONTINUATION -> {
+                        if (fragmentedBuffer == null || fragmentedOpcode == -1) {
+                            throw new WebSocketProtocolException(
+                                    WS_CLOSE_PROTOCOL_ERROR, "Unexpected continuation frame");
+                        }
+                        if (fragmentedBuffer.size() + raw.payload.length > MAX_FRAME_PAYLOAD_BYTES) {
+                            throw new WebSocketProtocolException(
+                                    WS_CLOSE_MESSAGE_TOO_BIG, "Fragmented message exceeds 1 MiB cap");
+                        }
+                        fragmentedBuffer.write(raw.payload);
+                        if (raw.fin) {
+                            return fragmentedBuffer.toString(StandardCharsets.UTF_8);
+                        }
+                    }
+                    default -> throw new WebSocketProtocolException(
+                            WS_CLOSE_PROTOCOL_ERROR, "Unsupported WebSocket opcode: " + raw.opcode);
                 }
             }
         }
@@ -850,10 +1262,6 @@ public final class MtlsWebSocketServer implements AutoCloseable {
             synchronized (queueLock) {
                 queueLock.notifyAll();
             }
-        }
-
-        boolean isQuietWatchMode() {
-            return quietWatchMode;
         }
 
         void onSessionExited(String sessionId) {
@@ -935,7 +1343,8 @@ public final class MtlsWebSocketServer implements AutoCloseable {
             Map<String, String> sig = new HashMap<>();
             if (summaries != null) {
                 for (SessionSummary s : summaries) {
-                    sig.put(s.sessionId(), s.alive() + "|" + s.activityState());
+                    String cmd = s.activeCommand() == null ? "" : s.activeCommand();
+                    sig.put(s.sessionId(), s.alive() + "|" + s.activityState() + "|" + cmd);
                 }
             }
             return sig;
@@ -964,6 +1373,7 @@ public final class MtlsWebSocketServer implements AutoCloseable {
                     long adjusted = Math.max(0L, totalWritten - unsent);
                     quietWatermarksBySession.put(sid, adjusted);
                     quietGatedSessions.add(sid);
+                    queueLock.notifyAll();
                 }
             });
         }
@@ -1049,6 +1459,7 @@ public final class MtlsWebSocketServer implements AutoCloseable {
                 return;
             }
 
+            int tailCap = ptyManager.initialTailReplayBytes();
             Set<String> attemptedIds = new HashSet<>(liveIds);
             attemptedIds.addAll(savedWatermarks.keySet());
             for (String sid : attemptedIds) {
@@ -1056,18 +1467,36 @@ public final class MtlsWebSocketServer implements AutoCloseable {
                 boolean existed = ptyManager.resumeClientFromQuietWatermark(
                         sid,
                         wm,
-                        PtySessionManager.INITIAL_TAIL_REPLAY_BYTES,
+                        tailCap,
                         this.outputListener,
-                        (chunk, isReplay, partialReplay, replayComplete) -> {
-                            synchronized (queueLock) {
-                                if (replayComplete) {
-                                    outputQueue.addLast(
-                                            new PendingOutputChunk(sid, new byte[0], false, partialReplay, true));
-                                    quietGatedSessions.remove(sid);
-                                    queueLock.notifyAll();
-                                } else {
-                                    enqueueSessionOutputBypassingQuietGateLocked(
-                                            sid, chunk, isReplay, partialReplay);
+                        new PtySessionManager.QuietResumeConsumer() {
+                            @Override
+                            public void onCatchup(
+                                    byte[] chunk,
+                                    boolean isReplay,
+                                    boolean partialReplay,
+                                    boolean replayComplete) {
+                                onCatchupWatermarked(chunk, isReplay, partialReplay, replayComplete, UNWATERMARKED_OFFSET, UNWATERMARKED_OFFSET);
+                            }
+
+                            @Override
+                            public void onCatchupWatermarked(
+                                    byte[] chunk,
+                                    boolean isReplay,
+                                    boolean partialReplay,
+                                    boolean replayComplete,
+                                    long startOffset,
+                                    long endOffset) {
+                                synchronized (queueLock) {
+                                    if (replayComplete) {
+                                        outputQueue.addLast(new PendingOutputChunk(
+                                                sid, new byte[0], false, partialReplay, true, startOffset, endOffset));
+                                        quietGatedSessions.remove(sid);
+                                        queueLock.notifyAll();
+                                    } else {
+                                        enqueueSessionOutputBypassingQuietGateLocked(
+                                                sid, chunk, isReplay, partialReplay, startOffset, endOffset);
+                                    }
                                 }
                             }
                         });
@@ -1115,7 +1544,9 @@ public final class MtlsWebSocketServer implements AutoCloseable {
                 int activeCount = perSessionQueuedBytes.containsKey(incomingSid)
                         ? perSessionQueuedBytes.size()
                         : (perSessionQueuedBytes.size() + 1);
-                int fairQuota = Math.max(COALESCE_CHUNK_TARGET_BYTES, MAX_QUEUED_OUTPUT_BYTES / Math.max(1, activeCount));
+                int fairQuota = Math.max(
+                        COALESCE_CHUNK_TARGET_BYTES,
+                        MAX_QUEUED_OUTPUT_BYTES / Math.max(1, activeCount));
 
                 String targetVictimSid = null;
                 int maxBytes = -1;
@@ -1126,7 +1557,8 @@ public final class MtlsWebSocketServer implements AutoCloseable {
                         targetVictimSid = entry.getKey();
                     }
                 }
-                if (targetVictimSid == null && perSessionQueuedBytes.getOrDefault(incomingSid, 0) + requiredFreeBytes > fairQuota) {
+                if (targetVictimSid == null
+                        && perSessionQueuedBytes.getOrDefault(incomingSid, 0) + requiredFreeBytes > fairQuota) {
                     if (perSessionQueuedBytes.getOrDefault(incomingSid, 0) > 0) {
                         targetVictimSid = incomingSid;
                     }
@@ -1151,6 +1583,8 @@ public final class MtlsWebSocketServer implements AutoCloseable {
                             addPerSessionBytesLocked(cand.sessionId, -cand.data.length);
                             if (cand.data.length > 0) {
                                 sessionsNeedingSelfHeal.add(cand.sessionId);
+                                totalDroppedOutputBytes.addAndGet(cand.data.length);
+                                totalEvictedChunkCount.incrementAndGet();
                             }
                             removed = true;
                             break;
@@ -1166,6 +1600,8 @@ public final class MtlsWebSocketServer implements AutoCloseable {
                     addPerSessionBytesLocked(oldest.sessionId, -oldest.data.length);
                     if (oldest.data.length > 0) {
                         sessionsNeedingSelfHeal.add(oldest.sessionId);
+                        totalDroppedOutputBytes.addAndGet(oldest.data.length);
+                        totalEvictedChunkCount.incrementAndGet();
                     }
                 }
             }
@@ -1175,47 +1611,77 @@ public final class MtlsWebSocketServer implements AutoCloseable {
                 new PtySessionManager.SessionOutputListener() {
                     @Override
                     public void onOutput(String sessionId, byte[] chunk, boolean isReplay) {
-                        enqueueSessionOutput(sessionId, chunk, isReplay, false);
+                        enqueueSessionOutputWatermarked(
+                                sessionId, chunk, isReplay, false, UNWATERMARKED_OFFSET, UNWATERMARKED_OFFSET);
                     }
 
                     @Override
                     public void onOutput(
                             String sessionId, byte[] chunk, boolean isReplay, boolean partialReplay) {
-                        enqueueSessionOutput(sessionId, chunk, isReplay, partialReplay);
+                        enqueueSessionOutputWatermarked(
+                                sessionId, chunk, isReplay, partialReplay, UNWATERMARKED_OFFSET, UNWATERMARKED_OFFSET);
+                    }
+
+                    @Override
+                    public void onOutputWatermarked(
+                            String sessionId,
+                            byte[] chunk,
+                            boolean isReplay,
+                            boolean partialReplay,
+                            long startOffset,
+                            long endOffset) {
+                        enqueueSessionOutputWatermarked(
+                                sessionId, chunk, isReplay, partialReplay, startOffset, endOffset);
                     }
                 };
 
-        void enqueueReplayCompleteMarker(String sessionId) {
-            enqueueReplayCompleteMarker(sessionId, false);
-        }
-
-        void enqueueReplayCompleteMarker(String sessionId, boolean partialReplay) {
+        void enqueueReplayCompleteMarker(String sessionId, boolean partialReplay, long endOffset) {
             if (writerClosed.get() || sessionId == null) {
                 return;
             }
+            long normalizedOffset = endOffset >= 0L ? endOffset : UNWATERMARKED_OFFSET;
             synchronized (queueLock) {
                 if (writerClosed.get()) {
                     return;
                 }
-                outputQueue.addLast(new PendingOutputChunk(sessionId, new byte[0], false, partialReplay, true));
+                outputQueue.addLast(new PendingOutputChunk(
+                        sessionId, new byte[0], false, partialReplay, true, normalizedOffset, normalizedOffset));
                 queueLock.notifyAll();
             }
         }
 
         void enqueueSessionOutput(String sessionId, byte[] chunk, boolean isReplay) {
-            enqueueSessionOutput(sessionId, chunk, isReplay, false);
+            enqueueSessionOutputWatermarked(
+                    sessionId, chunk, isReplay, false, UNWATERMARKED_OFFSET, UNWATERMARKED_OFFSET);
         }
 
         void enqueueSessionOutput(String sessionId, byte[] chunk, boolean isReplay, boolean partialReplay) {
+            enqueueSessionOutputWatermarked(
+                    sessionId, chunk, isReplay, partialReplay, UNWATERMARKED_OFFSET, UNWATERMARKED_OFFSET);
+        }
+
+        void enqueueSessionOutputWatermarked(
+                String sessionId,
+                byte[] chunk,
+                boolean isReplay,
+                boolean partialReplay,
+                long startOffset,
+                long endOffset) {
             if (writerClosed.get() || chunk == null || chunk.length == 0) {
                 return;
             }
             String sid = sessionId == null ? "" : sessionId;
             byte[] slice = chunk;
+            long adjStart = startOffset;
             boolean truncatedOversizedSingleChunk = false;
             int maxSingle = MAX_QUEUED_OUTPUT_BYTES - PARSER_SELF_HEAL_SYNC.length;
             if (slice.length > maxSingle) {
-                slice = Arrays.copyOfRange(slice, slice.length - maxSingle, slice.length);
+                int dropped = slice.length - maxSingle;
+                slice = Arrays.copyOfRange(slice, dropped, slice.length);
+                if (endOffset >= 0L) {
+                    adjStart = Math.max(0L, endOffset - slice.length);
+                }
+                totalDroppedOutputBytes.addAndGet(dropped);
                 truncatedOversizedSingleChunk = true;
             }
             synchronized (queueLock) {
@@ -1225,12 +1691,18 @@ public final class MtlsWebSocketServer implements AutoCloseable {
                 if (truncatedOversizedSingleChunk) {
                     sessionsNeedingSelfHeal.add(sid);
                 }
-                enqueueSessionOutputBypassingQuietGateLocked(sid, slice, isReplay, partialReplay);
+                enqueueSessionOutputBypassingQuietGateLocked(
+                        sid, slice, isReplay, partialReplay, adjStart, endOffset);
             }
         }
 
         private void enqueueSessionOutputBypassingQuietGateLocked(
-                String sid, byte[] slice, boolean isReplay, boolean partialReplay) {
+                String sid,
+                byte[] slice,
+                boolean isReplay,
+                boolean partialReplay,
+                long startOffset,
+                long endOffset) {
             if (writerClosed.get() || slice == null || slice.length == 0) {
                 return;
             }
@@ -1242,17 +1714,24 @@ public final class MtlsWebSocketServer implements AutoCloseable {
             boolean needHeal = sessionsNeedingSelfHeal.remove(sid);
 
             PendingOutputChunk tail = outputQueue.peekLast();
+            boolean offsetsContiguous = (tail != null)
+                    && ((tail.endOffset < 0L && startOffset < 0L)
+                            || (tail.endOffset >= 0L && tail.endOffset == startOffset));
             if (!needHeal
                     && tail != null
                     && !tail.replayComplete
                     && Objects.equals(tail.sessionId, sid)
                     && tail.isReplay == isReplay
                     && tail.partialReplay == partialReplay
+                    && offsetsContiguous
                     && tail.data.length + slice.length <= COALESCE_CHUNK_TARGET_BYTES
                     && queuedOutputBytes + slice.length <= MAX_QUEUED_OUTPUT_BYTES) {
                 byte[] merged = Arrays.copyOf(tail.data, tail.data.length + slice.length);
                 System.arraycopy(slice, 0, merged, tail.data.length, slice.length);
                 tail.data = merged;
+                if (endOffset >= 0L) {
+                    tail.endOffset = endOffset;
+                }
                 queuedOutputBytes += slice.length;
                 addPerSessionBytesLocked(sid, slice.length);
                 queueLock.notifyAll();
@@ -1267,22 +1746,34 @@ public final class MtlsWebSocketServer implements AutoCloseable {
             } else {
                 toStore = Arrays.copyOf(slice, slice.length);
             }
-            outputQueue.addLast(new PendingOutputChunk(sid, toStore, isReplay, partialReplay, false));
+            outputQueue.addLast(new PendingOutputChunk(
+                    sid, toStore, isReplay, partialReplay, false, startOffset, endOffset));
             queuedOutputBytes += toStore.length;
             addPerSessionBytesLocked(sid, toStore.length);
             queueLock.notifyAll();
         }
 
         void enqueueFrame(WsEnvelope frame) {
+            enqueueCausalSessionControlFrame(frame, null, 0L);
+        }
+
+        void enqueueCausalSessionControlFrame(
+                WsEnvelope frame,
+                String requiredSessionId,
+                long requiredOutputWatermark) {
             if (writerClosed.get() || frame == null) {
                 return;
             }
             if (WsEnvelope.TYPE_SESSION_OUTPUT.equals(frame.type())) {
-                enqueueSessionOutput(
+                long sOff = frame.startOffset() != null ? frame.startOffset() : UNWATERMARKED_OFFSET;
+                long eOff = frame.endOffset() != null ? frame.endOffset() : UNWATERMARKED_OFFSET;
+                enqueueSessionOutputWatermarked(
                         frame.sessionId(),
                         frame.decodeDataBytes(),
                         Boolean.TRUE.equals(frame.isReplay()),
-                        frame.isPartialReplay());
+                        frame.isPartialReplay(),
+                        sOff,
+                        eOff);
                 return;
             }
             synchronized (queueLock) {
@@ -1304,13 +1795,31 @@ public final class MtlsWebSocketServer implements AutoCloseable {
                     lastQuietDeliveredStateSignature.clear();
                     lastQuietDeliveredStateSignature.putAll(nextSig);
                 }
+
+                String effReqSid = requiredSessionId;
+                long effReqWm = requiredOutputWatermark;
+                // Keep post-exit unrequested SESSION_LIST ordered behind all queued SESSION_EXITED barriers
+                if (effReqSid == null
+                        && WsEnvelope.TYPE_SESSION_LIST.equals(frame.type())
+                        && frame.requestId() == null
+                        && !controlQueue.isEmpty()) {
+                    for (PendingControlFrame pending : controlQueue) {
+                        if (pending.requiredSessionId() != null
+                                && WsEnvelope.TYPE_SESSION_EXITED.equals(pending.envelope().type())) {
+                            effReqSid = CAUSAL_BARRIER_ALL_PRECEDING;
+                            effReqWm = 0L;
+                            break;
+                        }
+                    }
+                }
+
                 if (controlQueue.size() >= MAX_CONTROL_QUEUE_FRAMES) {
-                    // Drop redundant intermediate SESSION_LIST broadcasts before ever dropping fatal control
-                    Iterator<WsEnvelope> it = controlQueue.iterator();
+                    Iterator<PendingControlFrame> it = controlQueue.iterator();
                     boolean freed = false;
                     while (it.hasNext()) {
-                        WsEnvelope c = it.next();
-                        if (WsEnvelope.TYPE_SESSION_LIST.equals(c.type()) && c.requestId() == null) {
+                        PendingControlFrame c = it.next();
+                        if (WsEnvelope.TYPE_SESSION_LIST.equals(c.envelope().type())
+                                && c.envelope().requestId() == null) {
                             it.remove();
                             freed = true;
                             break;
@@ -1320,9 +1829,92 @@ public final class MtlsWebSocketServer implements AutoCloseable {
                         controlQueue.pollFirst();
                     }
                 }
-                controlQueue.addLast(frame);
+                controlQueue.addLast(new PendingControlFrame(frame, effReqSid, effReqWm));
                 queueLock.notifyAll();
             }
+        }
+
+        private boolean hasBlockingOutputForWatermarkLocked(String sid, long watermark) {
+            if (sid == null || sid.isEmpty() || outputQueue.isEmpty() || this.quietWatchMode) {
+                return false;
+            }
+            for (PendingOutputChunk chunk : outputQueue) {
+                if (!Objects.equals(chunk.sessionId, sid)) {
+                    continue;
+                }
+                if (chunk.endOffset < 0L
+                        || watermark <= 0L
+                        || chunk.startOffset <= watermark
+                        || chunk.endOffset <= watermark) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private boolean hasReadyControlFrameLocked() {
+            if (controlQueue.isEmpty()) {
+                return false;
+            }
+            Set<String> blockedSessions = null;
+            for (PendingControlFrame ctrl : controlQueue) {
+                String reqSid = ctrl.requiredSessionId();
+                if (reqSid == null) {
+                    return true;
+                }
+                if (CAUSAL_BARRIER_ALL_PRECEDING.equals(reqSid)) {
+                    if (blockedSessions == null || blockedSessions.isEmpty()) {
+                        return true;
+                    }
+                    continue;
+                }
+                if (blockedSessions != null && blockedSessions.contains(reqSid)) {
+                    continue;
+                }
+                if (!hasBlockingOutputForWatermarkLocked(reqSid, ctrl.requiredOutputWatermark())) {
+                    return true;
+                }
+                if (blockedSessions == null) {
+                    blockedSessions = new HashSet<>(4);
+                }
+                blockedSessions.add(reqSid);
+            }
+            return false;
+        }
+
+        private WsEnvelope pollNextReadyControlFrameLocked() {
+            if (controlQueue.isEmpty()) {
+                return null;
+            }
+            Set<String> blockedSessions = null;
+            Iterator<PendingControlFrame> it = controlQueue.iterator();
+            while (it.hasNext()) {
+                PendingControlFrame ctrl = it.next();
+                String reqSid = ctrl.requiredSessionId();
+                if (reqSid == null) {
+                    it.remove();
+                    return ctrl.envelope();
+                }
+                if (CAUSAL_BARRIER_ALL_PRECEDING.equals(reqSid)) {
+                    if (blockedSessions == null || blockedSessions.isEmpty()) {
+                        it.remove();
+                        return ctrl.envelope();
+                    }
+                    continue;
+                }
+                if (blockedSessions != null && blockedSessions.contains(reqSid)) {
+                    continue;
+                }
+                if (!hasBlockingOutputForWatermarkLocked(reqSid, ctrl.requiredOutputWatermark())) {
+                    it.remove();
+                    return ctrl.envelope();
+                }
+                if (blockedSessions == null) {
+                    blockedSessions = new HashSet<>(4);
+                }
+                blockedSessions.add(reqSid);
+            }
+            return null;
         }
 
         private void writerLoop() {
@@ -1331,23 +1923,38 @@ public final class MtlsWebSocketServer implements AutoCloseable {
                     WsEnvelope nextFrame = null;
                     synchronized (queueLock) {
                         while (!writerClosed.get()
-                                && controlQueue.isEmpty()
+                                && !hasReadyControlFrameLocked()
                                 && (outputQueue.isEmpty() || pauseOutputDrainForTesting)) {
                             queueLock.wait();
                         }
                         if (writerClosed.get()) {
                             return;
                         }
-                        if (!controlQueue.isEmpty()) {
-                            nextFrame = controlQueue.pollFirst();
-                        } else if (!outputQueue.isEmpty() && !pauseOutputDrainForTesting) {
+                        nextFrame = pollNextReadyControlFrameLocked();
+                        if (nextFrame == null && !outputQueue.isEmpty() && !pauseOutputDrainForTesting) {
                             PendingOutputChunk chunk = outputQueue.pollFirst();
                             queuedOutputBytes = Math.max(0, queuedOutputBytes - chunk.data.length);
                             addPerSessionBytesLocked(chunk.sessionId, -chunk.data.length);
-                            nextFrame = chunk.replayComplete
-                                    ? WsEnvelope.sessionReplayComplete(chunk.sessionId, chunk.partialReplay)
-                                    : WsEnvelope.sessionOutput(
-                                            chunk.sessionId, chunk.data, chunk.isReplay, chunk.partialReplay);
+                            if (chunk.replayComplete) {
+                                nextFrame = (chunk.endOffset >= 0L)
+                                        ? WsEnvelope.sessionReplayCompleteWatermarked(
+                                                chunk.sessionId, chunk.partialReplay, chunk.endOffset)
+                                        : WsEnvelope.sessionReplayComplete(chunk.sessionId, chunk.partialReplay);
+                            } else {
+                                nextFrame = (chunk.endOffset >= 0L)
+                                        ? WsEnvelope.sessionOutputWatermarked(
+                                                chunk.sessionId,
+                                                chunk.data,
+                                                chunk.isReplay,
+                                                chunk.partialReplay,
+                                                chunk.startOffset,
+                                                chunk.endOffset)
+                                        : WsEnvelope.sessionOutput(
+                                                chunk.sessionId,
+                                                chunk.data,
+                                                chunk.isReplay,
+                                                chunk.partialReplay);
+                            }
                         }
                     }
                     if (nextFrame != null) {
@@ -1380,21 +1987,38 @@ public final class MtlsWebSocketServer implements AutoCloseable {
                         int cols = (frame.cols() != null) ? frame.cols() : 80;
                         int rows = (frame.rows() != null) ? frame.rows() : 24;
                         Boolean effectiveHeaded = (frame.headed() != null) ? frame.headed() : Boolean.TRUE;
-                        // Note: startSession invokes newSessionAutoAttachHook synchronously, which already
-                        // calls subscribeWithReplay for every authenticated client (including this connection).
-                        SessionSummary started = ptyManager.startSession(
-                                frame.title(), frame.cwd(), cols, rows, frame.shell(),
-                                frame.backend(), effectiveHeaded);
+                        SessionSummary started;
+                        suppressListBroadcastForCaller.set(this);
+                        try {
+                            started = ptyManager.startSession(
+                                    frame.title(),
+                                    frame.cwd(),
+                                    cols,
+                                    rows,
+                                    frame.shell(),
+                                    frame.backend(),
+                                    effectiveHeaded);
+                        } finally {
+                            suppressListBroadcastForCaller.remove();
+                        }
                         enqueueFrame(WsEnvelope.sessionList(
                                 frame.requestId(), ptyManager.listSessions(), started.sessionId()));
                     }
-                    case WsEnvelope.TYPE_SESSION_ATTACH -> {
-                        if (frame.sessionId() == null || !ptyManager.replayScrollbackOnly(
-                                frame.sessionId(), this.outputListener)) {
+                    case WsEnvelope.TYPE_SESSION_ATTACH -> handleSessionAttach(frame);
+                    case WsEnvelope.TYPE_SESSION_RENAME -> {
+                        String targetSid = frame.sessionId();
+                        boolean renamed;
+                        suppressListBroadcastForCaller.set(this);
+                        try {
+                            renamed = ptyManager.renameSession(targetSid, frame.title());
+                        } finally {
+                            suppressListBroadcastForCaller.remove();
+                        }
+                        if (!renamed) {
                             enqueueFrame(WsEnvelope.error(
-                                    frame.requestId(), "NOT_FOUND", "Unknown session: " + frame.sessionId()));
+                                    frame.requestId(), "NOT_FOUND", "Unknown session: " + targetSid));
                         } else {
-                            enqueueReplayCompleteMarker(frame.sessionId(), false);
+                            enqueueFrame(WsEnvelope.sessionList(frame.requestId(), ptyManager.listSessions()));
                         }
                     }
                     case WsEnvelope.TYPE_SESSION_DETACH -> {
@@ -1419,7 +2043,13 @@ public final class MtlsWebSocketServer implements AutoCloseable {
                             ptyManager.sendSignal(frame.sessionId(), frame.signal());
                     case WsEnvelope.TYPE_SESSION_STOP -> {
                         boolean force = Boolean.TRUE.equals(frame.force());
-                        boolean stopped = ptyManager.stopSession(frame.sessionId(), force);
+                        boolean stopped;
+                        suppressListBroadcastForCaller.set(this);
+                        try {
+                            stopped = ptyManager.stopSession(frame.sessionId(), force);
+                        } finally {
+                            suppressListBroadcastForCaller.remove();
+                        }
                         if (!stopped) {
                             enqueueFrame(WsEnvelope.error(
                                     frame.requestId(), "NOT_FOUND", "Unknown session: " + frame.sessionId()));
@@ -1428,7 +2058,13 @@ public final class MtlsWebSocketServer implements AutoCloseable {
                         }
                     }
                     case WsEnvelope.TYPE_WATCH_MODE_SET -> handleWatchModeSet(frame);
-                    case WsEnvelope.TYPE_PING -> enqueueFrame(WsEnvelope.pong(frame.requestId()));
+                    case WsEnvelope.TYPE_SERVER_HEALTH_REQUEST -> enqueueFrame(
+                            WsEnvelope.serverHealth(
+                                    frame.requestId(),
+                                    System.currentTimeMillis(),
+                                    buildServerHealthSnapshot(this)));
+                    case WsEnvelope.TYPE_PING -> enqueueFrame(
+                            WsEnvelope.pongWithServerTime(frame.requestId(), System.currentTimeMillis()));
                     case WsEnvelope.TYPE_PONG -> {
                         // Heartbeat acknowledged.
                     }
@@ -1437,11 +2073,79 @@ public final class MtlsWebSocketServer implements AutoCloseable {
                 }
             } catch (NoSuchElementException e) {
                 enqueueFrame(WsEnvelope.error(frame.requestId(), "NOT_FOUND", e.getMessage()));
+            } catch (IllegalStateException e) {
+                enqueueFrame(WsEnvelope.error(frame.requestId(), "MAX_SESSIONS_REACHED", e.getMessage()));
             } catch (IllegalArgumentException e) {
                 enqueueFrame(WsEnvelope.error(frame.requestId(), "BAD_REQUEST", e.getMessage()));
             } catch (IOException e) {
                 enqueueFrame(WsEnvelope.error(frame.requestId(), "IO_ERROR", e.getMessage()));
             }
+        }
+
+        private void handleSessionAttach(WsEnvelope frame) {
+            String sid = frame.sessionId();
+            if (sid == null || sid.isBlank()) {
+                enqueueFrame(WsEnvelope.error(frame.requestId(), "NOT_FOUND", "Unknown session: " + sid));
+                return;
+            }
+            Map<String, Long> wms = frame.resumeWatermarks();
+            Long requestedWatermark = (wms != null) ? wms.get(sid) : null;
+            if (requestedWatermark == null) {
+                requestedWatermark = frame.resumeWatermark();
+            }
+            int maxBytes = (requestedWatermark != null)
+                    ? ptyManager.initialTailReplayBytes()
+                    : PtySessionManager.SCROLLBACK_BUFFER_BYTES;
+
+            PtySessionManager.SubscribeReplayOutcome outcome = ptyManager.replayScrollbackOnlyOutcome(
+                    sid, requestedWatermark, maxBytes, this.outputListener);
+            if (outcome.subscribed()) {
+                enqueueReplayCompleteMarker(sid, outcome.truncated(), outcome.endOffset());
+                return;
+            }
+
+            if (requestedWatermark != null && requestedWatermark >= 0L) {
+                Optional<PtySessionManager.ExitedScrollbackSnapshot> exitedOpt =
+                        ptyManager.catchUpOfflineExitedSession(
+                                sid,
+                                requestedWatermark,
+                                ptyManager.initialTailReplayBytes(),
+                                new PtySessionManager.QuietResumeConsumer() {
+                                    @Override
+                                    public void onCatchup(
+                                            byte[] chunk,
+                                            boolean isReplay,
+                                            boolean partialReplay,
+                                            boolean replayComplete) {
+                                        onCatchupWatermarked(chunk, isReplay, partialReplay, replayComplete, UNWATERMARKED_OFFSET, UNWATERMARKED_OFFSET);
+                                    }
+
+                                    @Override
+                                    public void onCatchupWatermarked(
+                                            byte[] chunk,
+                                            boolean isReplay,
+                                            boolean partialReplay,
+                                            boolean replayComplete,
+                                            long startOffset,
+                                            long endOffset) {
+                                        if (replayComplete) {
+                                            enqueueReplayCompleteMarker(sid, partialReplay, endOffset);
+                                        } else {
+                                            enqueueSessionOutputWatermarked(
+                                                    sid, chunk, isReplay, partialReplay, startOffset, endOffset);
+                                        }
+                                    }
+                                });
+                if (exitedOpt.isPresent()) {
+                    PtySessionManager.ExitedScrollbackSnapshot exited = exitedOpt.get();
+                    enqueueCausalSessionControlFrame(
+                            WsEnvelope.sessionExited(sid, exited.exitCode()),
+                            sid,
+                            exited.totalBytesWritten());
+                    return;
+                }
+            }
+            enqueueFrame(WsEnvelope.error(frame.requestId(), "NOT_FOUND", "Unknown session: " + sid));
         }
 
         WsEnvelope readNextDataWsEnvelope(long optionalDeadlineNanos) throws IOException {
@@ -1459,7 +2163,7 @@ public final class MtlsWebSocketServer implements AutoCloseable {
                 switch (raw.opcode) {
                     case WS_OP_PING -> writeRawServerFrame(WS_OP_PONG, raw.payload);
                     case WS_OP_PONG -> {
-                        // Ignore unsolicited pong per RFC 6455 §5.5.3.
+                        // Proactive server PING acknowledged; timestamp already updated in readSingleRfc6455Frame.
                     }
                     case WS_OP_CLOSE -> {
                         int echoCode = WS_CLOSE_NORMAL;
@@ -1512,7 +2216,7 @@ public final class MtlsWebSocketServer implements AutoCloseable {
                     json = ch.openUtf8Frame(json);
                 }
                 return WsEnvelopeCodec.decode(json);
-            } catch (java.security.GeneralSecurityException e) {
+            } catch (GeneralSecurityException e) {
                 throw new WebSocketProtocolException(
                         WS_CLOSE_POLICY_VIOLATION, "E2EE decryption/authentication failed: " + e.getMessage());
             } catch (RuntimeException | StackOverflowError e) {
@@ -1576,6 +2280,8 @@ public final class MtlsWebSocketServer implements AutoCloseable {
             for (int i = 0; i < payload.length; i++) {
                 payload[i] ^= maskKey[i & 0x03];
             }
+            this.lastInboundFrameAtNanos = System.nanoTime();
+            this.awaitingPongDeadlineNanos = 0L;
             return new RawWsFrame(fin, opcode, payload);
         }
 
@@ -1611,7 +2317,7 @@ public final class MtlsWebSocketServer implements AutoCloseable {
                 if (ch != null) {
                     try {
                         encoded = ch.sealUtf8Frame(encoded);
-                    } catch (java.security.GeneralSecurityException e) {
+                    } catch (GeneralSecurityException e) {
                         throw new IOException("E2EE frame encryption failed", e);
                     }
                 }
@@ -1644,7 +2350,7 @@ public final class MtlsWebSocketServer implements AutoCloseable {
             try {
                 socket.setSoTimeout(500);
                 writeFrameDirect(WsEnvelope.authError(
-                        null, "AUTH_TIMEOUT", "5-second AUTH_HELLO deadline exceeded"));
+                        null, "AUTH_TIMEOUT", "AUTH_HELLO deadline exceeded"));
                 sendCloseDirect(WS_CLOSE_POLICY_VIOLATION, "AUTH_HELLO deadline exceeded");
             } catch (IOException ignored) {
             }

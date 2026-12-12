@@ -1,8 +1,12 @@
 package io.shafthq.rogterm.android;
 
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.util.Base64;
 import io.shafthq.rogterm.core.LockHashEngine;
@@ -16,7 +20,10 @@ import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import javax.net.ssl.HttpsURLConnection;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -27,11 +34,13 @@ import org.json.JSONObject;
  */
 public final class GooglePkceAuthManager {
 
-    private static final String GOOGLE_AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth";
+    private static final String GOOGLE_AUTH_ENDPOINT =
+            "https://accounts.google.com/o/oauth2/v2/auth";
     private static final String GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
     private static final String OAUTH_SCOPE = "openid email profile";
 
-    private static final String EXTRA_CUSTOM_TABS_SESSION = "android.support.customtabs.extra.SESSION";
+    private static final String EXTRA_CUSTOM_TABS_SESSION =
+            "android.support.customtabs.extra.SESSION";
     private static final String EXTRA_CUSTOM_TABS_TOOLBAR_COLOR =
             "android.support.customtabs.extra.TOOLBAR_COLOR";
 
@@ -43,6 +52,39 @@ public final class GooglePkceAuthManager {
     private static final long PKCE_FLOW_TTL_MS = 10L * 60L * 1000L;
     private static final long REFRESH_SKEW_SECONDS = 90L;
     private static final int HTTP_TIMEOUT_MS = 15_000;
+
+    // RETRO-CARBON-13: Process-scoped single-flight executor so Activity recreation never aborts PKCE exchange.
+    private static final ExecutorService PKCE_EXCHANGE_EXECUTOR =
+            Executors.newSingleThreadExecutor(
+                    r -> {
+                        Thread t = new Thread(r, "rogterm-pkce-exchange");
+                        t.setDaemon(true);
+                        return t;
+                    });
+    private static final Object EXCHANGE_LOCK = new Object();
+
+    public interface RedirectExchangeCallback {
+        void onComplete(AuthSession session, String errorMessage);
+    }
+
+    public static final class OAuthPermanentException extends IOException {
+        private final int httpStatus;
+        private final String oauthErrorCode;
+
+        public OAuthPermanentException(int httpStatus, String oauthErrorCode, String message) {
+            super(message);
+            this.httpStatus = httpStatus;
+            this.oauthErrorCode = oauthErrorCode == null ? "" : oauthErrorCode;
+        }
+
+        public int httpStatus() {
+            return httpStatus;
+        }
+
+        public String oauthErrorCode() {
+            return oauthErrorCode;
+        }
+    }
 
     public static final class AuthSession {
         private final String idToken;
@@ -103,28 +145,9 @@ public final class GooglePkceAuthManager {
             return nowSec + REFRESH_SKEW_SECONDS >= expEpochSeconds;
         }
 
-        JSONObject toJson() throws JSONException {
-            JSONObject obj = new JSONObject();
-            obj.put("id_token", idToken);
-            obj.put("access_token", accessToken);
-            obj.put("refresh_token", refreshToken);
-            obj.put("sub", subject);
-            obj.put("email", email);
-            obj.put("name", displayName);
-            obj.put("exp", expEpochSeconds);
-            return obj;
-        }
-
-        static AuthSession fromJson(String raw) throws JSONException {
-            JSONObject obj = new JSONObject(raw);
-            return new AuthSession(
-                    obj.getString("id_token"),
-                    obj.optString("access_token", ""),
-                    obj.optString("refresh_token", ""),
-                    obj.getString("sub"),
-                    obj.getString("email"),
-                    obj.optString("name", ""),
-                    obj.getLong("exp"));
+        public boolean isStrictlyExpired() {
+            long nowSec = System.currentTimeMillis() / 1000L;
+            return nowSec >= expEpochSeconds;
         }
     }
 
@@ -158,10 +181,62 @@ public final class GooglePkceAuthManager {
     private final AndroidLockConfig config;
     private final PhoneDeviceGuard deviceGuard;
     private final SecureRandom secureRandom = new SecureRandom();
+    private volatile String lastCompletedCallbackCode = null;
 
     public GooglePkceAuthManager(AndroidLockConfig config, PhoneDeviceGuard deviceGuard) {
         this.config = config;
         this.deviceGuard = deviceGuard;
+    }
+
+    static boolean isDefinitiveOAuthRejection(int httpStatus, String errorCode) {
+        if (httpStatus == 408 || httpStatus == 429 || httpStatus >= 500 || httpStatus < 400) {
+            return false;
+        }
+        if (errorCode == null || errorCode.isEmpty()) {
+            return httpStatus == 400 || httpStatus == 401 || httpStatus == 403;
+        }
+        String norm = errorCode.trim().toLowerCase(Locale.ROOT);
+        return "invalid_grant".equals(norm)
+                || "invalid_client".equals(norm)
+                || "unauthorized_client".equals(norm)
+                || "invalid_request".equals(norm)
+                || "unsupported_grant_type".equals(norm);
+    }
+
+    public void executeRedirectExchangeAsync(
+            final Uri redirectUri, final RedirectExchangeCallback callback) {
+        PKCE_EXCHANGE_EXECUTOR.execute(
+                () -> {
+                    try {
+                        PhoneDeviceGuard.IntegrityStatus integrity =
+                                deviceGuard.verifyDeviceIntegrity();
+                        if (!integrity.allowed()) {
+                            if (callback != null) {
+                                callback.onComplete(null, integrity.failureReason());
+                            }
+                            return;
+                        }
+                        AuthSession session = completeAuthorizationFromRedirect(redirectUri);
+                        if (callback != null) {
+                            callback.onComplete(session, null);
+                        }
+                    } catch (IOException e) {
+                        String msg =
+                                e.getMessage() != null
+                                        ? e.getMessage()
+                                        : "Google PKCE token exchange failed";
+                        if (callback != null) {
+                            callback.onComplete(null, msg);
+                        }
+                    } catch (Throwable unexpected) {
+                        if (callback != null) {
+                            callback.onComplete(
+                                    null,
+                                    "OAuth verification interrupted: "
+                                            + unexpected.getClass().getSimpleName());
+                        }
+                    }
+                });
     }
 
     /**
@@ -187,10 +262,13 @@ public final class GooglePkceAuthManager {
         secureRandom.nextBytes(stateBytes);
         String state = base64UrlNoPad(stateBytes);
 
-        deviceGuard.putEncryptedString(KEY_PKCE_VERIFIER, codeVerifier);
-        deviceGuard.putEncryptedString(KEY_PKCE_STATE, state);
-        deviceGuard.putEncryptedString(
-                KEY_PKCE_CREATED_MS, Long.toString(System.currentTimeMillis()));
+        synchronized (EXCHANGE_LOCK) {
+            lastCompletedCallbackCode = null;
+            deviceGuard.putEncryptedString(KEY_PKCE_VERIFIER, codeVerifier);
+            deviceGuard.putEncryptedString(KEY_PKCE_STATE, state);
+            deviceGuard.putEncryptedString(
+                    KEY_PKCE_CREATED_MS, Long.toString(System.currentTimeMillis()));
+        }
 
         Uri authUri =
                 Uri.parse(GOOGLE_AUTH_ENDPOINT)
@@ -209,87 +287,200 @@ public final class GooglePkceAuthManager {
         customTabExtras.putBinder(EXTRA_CUSTOM_TABS_SESSION, null);
         customTabExtras.putInt(EXTRA_CUSTOM_TABS_TOOLBAR_COLOR, 0xFF10141C);
         intent.putExtras(customTabExtras);
+        ComponentName resolvedBrowser = resolveBrowserComponent(activityContext, authUri);
+        if (resolvedBrowser != null) {
+            intent.setPackage(resolvedBrowser.getPackageName());
+            intent.setComponent(resolvedBrowser);
+        }
         if (activityContext == null) {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         }
         return intent;
     }
 
+    static ComponentName resolveBrowserComponent(Context context, Uri authUri) {
+        if (context == null || authUri == null) {
+            return null;
+        }
+        PackageManager pm = context.getPackageManager();
+        if (pm == null) {
+            return null;
+        }
+        Intent probe = new Intent(Intent.ACTION_VIEW, authUri);
+        probe.addCategory(Intent.CATEGORY_BROWSABLE);
+        List<ResolveInfo> candidates = queryBrowserActivities(pm, probe);
+        for (ResolveInfo info : candidates) {
+            if (info == null || info.activityInfo == null || !info.activityInfo.exported) {
+                continue;
+            }
+            String pkg = info.activityInfo.packageName;
+            if (pkg == null || pkg.isEmpty() || pkg.equals(context.getPackageName())) {
+                continue;
+            }
+            Intent customTabService =
+                    new Intent("android.support.customtabs.action.CustomTabsService").setPackage(pkg);
+            if (resolveServiceCompat(pm, customTabService) != null) {
+                return new ComponentName(pkg, info.activityInfo.name);
+            }
+        }
+        ResolveInfo def = resolveActivityCompat(pm, probe);
+        if (def != null
+                && def.activityInfo != null
+                && def.activityInfo.exported
+                && def.activityInfo.packageName != null
+                && !def.activityInfo.packageName.equals(context.getPackageName())) {
+            return new ComponentName(def.activityInfo.packageName, def.activityInfo.name);
+        }
+        for (ResolveInfo info : candidates) {
+            if (info != null
+                    && info.activityInfo != null
+                    && info.activityInfo.exported
+                    && info.activityInfo.packageName != null
+                    && !info.activityInfo.packageName.equals(context.getPackageName())) {
+                return new ComponentName(info.activityInfo.packageName, info.activityInfo.name);
+            }
+        }
+        return null;
+    }
+
+    @SuppressWarnings("deprecation")
+    private static List<ResolveInfo> queryBrowserActivities(PackageManager pm, Intent intent) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return pm.queryIntentActivities(
+                    intent,
+                    PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY));
+        }
+        return pm.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY);
+    }
+
+    @SuppressWarnings("deprecation")
+    private static ResolveInfo resolveActivityCompat(PackageManager pm, Intent intent) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return pm.resolveActivity(
+                    intent,
+                    PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY));
+        }
+        return pm.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY);
+    }
+
+    @SuppressWarnings("deprecation")
+    private static ResolveInfo resolveServiceCompat(PackageManager pm, Intent intent) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return pm.resolveService(intent, PackageManager.ResolveInfoFlags.of(0L));
+        }
+        return pm.resolveService(intent, 0);
+    }
+
     /**
      * Validates OAuth redirect CSRF state, exchanges authorization code + PKCE verifier over HTTPS,
      * verifies OIDC ID token claims and constant-time ALLOWED_GOOGLE_EMAIL_HASH, and stores session.
+     * Preserves PKCE state across transient IO failures while clearing it on HTTP completion or 4xx.
      */
     public AuthSession completeAuthorizationFromRedirect(Uri redirectUri) throws IOException {
+        final String oauthClientId = config.googleOauthClientId();
+        final String redirectUriValue = config.redirectUri();
         if (redirectUri == null) {
             throw new IOException("Missing OAuth redirect URI");
         }
-        String oauthError = redirectUri.getQueryParameter("error");
-        if (oauthError != null && !oauthError.isEmpty()) {
+        synchronized (EXCHANGE_LOCK) {
+            String oauthError = redirectUri.getQueryParameter("error");
+            if (oauthError != null && !oauthError.isEmpty()) {
+                clearPendingPkceState();
+                throw new OAuthPermanentException(
+                        400, oauthError, "Google OAuth rejected sign-in: " + oauthError);
+            }
+
+            String returnedState = redirectUri.getQueryParameter("state");
+            String authCode = redirectUri.getQueryParameter("code");
+            if (authCode != null
+                    && !authCode.trim().isEmpty()
+                    && authCode.trim().equals(lastCompletedCallbackCode)) {
+                AuthSession existing = loadSavedSession();
+                if (existing != null) {
+                    return existing;
+                }
+            }
+
+            String expectedState = deviceGuard.getEncryptedString(KEY_PKCE_STATE);
+            String codeVerifier = deviceGuard.getEncryptedString(KEY_PKCE_VERIFIER);
+            String createdMsRaw = deviceGuard.getEncryptedString(KEY_PKCE_CREATED_MS);
+
+            if (returnedState == null
+                    || expectedState == null
+                    || codeVerifier == null
+                    || authCode == null
+                    || authCode.trim().isEmpty()) {
+                throw new IOException("Invalid or replayed OAuth callback state");
+            }
+
+            boolean stateMatches =
+                    MessageDigest.isEqual(
+                            returnedState.getBytes(StandardCharsets.UTF_8),
+                            expectedState.getBytes(StandardCharsets.UTF_8));
+            if (!stateMatches) {
+                clearPendingPkceState();
+                throw new OAuthPermanentException(
+                        400, "csrf_mismatch", "CSRF state verification failed on OAuth callback");
+            }
+
+            long createdMs = parseLongSafe(createdMsRaw, 0L);
+            if (createdMs <= 0L || System.currentTimeMillis() - createdMs > PKCE_FLOW_TTL_MS) {
+                clearPendingPkceState();
+                throw new OAuthPermanentException(
+                        400,
+                        "pkce_expired",
+                        "OAuth PKCE authorization session expired; please retry");
+            }
+
+            String requestBody =
+                    "client_id="
+                            + urlEncode(oauthClientId)
+                            + "&code="
+                            + urlEncode(authCode)
+                            + "&code_verifier="
+                            + urlEncode(codeVerifier)
+                            + "&grant_type=authorization_code"
+                            + "&redirect_uri="
+                            + urlEncode(redirectUriValue);
+
+            final JSONObject tokenJson;
+            try {
+                tokenJson = postTokenRequest(requestBody);
+            } catch (OAuthPermanentException permanentEx) {
+                clearPendingPkceState();
+                throw permanentEx;
+            }
+            // HTTP 2xx received: consume single-use PKCE verifier/state now.
             clearPendingPkceState();
-            throw new IOException("Google OAuth rejected sign-in: " + oauthError);
+            AuthSession session = parseAndVerifyTokenResponse(tokenJson, null);
+            saveSession(session);
+            lastCompletedCallbackCode = authCode.trim();
+            return session;
         }
-
-        String returnedState = redirectUri.getQueryParameter("state");
-        String authCode = redirectUri.getQueryParameter("code");
-        String expectedState = deviceGuard.getEncryptedString(KEY_PKCE_STATE);
-        String codeVerifier = deviceGuard.getEncryptedString(KEY_PKCE_VERIFIER);
-        String createdMsRaw = deviceGuard.getEncryptedString(KEY_PKCE_CREATED_MS);
-
-        // Single-use CSRF nonce: always clear pending PKCE state immediately upon callback.
-        clearPendingPkceState();
-
-        if (returnedState == null
-                || expectedState == null
-                || codeVerifier == null
-                || authCode == null
-                || authCode.trim().isEmpty()) {
-            throw new IOException("Invalid or replayed OAuth callback state");
-        }
-
-        boolean stateMatches =
-                MessageDigest.isEqual(
-                        returnedState.getBytes(StandardCharsets.UTF_8),
-                        expectedState.getBytes(StandardCharsets.UTF_8));
-        if (!stateMatches) {
-            throw new IOException("CSRF state verification failed on OAuth callback");
-        }
-
-        long createdMs = parseLongSafe(createdMsRaw, 0L);
-        if (createdMs <= 0L || System.currentTimeMillis() - createdMs > PKCE_FLOW_TTL_MS) {
-            throw new IOException("OAuth PKCE authorization session expired; please retry");
-        }
-
-        String requestBody =
-                "client_id="
-                        + urlEncode(config.googleOauthClientId())
-                        + "&code="
-                        + urlEncode(authCode)
-                        + "&code_verifier="
-                        + urlEncode(codeVerifier)
-                        + "&grant_type=authorization_code"
-                        + "&redirect_uri="
-                        + urlEncode(config.redirectUri());
-
-        JSONObject tokenJson = postTokenRequest(requestBody);
-        AuthSession session = parseAndVerifyTokenResponse(tokenJson, null);
-        saveSession(session);
-        return session;
     }
 
     /**
      * Loads the persisted Keystore-encrypted session, automatically performing a silent refresh
-     * via refresh_token when the OIDC ID token approaches expiration.
+     * via refresh_token when the OIDC ID token approaches expiration. Distinguishes transient
+     * network drops from permanent {@code invalid_grant} revocations.
      */
     public synchronized AuthSession ensureFreshSession() throws IOException {
         AuthSession current = loadSavedSession();
         if (current == null) {
-            throw new IOException("Not signed in with Google");
+            throw new OAuthPermanentException(401, "not_signed_in", "Not signed in with Google");
         }
         if (!current.isExpiringSoon()) {
             return current;
         }
         if (current.refreshToken().isEmpty()) {
-            throw new IOException("Google OIDC token expired; interactive PKCE sign-in required");
+            if (!current.isStrictlyExpired()) {
+                return current;
+            }
+            signOut();
+            throw new OAuthPermanentException(
+                    401,
+                    "missing_refresh_token",
+                    "Google OIDC token expired; interactive PKCE sign-in required");
         }
         String refreshBody =
                 "client_id="
@@ -297,16 +488,29 @@ public final class GooglePkceAuthManager {
                         + "&grant_type=refresh_token"
                         + "&refresh_token="
                         + urlEncode(current.refreshToken());
-        JSONObject tokenJson = postTokenRequest(refreshBody);
-        AuthSession refreshed = parseAndVerifyTokenResponse(tokenJson, current.refreshToken());
-        saveSession(refreshed);
-        return refreshed;
+        try {
+            JSONObject tokenJson = postTokenRequest(refreshBody);
+            AuthSession refreshed = parseAndVerifyTokenResponse(tokenJson, current.refreshToken());
+            saveSession(refreshed);
+            return refreshed;
+        } catch (OAuthPermanentException permanentGrantFailure) {
+            signOut();
+            throw permanentGrantFailure;
+        } catch (IOException transientNetworkError) {
+            // Preserve Keystore session across transient Wi-Fi <-> cellular drops; use token if not yet expired.
+            if (!current.isStrictlyExpired()) {
+                return current;
+            }
+            throw transientNetworkError;
+        }
     }
 
     public AuthSession loadSavedSession() {
         final String raw;
+        final String profileRaw;
         try {
             raw = deviceGuard.getEncryptedString(KEY_AUTH_SESSION_JSON);
+            profileRaw = deviceGuard.loadAuthDisplayProfileJson();
         } catch (RuntimeException transientKeystoreEx) {
             return null;
         }
@@ -314,13 +518,39 @@ public final class GooglePkceAuthManager {
             return null;
         }
         try {
-            AuthSession session = AuthSession.fromJson(raw);
-            if (!verifyAllowedAccountLock(session.subject(), session.email())) {
+            JSONObject obj = new JSONObject(raw);
+            String idToken = obj.getString("id_token");
+            String accessToken = obj.optString("access_token", "");
+            String refreshToken = obj.optString("refresh_token", "");
+            String sub;
+            String email;
+            String name;
+            long exp;
+            if (profileRaw != null && !profileRaw.isEmpty()) {
+                JSONObject p = new JSONObject(profileRaw);
+                sub = p.getString("sub");
+                email = p.getString("email");
+                name = p.optString("name", "");
+                exp = p.getLong("exp");
+            } else {
+                IdTokenClaims claims = parseIdTokenClaims(idToken);
+                if (!verifyAllowedAccountLock(claims.sub, claims.email)) {
+                    signOut();
+                    return null;
+                }
+                sub = claims.sub;
+                email = "";
+                name = "";
+                exp = claims.exp;
+            }
+            AuthSession session =
+                    new AuthSession(idToken, accessToken, refreshToken, sub, email, name, exp);
+            if (!email.isEmpty() && !verifyAllowedAccountLock(session.subject(), session.email())) {
                 signOut();
                 return null;
             }
             return session;
-        } catch (JSONException e) {
+        } catch (JSONException | IOException e) {
             signOut();
             return null;
         } catch (RuntimeException transientEx) {
@@ -329,13 +559,27 @@ public final class GooglePkceAuthManager {
     }
 
     public void signOut() {
-        clearPendingPkceState();
-        deviceGuard.removeEncryptedKey(KEY_AUTH_SESSION_JSON);
+        synchronized (EXCHANGE_LOCK) {
+            lastCompletedCallbackCode = null;
+            clearPendingPkceState();
+            deviceGuard.removeEncryptedKey(KEY_AUTH_SESSION_JSON);
+            deviceGuard.clearAuthDisplayProfile();
+        }
     }
 
     private void saveSession(AuthSession session) throws IOException {
         try {
-            deviceGuard.putEncryptedString(KEY_AUTH_SESSION_JSON, session.toJson().toString());
+            JSONObject tokenObj = new JSONObject();
+            tokenObj.put("id_token", session.idToken());
+            tokenObj.put("access_token", session.accessToken());
+            tokenObj.put("refresh_token", session.refreshToken());
+            JSONObject profileObj = new JSONObject();
+            profileObj.put("sub", session.subject());
+            profileObj.put("email", session.email());
+            profileObj.put("name", session.displayName());
+            profileObj.put("exp", session.expEpochSeconds());
+            deviceGuard.saveAuthDisplayProfileJson(profileObj.toString());
+            deviceGuard.putEncryptedString(KEY_AUTH_SESSION_JSON, tokenObj.toString());
         } catch (JSONException e) {
             throw new IOException("Failed to serialize authenticated OIDC session", e);
         }
@@ -347,8 +591,8 @@ public final class GooglePkceAuthManager {
         deviceGuard.removeEncryptedKey(KEY_PKCE_CREATED_MS);
     }
 
-    private AuthSession parseAndVerifyTokenResponse(JSONObject tokenJson, String fallbackRefreshToken)
-            throws IOException {
+    private AuthSession parseAndVerifyTokenResponse(
+            JSONObject tokenJson, String fallbackRefreshToken) throws IOException {
         String idToken = tokenJson.optString("id_token", "");
         String accessToken = tokenJson.optString("access_token", "");
         String refreshToken = tokenJson.optString("refresh_token", "");
@@ -362,21 +606,27 @@ public final class GooglePkceAuthManager {
         IdTokenClaims claims = parseIdTokenClaims(idToken);
         if (!"https://accounts.google.com".equals(claims.iss)
                 && !"accounts.google.com".equals(claims.iss)) {
-            throw new IOException("Rejected OIDC id_token with unexpected issuer");
+            throw new OAuthPermanentException(
+                    401, "invalid_issuer", "Rejected OIDC id_token with unexpected issuer");
         }
         if (!config.googleOauthClientId().equals(claims.aud)) {
-            throw new IOException("Rejected OIDC id_token with mismatched audience");
+            throw new OAuthPermanentException(
+                    401, "invalid_audience", "Rejected OIDC id_token with mismatched audience");
         }
         if (!claims.emailVerified || claims.email.isEmpty() || claims.sub.isEmpty()) {
-            throw new IOException("Google Account email must be verified");
+            throw new OAuthPermanentException(
+                    403, "unverified_email", "Google Account email must be verified");
         }
         long nowSec = System.currentTimeMillis() / 1000L;
-        if (claims.exp <= nowSec) {
+        if (claims.exp + 30L <= nowSec) {
             throw new IOException("Received expired OIDC id_token");
         }
 
         if (!verifyAllowedAccountLock(claims.sub, claims.email)) {
-            throw new IOException("Account lock tripped: Google Account is not authorized for this APK");
+            throw new OAuthPermanentException(
+                    403,
+                    "account_lock_mismatch",
+                    "Account lock tripped: Google Account is not authorized for this APK");
         }
 
         return new AuthSession(
@@ -391,14 +641,19 @@ public final class GooglePkceAuthManager {
 
     private boolean verifyAllowedAccountLock(String sub, String email) {
         String expectedHash = config.allowedGoogleEmailHash();
-        if (config.lockedProductionBuild() && (expectedHash == null || expectedHash.trim().isEmpty())) {
+        if (config.lockedProductionBuild()
+                && (expectedHash == null || expectedHash.trim().isEmpty())) {
             return false;
         }
         if (expectedHash == null || expectedHash.trim().isEmpty()) {
             return true;
         }
         String candidate = sub + "|" + email.trim().toLowerCase(Locale.ROOT);
-        return LockHashEngine.matchesConstantTime(config.installationSaltHex(), candidate, expectedHash);
+        return LockHashEngine.matchesConstantTime(
+                config.installationSaltHex(),
+                candidate,
+                expectedHash,
+                config.pbkdf2Iterations());
     }
 
     private static IdTokenClaims parseIdTokenClaims(String jwt) throws IOException {
@@ -408,7 +663,8 @@ public final class GooglePkceAuthManager {
         }
         try {
             byte[] payloadBytes =
-                    Base64.decode(parts[1], Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP);
+                    Base64.decode(
+                            parts[1], Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP);
             JSONObject claims = new JSONObject(new String(payloadBytes, StandardCharsets.UTF_8));
             String sub = claims.optString("sub", "");
             String email = claims.optString("email", "");
@@ -446,10 +702,17 @@ public final class GooglePkceAuthManager {
             }
 
             int status = conn.getResponseCode();
-            InputStream stream = (status >= 200 && status < 300) ? conn.getInputStream() : conn.getErrorStream();
+            InputStream stream =
+                    (status >= 200 && status < 300)
+                            ? conn.getInputStream()
+                            : conn.getErrorStream();
             String bodyText = readAllUtf8(stream);
             if (status < 200 || status >= 300) {
+                String oauthCode = extractOAuthErrorCode(bodyText);
                 String errDesc = extractOAuthError(bodyText, status);
+                if (isDefinitiveOAuthRejection(status, oauthCode)) {
+                    throw new OAuthPermanentException(status, oauthCode, errDesc);
+                }
                 throw new IOException(errDesc);
             }
             return new JSONObject(bodyText);
@@ -462,15 +725,29 @@ public final class GooglePkceAuthManager {
         }
     }
 
+    private static String extractOAuthErrorCode(String bodyText) {
+        if (bodyText != null && !bodyText.isEmpty()) {
+            try {
+                JSONObject err = new JSONObject(bodyText);
+                return err.optString("error", "");
+            } catch (JSONException ignored) {
+            }
+        }
+        return "";
+    }
+
     private static String extractOAuthError(String bodyText, int status) {
         if (bodyText != null && !bodyText.isEmpty()) {
             try {
                 JSONObject err = new JSONObject(bodyText);
                 String code = err.optString("error", "oauth_error");
                 String desc = err.optString("error_description", "");
-                return "OAuth HTTP " + status + " (" + code + (desc.isEmpty() ? ")" : ": " + desc + ")");
+                return "OAuth HTTP "
+                        + status
+                        + " ("
+                        + code
+                        + (desc.isEmpty() ? ")" : ": " + desc + ")");
             } catch (JSONException ignored) {
-                // Fall back to HTTP status code only.
             }
         }
         return "OAuth token exchange failed with HTTP " + status;

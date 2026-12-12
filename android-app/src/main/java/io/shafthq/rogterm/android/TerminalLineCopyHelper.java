@@ -5,9 +5,9 @@ import java.util.List;
 
 /**
  * Multi-line terminal log copy helper for Chaos Pocket Terminal.
- * Rejoins soft-wrapped terminal rows (via {@link StyledLine#softWrapped()} plus full-width
- * continuation heuristics) or strips all line breaks so copied code, commands, and URLs remain
- * completely unbroken.
+ * Rejoins soft-wrapped terminal rows (via {@link StyledLine#softWrapped()} plus monospace
+ * display-column continuation heuristics) or strips all line breaks so copied code, commands,
+ * CJK logs, and URLs remain completely unbroken.
  */
 public final class TerminalLineCopyHelper {
 
@@ -129,17 +129,103 @@ public final class TerminalLineCopyHelper {
             return false;
         }
         // Heuristic for tmux/SSH/TUI hard-wrapped rows that reached the terminal right margin
-        // without setting DEC auto-wrap: full-width line ending in non-whitespace followed by a
-        // continuation starting with non-whitespace.
+        // without setting DEC auto-wrap: full-width line measured in monospace display columns
+        // ending in non-whitespace followed by a continuation starting with non-whitespace.
         int minFullWidth = (terminalCols > 16) ? (terminalCols - 2) : 60;
-        if (prevTrim.length() >= minFullWidth) {
-            char lastChar = prevTrim.charAt(prevTrim.length() - 1);
-            char firstNext = nextClean.charAt(0);
-            if (!Character.isWhitespace(lastChar) && !Character.isWhitespace(firstNext)) {
+        if (displayColumnWidth(prevTrim) >= minFullWidth) {
+            int lastCp = prevTrim.codePointBefore(prevTrim.length());
+            int firstNextCp = nextClean.codePointAt(0);
+            if (!Character.isWhitespace(lastCp) && !Character.isWhitespace(firstNextCp)) {
                 return true;
             }
         }
         return false;
+    }
+
+    /**
+     * Computes terminal monospace display column width of {@code text}, accounting for East Asian
+     * Wide / Fullwidth / CJK / Hangul / Emoji 2-cell glyphs, zero-width combining marks, VS16
+     * emoji presentation widening, and ZWJ sequences.
+     */
+    public static int displayColumnWidth(CharSequence text) {
+        if (text == null || text.length() == 0) {
+            return 0;
+        }
+        int totalCols = 0;
+        int prevBaseWidth = 0;
+        boolean afterZwj = false;
+        int i = 0;
+        int len = text.length();
+        while (i < len) {
+            int cp = Character.codePointAt(text, i);
+            i += Character.charCount(cp);
+
+            if (cp == 0x200D) { // Zero-Width Joiner
+                afterZwj = true;
+                continue;
+            }
+            if (cp == 0xFE0F) { // Emoji presentation selector widens 1-col symbol base to 2 cols
+                if (prevBaseWidth == 1) {
+                    totalCols += 1;
+                    prevBaseWidth = 2;
+                }
+                continue;
+            }
+            int w = codePointColumnWidth(cp);
+            if (w == 0) {
+                continue;
+            }
+            if (afterZwj) {
+                afterZwj = false;
+                continue;
+            }
+            totalCols += w;
+            prevBaseWidth = w;
+        }
+        return totalCols;
+    }
+
+    public static int codePointColumnWidth(int cp) {
+        if (cp < 0x20 || (cp >= 0x7F && cp < 0xA0)) {
+            return 0;
+        }
+        if ((cp >= 0x200B && cp <= 0x200F)
+                || (cp >= 0x202A && cp <= 0x202E)
+                || (cp >= 0x2060 && cp <= 0x206F)
+                || cp == 0xFEFF
+                || (cp >= 0xFE00 && cp <= 0xFE0F)
+                || (cp >= 0xE0100 && cp <= 0xE01EF)
+                || (cp >= 0x1F3FB && cp <= 0x1F3FF)) {
+            return 0;
+        }
+        int charType = Character.getType(cp);
+        if (charType == Character.NON_SPACING_MARK
+                || charType == Character.ENCLOSING_MARK
+                || charType == Character.COMBINING_SPACING_MARK
+                || charType == Character.FORMAT) {
+            return 0;
+        }
+        if (isWideCodePoint(cp)) {
+            return 2;
+        }
+        return 1;
+    }
+
+    private static boolean isWideCodePoint(int cp) {
+        return (cp >= 0x1100 && cp <= 0x115F) // Hangul Jamo
+                || cp == 0x2329
+                || cp == 0x232A
+                || (cp >= 0x2E80 && cp <= 0x303E) // CJK Radicals / Symbols
+                || (cp >= 0x3040 && cp <= 0xA4CF && cp != 0x303F) // Hiragana..Yi
+                || (cp >= 0xAC00 && cp <= 0xD7A3) // Hangul Syllables
+                || (cp >= 0xF900 && cp <= 0xFAFF) // CJK Compatibility Ideographs
+                || (cp >= 0xFE10 && cp <= 0xFE19)
+                || (cp >= 0xFE30 && cp <= 0xFE6F)
+                || (cp >= 0xFF01 && cp <= 0xFF60) // Fullwidth ASCII variants
+                || (cp >= 0xFFE0 && cp <= 0xFFE6)
+                || (cp >= 0x1F1E6 && cp <= 0x1F1FF) // Regional Indicator flags
+                || (cp >= 0x1F300 && cp <= 0x1FAFF) // Emoji & Pictographs
+                || (cp >= 0x20000 && cp <= 0x3FFFD); // Supplementary Ideographic Planes
     }
 
     public static int countLineBreaks(String text) {

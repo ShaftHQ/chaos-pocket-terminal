@@ -2,6 +2,8 @@ package io.shafthq.rogterm.android;
 
 import android.content.Context;
 import android.graphics.Typeface;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.SpannedString;
@@ -23,15 +25,20 @@ import io.shafthq.rogterm.core.AnsiTerminalBuffer;
 import io.shafthq.rogterm.core.AnsiTerminalBuffer.StyledLine;
 import io.shafthq.rogterm.core.AnsiTerminalBuffer.StyledSpan;
 import java.lang.ref.WeakReference;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
 /**
- * Virtualized ListView adapter rendering {@link StyledLine} snapshots into immutable Android
+ * Virtualized 60 Hz {@link ListView} adapter rendering {@link StyledLine} snapshots into
+ * zero-span plain {@link String} rows (default-styled BoringLayout fast path) or immutable
  * {@link SpannedString} rows ({@link TextView.BufferType#NORMAL}) with 16 / 256 / 24-bit TrueColor
  * ANSI spans, {@code SGR 2} {@code dim()} blending, command bubbles, visible DECTCEM
  * ({@code ?25h}/{@code ?25l}) Electric Cyan block cursor, and layout-safe dataset notifications.
+ *
+ * <p>RETRO-CARBON-15: Uses zero-copy {@link #submitLines(List)}, a zero-span plain-{@link String}
+ * fast path in {@link #buildSpannable(StyledLine, ThemePalette)}, and a memory-weighted
+ * {@link LruCache} preserved across tab switches, pinch-zoom, and geometry resizes (evicted only on
+ * {@link #setThemePalette(ThemePalette)} and trimmed on {@code TRIM_MEMORY_UI_HIDDEN}).
  */
 public final class TerminalSessionAdapter extends BaseAdapter {
 
@@ -43,11 +50,41 @@ public final class TerminalSessionAdapter extends BaseAdapter {
     public static final int CURSOR_BG_ARGB = 0xFF61D4FF; // Electric Cyan
     public static final int CURSOR_FG_ARGB = 0xFF06080D; // Void Dark
 
+    /** Memory-weighted cache cap (~512 Ki character units including span overhead). */
+    private static final int MAX_SPAN_CACHE_WEIGHT_CHARS = 512 * 1024;
+
     private static final StyledLine EMPTY_STYLED_LINE =
             new StyledLine(0L, Collections.emptyList(), false, "");
 
+    private static final class RowViewHolder {
+        final TextView textView;
+        int appliedTextColor = 0;
+        float appliedFontSp = -1f;
+
+        RowViewHolder(TextView textView) {
+            this.textView = textView;
+        }
+    }
+
     private final Context context;
-    private final LruCache<StyledLine, CharSequence> spanCache = new LruCache<>(4096);
+    private final Handler mainHandler;
+    private final LruCache<StyledLine, CharSequence> spanCache =
+            new LruCache<>(MAX_SPAN_CACHE_WEIGHT_CHARS) {
+                @Override
+                protected int sizeOf(StyledLine key, CharSequence value) {
+                    if (value == null) {
+                        return 1;
+                    }
+                    int chars = Math.max(1, value.length());
+                    if (value instanceof Spanned spanned) {
+                        Object[] spans = spanned.getSpans(0, chars, Object.class);
+                        int spanOverhead = (spans != null) ? (spans.length * 32) : 0;
+                        return chars + spanOverhead;
+                    }
+                    return chars;
+                }
+            };
+
     private List<StyledLine> lines = Collections.emptyList();
     private List<StyledLine> deferredLayoutLines = null;
     private boolean hasDeferredLayoutLines = false;
@@ -61,6 +98,16 @@ public final class TerminalSessionAdapter extends BaseAdapter {
 
     public TerminalSessionAdapter(Context context) {
         this.context = context;
+        Handler resolvedHandler = null;
+        try {
+            Looper mainLooper = Looper.getMainLooper();
+            if (mainLooper != null) {
+                resolvedHandler = new Handler(mainLooper);
+            }
+        } catch (RuntimeException ignored) {
+            // Pure-JVM unit test fallback against stubbed android.jar
+        }
+        this.mainHandler = resolvedHandler;
     }
 
     public void attachListView(ListView listView) {
@@ -78,11 +125,14 @@ public final class TerminalSessionAdapter extends BaseAdapter {
         }
     }
 
+    /**
+     * RETRO-CARBON-15: Zero-copy assignment of immutable {@link StyledLine} snapshot views
+     * (paired with {@code AnsiTerminalBuffer.BlockSnapshotList}) eliminating 20,000-element
+     * {@code ArrayList} allocations on 60 Hz output frames.
+     */
     public void submitLines(List<StyledLine> nextLines) {
         List<StyledLine> snapshot =
-                (nextLines == null || nextLines.isEmpty())
-                        ? Collections.emptyList()
-                        : Collections.unmodifiableList(new ArrayList<>(nextLines));
+                (nextLines == null || nextLines.isEmpty()) ? Collections.emptyList() : nextLines;
         ListView attachedListView =
                 (this.attachedListViewRef != null) ? this.attachedListViewRef.get() : null;
         if (attachedListView != null && attachedListView.isInLayout()) {
@@ -99,6 +149,11 @@ public final class TerminalSessionAdapter extends BaseAdapter {
 
     public void clearCache() {
         spanCache.evictAll();
+    }
+
+    /** Trims rendered span cache to 25% capacity when UI moves to background. */
+    public void trimMemory() {
+        spanCache.trimToSize(MAX_SPAN_CACHE_WEIGHT_CHARS / 4);
     }
 
     public void invalidateAllSpans() {
@@ -138,59 +193,7 @@ public final class TerminalSessionAdapter extends BaseAdapter {
         safeNotifyDataSetChanged();
     }
 
-    private void safeNotifyDataSetChanged() {
-        ListView attachedListView =
-                (this.attachedListViewRef != null) ? this.attachedListViewRef.get() : null;
-        if (attachedListView != null
-                && attachedListView.isAttachedToWindow()
-                && attachedListView.isInLayout()
-                && this.deferredLayoutRetryCount < MAX_DEFERRED_LAYOUT_RETRIES) {
-            if (!this.pendingLayoutNotify) {
-                this.pendingLayoutNotify = true;
-                this.deferredLayoutRetryCount++;
-                boolean posted =
-                        attachedListView.post(
-                                () -> {
-                                    this.pendingLayoutNotify = false;
-                                    ListView currentLv =
-                                            (this.attachedListViewRef != null)
-                                                    ? this.attachedListViewRef.get()
-                                                    : null;
-                                    if (currentLv != null
-                                            && currentLv.isAttachedToWindow()
-                                            && currentLv.isInLayout()
-                                            && this.deferredLayoutRetryCount
-                                                    < MAX_DEFERRED_LAYOUT_RETRIES) {
-                                        safeNotifyDataSetChanged();
-                                        return;
-                                    }
-                                    this.deferredLayoutRetryCount = 0;
-                                    if (this.hasDeferredLayoutLines) {
-                                        this.lines =
-                                                (this.deferredLayoutLines != null)
-                                                        ? this.deferredLayoutLines
-                                                        : Collections.emptyList();
-                                        this.deferredLayoutLines = null;
-                                        this.hasDeferredLayoutLines = false;
-                                    }
-                                    super.notifyDataSetChanged();
-                                });
-                if (!posted) {
-                    this.pendingLayoutNotify = false;
-                    this.deferredLayoutRetryCount = 0;
-                    if (this.hasDeferredLayoutLines) {
-                        this.lines =
-                                (this.deferredLayoutLines != null)
-                                        ? this.deferredLayoutLines
-                                        : Collections.emptyList();
-                        this.deferredLayoutLines = null;
-                        this.hasDeferredLayoutLines = false;
-                    }
-                }
-            }
-            return;
-        }
-        this.deferredLayoutRetryCount = 0;
+    private void commitDeferredLinesIfAny() {
         if (this.hasDeferredLayoutLines) {
             this.lines =
                     (this.deferredLayoutLines != null)
@@ -199,6 +202,50 @@ public final class TerminalSessionAdapter extends BaseAdapter {
             this.deferredLayoutLines = null;
             this.hasDeferredLayoutLines = false;
         }
+    }
+
+    private void safeNotifyDataSetChanged() {
+        ListView attachedListView =
+                (this.attachedListViewRef != null) ? this.attachedListViewRef.get() : null;
+        if (attachedListView != null
+                && attachedListView.isInLayout()
+                && this.deferredLayoutRetryCount < MAX_DEFERRED_LAYOUT_RETRIES) {
+            if (!this.pendingLayoutNotify) {
+                this.pendingLayoutNotify = true;
+                this.deferredLayoutRetryCount++;
+                Runnable deferredFlush =
+                        () -> {
+                            this.pendingLayoutNotify = false;
+                            ListView currentLv =
+                                    (this.attachedListViewRef != null)
+                                            ? this.attachedListViewRef.get()
+                                            : null;
+                            if (currentLv != null
+                                    && currentLv.isInLayout()
+                                    && this.deferredLayoutRetryCount
+                                            < MAX_DEFERRED_LAYOUT_RETRIES) {
+                                safeNotifyDataSetChanged();
+                                return;
+                            }
+                            this.deferredLayoutRetryCount = 0;
+                            commitDeferredLinesIfAny();
+                            super.notifyDataSetChanged();
+                        };
+                boolean posted = attachedListView.post(deferredFlush);
+                if (!posted && mainHandler != null) {
+                    posted = mainHandler.post(deferredFlush);
+                }
+                if (!posted) {
+                    this.pendingLayoutNotify = false;
+                    this.deferredLayoutRetryCount = 0;
+                    commitDeferredLinesIfAny();
+                    super.notifyDataSetChanged();
+                }
+            }
+            return;
+        }
+        this.deferredLayoutRetryCount = 0;
+        commitDeferredLinesIfAny();
         super.notifyDataSetChanged();
     }
 
@@ -234,9 +281,17 @@ public final class TerminalSessionAdapter extends BaseAdapter {
 
     @Override
     public View getView(int position, View convertView, ViewGroup parent) {
+        RowViewHolder holder;
         TextView row;
-        if (convertView instanceof TextView) {
-            row = (TextView) convertView;
+        if (convertView instanceof TextView existingRow) {
+            row = existingRow;
+            Object tag = row.getTag();
+            if (tag instanceof RowViewHolder existingHolder) {
+                holder = existingHolder;
+            } else {
+                holder = new RowViewHolder(row);
+                row.setTag(holder);
+            }
         } else {
             row = new TextView(context);
             float density = context.getResources().getDisplayMetrics().density;
@@ -250,10 +305,20 @@ public final class TerminalSessionAdapter extends BaseAdapter {
             row.setTypeface(Typeface.MONOSPACE);
             row.setIncludeFontPadding(false);
             row.setHorizontallyScrolling(false);
+            holder = new RowViewHolder(row);
+            row.setTag(holder);
         }
 
-        row.setTextColor(themePalette.terminalFg);
-        row.setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSizeSp);
+        int targetFg = themePalette.terminalFg;
+        if (holder.appliedTextColor != targetFg) {
+            row.setTextColor(targetFg);
+            holder.appliedTextColor = targetFg;
+        }
+        if (Float.compare(holder.appliedFontSp, fontSizeSp) != 0) {
+            row.setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSizeSp);
+            holder.appliedFontSp = fontSizeSp;
+        }
+
         List<StyledLine> snapshot = this.lines;
         if (position < 0 || position >= snapshot.size()) {
             row.setText("", TextView.BufferType.NORMAL);
@@ -307,6 +372,27 @@ public final class TerminalSessionAdapter extends BaseAdapter {
         if (spans.isEmpty() && cursorCol < 0) {
             return "";
         }
+        // RETRO-CARBON-15: Zero-span plain-String fast path for single-span unstyled rows
+        // (activates Android BoringLayout with zero SpannableStringBuilder/Span allocations).
+        if (cursorCol < 0 && spans.size() == 1) {
+            StyledSpan single = spans.get(0);
+            if (single == null || single.text() == null || single.text().isEmpty()) {
+                return "";
+            }
+            if (!single.bold()
+                    && !single.italic()
+                    && !single.underline()
+                    && !single.strikethrough()
+                    && !single.dim()) {
+                int rawBg = single.bgArgb();
+                int mappedBg = p.mapTerminalBg(rawBg);
+                if ((mappedBg >>> 24) == 0
+                        && p.mapTerminalFg(single.fgArgb(), rawBg) == p.terminalFg) {
+                    return single.text();
+                }
+            }
+        }
+
         SpannableStringBuilder ssb = new SpannableStringBuilder();
         for (int i = 0; i < spans.size(); i++) {
             StyledSpan span = spans.get(i);
@@ -325,11 +411,13 @@ public final class TerminalSessionAdapter extends BaseAdapter {
             int mappedBg = p.mapTerminalBg(rawBg);
             int mappedFg = p.mapTerminalFg(span.fgArgb(), rawBg);
             int fgColor = span.dim() ? p.applyDimColor(mappedFg, rawBg) : mappedFg;
-            ssb.setSpan(
-                    new ForegroundColorSpan(fgColor),
-                    start,
-                    end,
-                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            if (fgColor != p.terminalFg) {
+                ssb.setSpan(
+                        new ForegroundColorSpan(fgColor),
+                        start,
+                        end,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
 
             if ((mappedBg >>> 24) != 0) {
                 ssb.setSpan(

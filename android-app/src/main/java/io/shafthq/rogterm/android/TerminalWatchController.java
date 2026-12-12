@@ -13,25 +13,31 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.graphics.drawable.Icon;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import io.shafthq.rogterm.core.WsEnvelope;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 /**
  * Process-scoped ({@code ApplicationContext}-backed) singleton owning {@link MtlsWsClient},
  * {@link AndroidLockConfig}, {@link PhoneDeviceGuard}, {@link GooglePkceAuthManager}, and
  * {@link TerminalSessionDiskCache}, orchestrating {@link WatchLifecyclePolicy},
- * {@link TerminalWatchService}, deep-sleep {@link AlarmManager#ELAPSED_REALTIME} safety fuse,
- * 5G reconnect state-catchup alerts, and OWASP MASVS-compliant Android 10-15 notifications.
+ * {@link TerminalWatchService}, {@link ConnectivityManager.NetworkCallback} instant handoff,
+ * server clock-skew calibration, {@link DiagnosticRetrospectiveStore} telemetry, and
+ * OWASP MASVS-compliant Android 10-15 notifications.
  */
 final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifecyclePolicy.Actions {
 
@@ -77,6 +83,7 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final NotificationManager notificationManager;
     private final AlarmManager alarmManager;
+    private final ConnectivityManager connectivityManager;
     private final AndroidLockConfig lockConfig;
     private final PhoneDeviceGuard deviceGuard;
     private final GooglePkceAuthManager authManager;
@@ -95,6 +102,9 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
                 }
             };
 
+    private ConnectivityManager.NetworkCallback activeNetworkCallback = null;
+    private Network lastValidatedNetwork = null;
+
     private MtlsWsClient.Listener attachedUi;
     private Runnable watchUiStateObserver;
     private volatile boolean integrityVerifiedAllowed = false;
@@ -111,6 +121,8 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
         this.notificationManager =
                 (NotificationManager) appContext.getSystemService(Context.NOTIFICATION_SERVICE);
         this.alarmManager = (AlarmManager) appContext.getSystemService(Context.ALARM_SERVICE);
+        this.connectivityManager =
+                (ConnectivityManager) appContext.getSystemService(Context.CONNECTIVITY_SERVICE);
         registerNotificationChannelsIdempotent();
         registerStopWatchingBroadcastReceiver();
 
@@ -119,7 +131,12 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
         this.authManager = new GooglePkceAuthManager(this.lockConfig, this.deviceGuard);
         this.diskCache = new TerminalSessionDiskCache(appContext);
         this.wsClient = new MtlsWsClient(this.lockConfig, this.deviceGuard, this.authManager, this);
-        this.policy = new WatchLifecyclePolicy(SystemClock::elapsedRealtime, this);
+        this.policy =
+                new WatchLifecyclePolicy(
+                        SystemClock::elapsedRealtime, System::currentTimeMillis, this);
+
+        this.wsClient.setCellularOnlyNetworkProbe(this::isCellularOnlyActiveNetwork);
+        this.wsClient.setLastAlertSeqSupplier(this.policy::highestObservedAlertSeq);
 
         boolean initialNotificationsEnabled = ThemePalette.loadNotificationsEnabled(appContext);
         this.wsClient.setAlertsMuted(!initialNotificationsEnabled);
@@ -127,8 +144,98 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
         TerminalSessionDiskCache.WorkspacePrefs prefs = this.diskCache.loadPrefs();
         if (prefs != null) {
             this.policy.setAutoWatchEnabled(prefs.autoWatchEnabled());
+            TerminalSessionModel.setConfiguredScrollbackLines(prefs.scrollbackMaxLines());
+            if (prefs.keepaliveProfile() != null) {
+                this.wsClient.setForegroundPingIntervalSeconds(
+                        prefs.keepaliveProfile().pingIntervalSeconds());
+            }
         }
         refreshNotificationPermissionState();
+    }
+
+    boolean isCellularOnlyActiveNetwork() {
+        if (connectivityManager == null) {
+            return false;
+        }
+        try {
+            Network active = connectivityManager.getActiveNetwork();
+            if (active == null) {
+                return false;
+            }
+            NetworkCapabilities caps = connectivityManager.getNetworkCapabilities(active);
+            if (caps == null) {
+                return false;
+            }
+            return caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                    && !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                    && !caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                    && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN);
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    private void syncNetworkCallbackRegistration() {
+        if (connectivityManager == null) {
+            return;
+        }
+        boolean wantMonitoring =
+                policy.isActivityForegrounded() || policy.isFgsRunning();
+        if (wantMonitoring && activeNetworkCallback == null) {
+            try {
+                lastValidatedNetwork = connectivityManager.getActiveNetwork();
+                ConnectivityManager.NetworkCallback cb =
+                        new ConnectivityManager.NetworkCallback() {
+                            @Override
+                            public void onCapabilitiesChanged(
+                                    Network network, NetworkCapabilities caps) {
+                                if (network == null
+                                        || caps == null
+                                        || !caps.hasCapability(
+                                                NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                                    return;
+                                }
+                                mainHandler.post(() -> handleValidatedNetworkHandoff(network));
+                            }
+                        };
+                connectivityManager.registerDefaultNetworkCallback(cb, mainHandler);
+                activeNetworkCallback = cb;
+            } catch (RuntimeException ignored) {
+                activeNetworkCallback = null;
+            }
+        } else if (!wantMonitoring && activeNetworkCallback != null) {
+            try {
+                connectivityManager.unregisterNetworkCallback(activeNetworkCallback);
+            } catch (RuntimeException ignored) {
+            }
+            activeNetworkCallback = null;
+            lastValidatedNetwork = null;
+        }
+    }
+
+    private void handleValidatedNetworkHandoff(Network network) {
+        if (activeNetworkCallback == null) {
+            return;
+        }
+        boolean networkChanged = !Objects.equals(lastValidatedNetwork, network);
+        lastValidatedNetwork = network;
+        if (!isAuthAndIntegrityReady()) {
+            return;
+        }
+        boolean shouldStayConnected =
+                policy.isActivityForegrounded() || policy.isFgsRunning();
+        if (!shouldStayConnected) {
+            return;
+        }
+        if (networkChanged || !wsClient.isAuthenticated()) {
+            DiagnosticRetrospectiveStore.recordEvent(
+                    appContext,
+                    "network_handoff",
+                    "Validated network changed (cellularOnly="
+                            + isCellularOnlyActiveNetwork()
+                            + "); triggering immediate reconnect");
+            wsClient.reconnectNow();
+        }
     }
 
     private void registerStopWatchingBroadcastReceiver() {
@@ -149,7 +256,6 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
                         mainHandler);
             }
         } catch (RuntimeException ignored) {
-            // Defensive guard for non-system test contexts.
         }
     }
 
@@ -210,6 +316,7 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
             resetBackgroundTrackingState();
         }
         policy.setNotificationsEnabled(enabled);
+        syncNetworkCallbackRegistration();
         if (enabled && wsClient.isAuthenticated() && !policy.isQuietWatchActive()) {
             wsClient.setQuietWatchMode(false, List.of("*"));
         }
@@ -253,7 +360,6 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
                 return elapsed;
             }
         } catch (Throwable ignored) {
-            // Pure JVM unit test fallback against stubbed android.jar
         }
         return System.nanoTime() / 1_000_000L;
     }
@@ -332,6 +438,7 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
         resetBackgroundTrackingState();
         boolean hasSavedSession = readyToConnect && isAuthAndIntegrityReady();
         policy.onActivityForegrounded(hasSavedSession, wsClient.isAuthenticated());
+        syncNetworkCallbackRegistration();
         notifyWatchUiObserver();
     }
 
@@ -345,6 +452,7 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
                         : Collections.emptyList();
         policy.onActivityStopped(
                 authReady, authReady ? collectWorkingSessionIds() : Collections.emptyList());
+        syncNetworkCallbackRegistration();
         if (policy.isNotificationsEnabled()
                 && !policy.isActivityForegrounded()
                 && policy.isFgsRunning()
@@ -360,6 +468,7 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
     void onSignedOutOrLocked() {
         resetBackgroundTrackingState();
         policy.onSignedOutOrLocked();
+        syncNetworkCallbackRegistration();
         wsClient.clearSessions();
         TerminalSessionDiskCache.WorkspacePrefs existingPrefs = diskCache.loadPrefs();
         TerminalSessionDiskCache.WorkspacePrefs scrubbedPrefs =
@@ -369,9 +478,13 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
                                 existingPrefs.scalePolicy(),
                                 "",
                                 existingPrefs.autoWatchEnabled(),
-                                existingPrefs.notifPromptShownOnce())
+                                existingPrefs.notifPromptShownOnce(),
+                                existingPrefs.autoFollowEnabled(),
+                                existingPrefs.scrollbackMaxLines(),
+                                existingPrefs.keepaliveProfile(),
+                                existingPrefs.defaultRawInputMode())
                         : null;
-        diskCache.saveSessionsAsync(Collections.emptyList(), scrubbedPrefs);
+        diskCache.saveSessionsNow(Collections.emptyList(), scrubbedPrefs);
         if (notificationManager != null) {
             try {
                 notificationManager.cancelAll();
@@ -400,18 +513,25 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
         }
         resetBackgroundTrackingState();
         policy.onFgsStartDeniedByOs();
+        syncNetworkCallbackRegistration();
+        DiagnosticRetrospectiveStore.recordEvent(
+                appContext, "watch_fgs", "Foreground Service promotion denied by OS");
         notifyWatchUiObserver();
     }
 
     void onUserStoppedWatchingFromShade() {
         resetBackgroundTrackingState();
         policy.onUserStoppedWatchingFromShade();
+        syncNetworkCallbackRegistration();
         notifyWatchUiObserver();
     }
 
     void onWatchServiceTimedOutByOs() {
         resetBackgroundTrackingState();
         policy.onOsForegroundTimeout();
+        syncNetworkCallbackRegistration();
+        DiagnosticRetrospectiveStore.recordEvent(
+                appContext, "watch_fgs", "Foreground Service timed out by OS");
         notifyWatchUiObserver();
     }
 
@@ -430,6 +550,7 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
 
     private void handlePolicyTimerTick() {
         policy.onTimerTick();
+        syncNetworkCallbackRegistration();
         notifyWatchUiObserver();
     }
 
@@ -519,14 +640,6 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
                 sessions, lastStateBySession, null, targetPolicy, currentWorkingIds, nowEpochMs);
     }
 
-    /**
-     * Synthesizes deterministic fallback {@link WatchLifecyclePolicy.AlertSignal}s
-     * ({@code seq = "state-" + sid + "-" + state}) across a Wi-Fi <-> 5G reconnect gap ONLY when:
-     * (a) notifications are enabled, (b) the app is genuinely backgrounded with FGS running,
-     * (c) the session was previously observed in {@code STATE_WORKING} during the same connected
-     * watch session (never {@code null}/{@code IDLE}/{@code TASK_FINISHED}), and (d) the server
-     * has not already sent a matching alert for that turn.
-     */
     static void reconcileBackgroundStateCatchUp(
             List<TerminalSessionModel> sessions,
             Map<String, String> lastStateBySession,
@@ -562,7 +675,6 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
                 continue;
             }
             if (prevState == null) {
-                // First observation of this session in this watch session: seed only, never alert.
                 lastStateBySession.put(sid, curState);
                 if (observedWorkingSessions != null) {
                     observedWorkingSessions.remove(sid);
@@ -630,7 +742,10 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
             this.pendingFgsStartCount++;
             this.lastPendingFgsStartElapsedMs = monotonicElapsedMs();
         } catch (RuntimeException ex) {
-            // Gracefully degrade on Android 12-15 FGS restrictions, SecurityException, or OS binder faults.
+            DiagnosticRetrospectiveStore.recordEvent(
+                    appContext,
+                    "watch_fgs",
+                    "startForegroundService threw " + ex.getClass().getSimpleName());
             policy.onFgsStartDeniedByOs();
             notifyWatchUiObserver();
         }
@@ -700,7 +815,8 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
                 || !areNotificationsPermitted()) {
             return;
         }
-        String sanitizedPreview = sanitizeTerminalPreview(alert.message(), MAX_ALERT_PREVIEW_CHARS);
+        String sanitizedPreview =
+                sanitizeTerminalPreview(alert.message(), MAX_ALERT_PREVIEW_CHARS);
         if (sanitizedPreview.isEmpty()) {
             sanitizedPreview =
                     "NEEDS_INPUT".equals(alert.alertKind())
@@ -726,7 +842,7 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
             channelId = CHANNEL_INPUT_NEEDED;
             notifTitle = "🟡 Input Needed: " + conciseTitle;
             category = Notification.CATEGORY_MESSAGE;
-            accentColor = MainActivity.COLOR_AMBER;
+            accentColor = ThemePalette.DARK.amber;
             redactedBody = "Unlock to respond to terminal prompt";
         } else if ("SESSION_EXITED".equals(alert.alertKind())) {
             channelId = CHANNEL_TASK_FINISHED;
@@ -737,13 +853,13 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
                             + conciseTitle;
             category = Notification.CATEGORY_STATUS;
             accentColor =
-                    (alert.exitCode() == 0) ? MainActivity.COLOR_EMERALD : MainActivity.COLOR_AMBER;
+                    (alert.exitCode() == 0) ? ThemePalette.DARK.emerald : ThemePalette.DARK.amber;
             redactedBody = "Unlock to view terminal session";
         } else {
             channelId = CHANNEL_TASK_FINISHED;
             notifTitle = "✅ Turn Done: " + conciseTitle;
             category = Notification.CATEGORY_STATUS;
-            accentColor = MainActivity.COLOR_EMERALD;
+            accentColor = ThemePalette.DARK.emerald;
             redactedBody = "Unlock to view completed turn";
         }
 
@@ -821,7 +937,7 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
                         .setContentIntent(openWorkspacePi)
                         .setAutoCancel(true)
                         .setCategory(Notification.CATEGORY_STATUS)
-                        .setColor(MainActivity.COLOR_ION_BLUE)
+                        .setColor(ThemePalette.DARK.accentBlue)
                         .setVisibility(Notification.VISIBILITY_PUBLIC)
                         .build();
         try {
@@ -953,7 +1069,7 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
                         .setOnlyAlertOnce(true)
                         .setShowWhen(false)
                         .setCategory(Notification.CATEGORY_SERVICE)
-                        .setColor(MainActivity.COLOR_ION_BLUE)
+                        .setColor(ThemePalette.DARK.accentBlue)
                         .setVisibility(Notification.VISIBILITY_PUBLIC);
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -973,7 +1089,8 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
             openIntent.setData(Uri.parse("rogterm://workspace"));
         }
         openIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        int reqCode = safeSid.isEmpty() ? NOTIF_ID_WATCH_STATUS : (safeSid.hashCode() & 0x7FFFFFFF);
+        int reqCode =
+                safeSid.isEmpty() ? NOTIF_ID_WATCH_STATUS : (safeSid.hashCode() & 0x7FFFFFFF);
         return PendingIntent.getActivity(
                 appContext,
                 reqCode,
@@ -1011,12 +1128,13 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
                         CHANNEL_INPUT_NEEDED,
                         "Agent Input & Approval Needed",
                         NotificationManager.IMPORTANCE_HIGH);
-        inputCh.setDescription("Alerts when an AI coding agent or CLI prompt requires user input");
+        inputCh.setDescription(
+                "Alerts when an AI coding agent or CLI prompt requires user input");
         inputCh.setShowBadge(true);
         inputCh.enableVibration(true);
         inputCh.setVibrationPattern(new long[] {0L, 180L, 90L, 220L});
         inputCh.enableLights(true);
-        inputCh.setLightColor(MainActivity.COLOR_AMBER);
+        inputCh.setLightColor(ThemePalette.DARK.amber);
         inputCh.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);
 
         NotificationChannel finishedCh =
@@ -1028,7 +1146,7 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
         finishedCh.setShowBadge(true);
         finishedCh.enableVibration(true);
         finishedCh.enableLights(true);
-        finishedCh.setLightColor(MainActivity.COLOR_EMERALD);
+        finishedCh.setLightColor(ThemePalette.DARK.emerald);
         finishedCh.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);
 
         List<NotificationChannel> channels = new ArrayList<>(3);
@@ -1066,21 +1184,19 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
         if (sanitizedMultiLine == null || sanitizedMultiLine.isEmpty()) {
             return "";
         }
-        String oneLine = sanitizedMultiLine.replace('\n', ' ').replaceAll("\\s{2,}", " ").trim();
+        String oneLine =
+                sanitizedMultiLine.replace('\n', ' ').replaceAll("\\s{2,}", " ").trim();
         if (oneLine.length() <= MAX_SINGLE_LINE_PREVIEW_CHARS) {
             return oneLine;
         }
         return oneLine.substring(0, MAX_SINGLE_LINE_PREVIEW_CHARS - 1).trim() + "…";
     }
 
-
-
     @android.annotation.TargetApi(Build.VERSION_CODES.S)
     private static final class Api31Helper {
         static void applyImmediateForegroundBehavior(Notification.Builder builder) {
             builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
         }
-
     }
 
     @android.annotation.TargetApi(Build.VERSION_CODES.TIRAMISU)
@@ -1105,6 +1221,35 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
     // -------------------------------------------------------------------------
 
     @Override
+    public void onServerClockSample(long serverTimestampMs, long clientWallNowMs) {
+        policy.updateServerClockSample(serverTimestampMs, clientWallNowMs);
+        MtlsWsClient.Listener ui = this.attachedUi;
+        if (ui != null) {
+            ui.onServerClockSample(serverTimestampMs, clientWallNowMs);
+        }
+    }
+
+    @Override
+    public void onServerHealth(long serverTimestampMs, WsEnvelope.ServerHealthSnapshot health) {
+        DiagnosticRetrospectiveStore.updateLatestServerHealth(serverTimestampMs, health);
+        MtlsWsClient.Listener ui = this.attachedUi;
+        if (ui != null) {
+            ui.onServerHealth(serverTimestampMs, health);
+        }
+    }
+
+    @Override
+    public void onServerCustomTitleSynced(
+            String sessionId, String customTitle, boolean customTitleLocked) {
+        SessionNameStore.syncServerCustomTitle(
+                appContext, sessionId, customTitle, customTitleLocked);
+        MtlsWsClient.Listener ui = this.attachedUi;
+        if (ui != null) {
+            ui.onServerCustomTitleSynced(sessionId, customTitle, customTitleLocked);
+        }
+    }
+
+    @Override
     public void onHandshaking(String host, int port) {
         policy.onTimerTick();
         notifyWatchUiObserver();
@@ -1116,6 +1261,15 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
 
     @Override
     public void onConnected(String host, int port, List<TerminalSessionModel> sessions) {
+        List<String> activeIds = new ArrayList<>(sessions.size());
+        for (int i = 0; i < sessions.size(); i++) {
+            activeIds.add(sessions.get(i).sessionId());
+        }
+        SessionNameStore.pruneStaleIds(appContext, activeIds);
+        DiagnosticRetrospectiveStore.recordEvent(
+                appContext,
+                "ws_connected",
+                "Authenticated session multiplexer (" + sessions.size() + " tabs)");
         clearTurnDedupForWorkingSessions(sessions, policy);
         List<String> workingIds = collectWorkingSessionIds();
         if (policy.isNotificationsEnabled()
@@ -1138,6 +1292,7 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
             resetBackgroundTrackingState();
         }
         policy.onSessionsStateChanged(workingIds);
+        syncNetworkCallbackRegistration();
         notifyWatchUiObserver();
         MtlsWsClient.Listener ui = this.attachedUi;
         if (ui != null) {
@@ -1170,6 +1325,7 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
             resetBackgroundTrackingState();
         }
         policy.onSessionsStateChanged(workingIds);
+        syncNetworkCallbackRegistration();
         notifyWatchUiObserver();
         MtlsWsClient.Listener ui = this.attachedUi;
         if (ui != null) {
@@ -1187,7 +1343,14 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
 
     @Override
     public void onOfflineReconnecting(int attempt, long nextDelayMs, String reason) {
+        if (attempt == 1 || attempt % 5 == 0) {
+            DiagnosticRetrospectiveStore.recordEvent(
+                    appContext,
+                    "ws_reconnect",
+                    "Attempt #" + attempt + " in " + nextDelayMs + "ms: " + reason);
+        }
         policy.onTimerTick();
+        syncNetworkCallbackRegistration();
         notifyWatchUiObserver();
         MtlsWsClient.Listener ui = this.attachedUi;
         if (ui != null) {
@@ -1197,6 +1360,8 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
 
     @Override
     public void onProtocolError(String diagnosticMessage) {
+        DiagnosticRetrospectiveStore.recordEvent(
+                appContext, "protocol_error", diagnosticMessage);
         MtlsWsClient.Listener ui = this.attachedUi;
         if (ui != null) {
             ui.onProtocolError(diagnosticMessage);
@@ -1205,6 +1370,8 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
 
     @Override
     public void onSecurityAlert(String fatalSecurityMessage) {
+        DiagnosticRetrospectiveStore.recordEvent(
+                appContext, "security_alert", fatalSecurityMessage);
         this.integrityVerifiedAllowed = false;
         onSignedOutOrLocked();
         MtlsWsClient.Listener ui = this.attachedUi;
@@ -1243,6 +1410,7 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
                         alert.activeCommand(),
                         alert.exitCode());
         boolean acceptedNew = policy.onSessionAlert(sig, collectWorkingSessionIds());
+        syncNetworkCallbackRegistration();
         notifyWatchUiObserver();
         if (!acceptedNew) {
             return;

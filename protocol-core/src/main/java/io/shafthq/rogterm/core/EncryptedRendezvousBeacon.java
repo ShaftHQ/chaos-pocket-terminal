@@ -1,10 +1,10 @@
 package io.shafthq.rogterm.core;
 
-import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
@@ -19,6 +19,7 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import javax.crypto.Cipher;
 import javax.crypto.Mac;
 import javax.crypto.spec.GCMParameterSpec;
@@ -26,21 +27,16 @@ import javax.crypto.spec.SecretKeySpec;
 import javax.net.ssl.HttpsURLConnection;
 
 /**
- * Zero-trust encrypted & SPKI-pinned ECDSA-signed rendezvous beacon allowing the Android client
- * to automatically discover the ROG daemon's latest {@code wss://*.trycloudflare.com} tunnel URL
- * across ROG reboots and ISP reconnects without any manual intervention or static domain setup.
- *
- * <p>Every published beacon is an opaque {@code RTB1.<spki>.<iv>.<ct>.<sig>} token:
- * <ul>
- *   <li>Channel topic: 160-bit SHA-256 digest of {@code (installationSaltHex | serverSpki | clientSpki)}</li>
- *   <li>Confidentiality & Integrity: {@code AES-256-GCM} keyed via {@code HKDF-SHA256} with topic AAD</li>
- *   <li>Authenticity: {@code SHA256withECDSA} (or {@code SHA256withRSA}) verified against the ROG's
- *       constant-time pinned {@code SERVER_SPKI_SHA256_HEX} before decryption</li>
- * </ul>
+ * Zero-trust encrypted and SPKI-pinned ECDSA-signed rendezvous beacon allowing the mobile client
+ * to discover the workstation daemon's latest {@code wss://} tunnel URL across reboots and ISP
+ * reconnects without plaintext metadata disclosure.
  */
 public final class EncryptedRendezvousBeacon {
 
     public static final String DEFAULT_RELAY_BASE_URL = "https://ntfy.sh";
+    public static final int MAX_BEACON_HTTP_BYTES = 256 * 1024;
+    public static final int MAX_BEACON_HTTP_LINES = 256;
+
     private static final String PREFIX = "RTB1";
     private static final String AES_GCM = "AES/GCM/NoPadding";
     private static final String HMAC_SHA256 = "HmacSHA256";
@@ -48,6 +44,7 @@ public final class EncryptedRendezvousBeacon {
     private static final int GCM_TAG_BITS = 128;
     private static final int HTTP_TIMEOUT_MS = 8_000;
     private static final long MAX_BEACON_AGE_MS = 48L * 3600L * 1000L;
+    private static final long MAX_BEACON_FUTURE_SKEW_MS = 300_000L;
 
     private EncryptedRendezvousBeacon() {
     }
@@ -67,6 +64,16 @@ public final class EncryptedRendezvousBeacon {
 
         public long timestampMs() {
             return timestampMs;
+        }
+
+        public DiscoveredEndpoint toDiscoveredEndpoint() {
+            return new DiscoveredEndpoint(wssUrl, timestampMs);
+        }
+    }
+
+    public record DiscoveredEndpoint(String wssUrl, long timestampMs) {
+        public VerifiedBeacon toVerifiedBeacon() {
+            return new VerifiedBeacon(wssUrl, timestampMs);
         }
     }
 
@@ -89,6 +96,9 @@ public final class EncryptedRendezvousBeacon {
             String clientSpkiSha256Hex) throws GeneralSecurityException {
         if (wssUrl == null || !wssUrl.startsWith("wss://")) {
             throw new IllegalArgumentException("Beacon wssUrl must start with wss://");
+        }
+        if (timestampMs <= 0L) {
+            throw new IllegalArgumentException("Beacon timestampMs must be > 0");
         }
         String serverSpkiHex = normalizeHex(serverIdentity.spkiSha256Hex());
         String topicId = deriveTopicId(installationSaltHex, serverSpkiHex, clientSpkiSha256Hex);
@@ -129,6 +139,9 @@ public final class EncryptedRendezvousBeacon {
             String pinnedServerSpkiSha256Hex,
             String clientSpkiSha256Hex,
             long nowMs) throws GeneralSecurityException {
+        if (nowMs <= 0L) {
+            throw new IllegalArgumentException("nowMs must be > 0, got " + nowMs);
+        }
         if (token == null || !token.startsWith(PREFIX + ".")) {
             throw new GeneralSecurityException("Invalid beacon prefix");
         }
@@ -159,12 +172,17 @@ public final class EncryptedRendezvousBeacon {
 
         // 1. Constant-time SPKI pin verification BEFORE touching ECDSA/AES!
         byte[] actualSpkiDigest = MessageDigest.getInstance("SHA-256").digest(spkiDer);
-        byte[] expectedSpkiDigest = LockHashEngine.decodeHex(normalizeHex(pinnedServerSpkiSha256Hex));
-        if (!MessageDigest.isEqual(actualSpkiDigest, expectedSpkiDigest)) {
+        final byte[] expectedSpkiDigest;
+        try {
+            expectedSpkiDigest = LockHashEngine.decodeHex(normalizeHex(pinnedServerSpkiSha256Hex));
+        } catch (IllegalArgumentException e) {
+            throw new GeneralSecurityException("Invalid pinned server SPKI hex", e);
+        }
+        if (expectedSpkiDigest.length != 32 || !MessageDigest.isEqual(actualSpkiDigest, expectedSpkiDigest)) {
             throw new GeneralSecurityException("Beacon SPKI SHA-256 pin mismatch");
         }
 
-        // 2. Verify ROG static signature over the entire encrypted envelope
+        // 2. Verify workstation static signature over the entire encrypted envelope
         String serverSpkiHex = normalizeHex(pinnedServerSpkiSha256Hex);
         String topicId = deriveTopicId(installationSaltHex, serverSpkiHex, clientSpkiSha256Hex);
         String signedTranscript = PREFIX + "|" + topicId + "|" + spkiB64 + "|" + ivB64 + "|" + ctB64;
@@ -208,7 +226,7 @@ public final class EncryptedRendezvousBeacon {
         } catch (NumberFormatException e) {
             throw new GeneralSecurityException("Invalid beacon timestamp", e);
         }
-        if (nowMs > 0L && (ts < nowMs - MAX_BEACON_AGE_MS || ts > nowMs + 300_000L)) {
+        if (ts <= 0L || !ClockSkewValidator.isWithinWindow(nowMs, ts, MAX_BEACON_AGE_MS, MAX_BEACON_FUTURE_SKEW_MS)) {
             throw new GeneralSecurityException("Expired or future-skewed beacon timestamp");
         }
         String wssUrl = plaintext.substring(sep + 1).trim();
@@ -222,23 +240,33 @@ public final class EncryptedRendezvousBeacon {
             String relayBaseUrl,
             String topicId,
             String sealedToken) throws IOException {
-        String base = (relayBaseUrl == null || relayBaseUrl.trim().isEmpty())
-                ? DEFAULT_RELAY_BASE_URL
-                : relayBaseUrl.trim();
-        if (base.endsWith("/")) {
-            base = base.substring(0, base.length() - 1);
+        publishBeaconHttps(relayBaseUrl, topicId, sealedToken, HTTP_TIMEOUT_MS);
+    }
+
+    public static void publishBeaconHttps(
+            String relayBaseUrl,
+            String topic,
+            String beaconEnvelopeJson,
+            int timeoutMs) throws IOException {
+        if (topic == null || topic.trim().isEmpty()) {
+            throw new IllegalArgumentException("Beacon topic must not be null or empty");
         }
-        URL url = new URL(base + "/" + topicId);
+        if (beaconEnvelopeJson == null || beaconEnvelopeJson.isEmpty()) {
+            throw new IllegalArgumentException("Beacon payload must not be null or empty");
+        }
+        String base = normalizeHttpsRelayBaseUrl(relayBaseUrl);
+        int effTimeout = timeoutMs > 0 ? timeoutMs : HTTP_TIMEOUT_MS;
+        URL url = URI.create(base + "/" + topic.trim()).toURL();
         HttpsURLConnection conn = (HttpsURLConnection) url.openConnection();
         try {
-            conn.setConnectTimeout(HTTP_TIMEOUT_MS);
-            conn.setReadTimeout(HTTP_TIMEOUT_MS);
+            conn.setConnectTimeout(effTimeout);
+            conn.setReadTimeout(effTimeout);
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
             conn.setUseCaches(false);
             conn.setRequestProperty("Content-Type", "text/plain; charset=utf-8");
             conn.setRequestProperty("Cache", "yes");
-            byte[] body = sealedToken.getBytes(StandardCharsets.US_ASCII);
+            byte[] body = beaconEnvelopeJson.getBytes(StandardCharsets.US_ASCII);
             conn.setFixedLengthStreamingMode(body.length);
             try (OutputStream os = conn.getOutputStream()) {
                 os.write(body);
@@ -258,40 +286,70 @@ public final class EncryptedRendezvousBeacon {
             String installationSaltHex,
             String pinnedServerSpkiSha256Hex,
             String clientSpkiSha256Hex) throws IOException {
-        String base = (relayBaseUrl == null || relayBaseUrl.trim().isEmpty())
-                ? DEFAULT_RELAY_BASE_URL
-                : relayBaseUrl.trim();
-        if (base.endsWith("/")) {
-            base = base.substring(0, base.length() - 1);
+        return fetchLatestVerifiedBeaconInternal(
+                relayBaseUrl,
+                installationSaltHex,
+                pinnedServerSpkiSha256Hex,
+                clientSpkiSha256Hex,
+                System.currentTimeMillis(),
+                HTTP_TIMEOUT_MS);
+    }
+
+    public static DiscoveredEndpoint fetchLatestVerifiedBeaconHttps(
+            String relayBaseUrl,
+            String installationSaltHex,
+            String rogHardwareLockHashHex,
+            String expectedServerSpkiSha256Hex,
+            long nowMs,
+            int timeoutMs) throws IOException, GeneralSecurityException {
+        if (nowMs <= 0L) {
+            throw new IllegalArgumentException("nowMs must be > 0, got " + nowMs);
         }
-        String topicId = deriveTopicId(installationSaltHex, pinnedServerSpkiSha256Hex, clientSpkiSha256Hex);
-        URL url = new URL(base + "/" + topicId + "/raw?poll=1&since=24h");
+        if (expectedServerSpkiSha256Hex == null || expectedServerSpkiSha256Hex.trim().isEmpty()) {
+            throw new GeneralSecurityException("expectedServerSpkiSha256Hex must not be null or blank");
+        }
+        VerifiedBeacon verified = fetchLatestVerifiedBeaconInternal(
+                relayBaseUrl,
+                installationSaltHex,
+                expectedServerSpkiSha256Hex,
+                rogHardwareLockHashHex,
+                nowMs,
+                timeoutMs);
+        return verified == null ? null : verified.toDiscoveredEndpoint();
+    }
+
+    private static VerifiedBeacon fetchLatestVerifiedBeaconInternal(
+            String relayBaseUrl,
+            String installationSaltHex,
+            String pinnedServerSpkiSha256Hex,
+            String peerBindingHex,
+            long nowMs,
+            int timeoutMs) throws IOException {
+        if (nowMs <= 0L) {
+            throw new IllegalArgumentException("nowMs must be > 0, got " + nowMs);
+        }
+        String base = normalizeHttpsRelayBaseUrl(relayBaseUrl);
+        int effTimeout = timeoutMs > 0 ? timeoutMs : HTTP_TIMEOUT_MS;
+        String topicId = deriveTopicId(installationSaltHex, pinnedServerSpkiSha256Hex, peerBindingHex);
+        URL url = URI.create(base + "/" + topicId + "/raw?poll=1&since=24h").toURL();
         HttpsURLConnection conn = (HttpsURLConnection) url.openConnection();
-        List<String> lines = new ArrayList<>();
+        final List<String> lines;
         try {
-            conn.setConnectTimeout(HTTP_TIMEOUT_MS);
-            conn.setReadTimeout(HTTP_TIMEOUT_MS);
+            conn.setConnectTimeout(effTimeout);
+            conn.setReadTimeout(effTimeout);
             conn.setRequestMethod("GET");
             conn.setUseCaches(false);
             int code = conn.getResponseCode();
             if (code < 200 || code >= 300) {
                 throw new IOException("Beacon poll HTTP " + code);
             }
-            try (InputStream in = conn.getInputStream();
-                 BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    String trimmed = line.trim();
-                    if (trimmed.startsWith(PREFIX + ".")) {
-                        lines.add(trimmed);
-                    }
-                }
+            try (InputStream in = conn.getInputStream()) {
+                lines = readBoundedBeaconLines(in, MAX_BEACON_HTTP_BYTES, MAX_BEACON_HTTP_LINES);
             }
         } finally {
             conn.disconnect();
         }
 
-        long now = System.currentTimeMillis();
         VerifiedBeacon freshest = null;
         for (int i = lines.size() - 1; i >= 0; i--) {
             try {
@@ -299,8 +357,8 @@ public final class EncryptedRendezvousBeacon {
                         lines.get(i),
                         installationSaltHex,
                         pinnedServerSpkiSha256Hex,
-                        clientSpkiSha256Hex,
-                        now);
+                        peerBindingHex,
+                        nowMs);
                 if (freshest == null || candidate.timestampMs() >= freshest.timestampMs()) {
                     freshest = candidate;
                 }
@@ -309,6 +367,61 @@ public final class EncryptedRendezvousBeacon {
             }
         }
         return freshest;
+    }
+
+    static String normalizeHttpsRelayBaseUrl(String relayBaseUrl) {
+        String base = (relayBaseUrl == null || relayBaseUrl.trim().isEmpty())
+                ? DEFAULT_RELAY_BASE_URL
+                : relayBaseUrl.trim();
+        while (base.endsWith("/")) {
+            base = base.substring(0, base.length() - 1);
+        }
+        if (!base.toLowerCase(Locale.ROOT).startsWith("https://")) {
+            throw new IllegalArgumentException("Beacon relayBaseUrl must use https:// scheme");
+        }
+        return base;
+    }
+
+    static List<String> readBoundedBeaconLines(InputStream in, int maxBytes, int maxLines) throws IOException {
+        Objects.requireNonNull(in, "InputStream must not be null");
+        ByteArrayOutputStream rawBuf = new ByteArrayOutputStream(Math.min(maxBytes, 4096));
+        byte[] chunk = new byte[4096];
+        int totalBytes = 0;
+        int n;
+        while ((n = in.read(chunk)) != -1) {
+            totalBytes += n;
+            if (totalBytes > maxBytes) {
+                throw new IOException("Beacon HTTP response exceeds " + maxBytes + "-byte cap");
+            }
+            rawBuf.write(chunk, 0, n);
+        }
+        String text = rawBuf.toString(StandardCharsets.UTF_8);
+        if (text.isEmpty()) {
+            return List.of();
+        }
+        List<String> beaconLines = new ArrayList<>();
+        int totalNonEmptyLines = 0;
+        int start = 0;
+        int len = text.length();
+        while (start <= len) {
+            int nl = text.indexOf('\n', start);
+            int end = (nl >= 0) ? nl : len;
+            String trimmed = text.substring(start, end).trim();
+            if (!trimmed.isEmpty()) {
+                totalNonEmptyLines++;
+                if (totalNonEmptyLines > maxLines) {
+                    throw new IOException("Beacon HTTP response exceeds " + maxLines + "-line cap");
+                }
+                if (trimmed.startsWith(PREFIX + ".")) {
+                    beaconLines.add(trimmed);
+                }
+            }
+            if (nl < 0) {
+                break;
+            }
+            start = nl + 1;
+        }
+        return beaconLines;
     }
 
     private static byte[] deriveBeaconAes256Key(

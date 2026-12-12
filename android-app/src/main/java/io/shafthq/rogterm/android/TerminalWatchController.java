@@ -369,7 +369,8 @@ final class TerminalWatchController implements MtlsWsClient.Listener, WatchLifec
                                 existingPrefs.scalePolicy(),
                                 "",
                                 existingPrefs.autoWatchEnabled(),
-                                existingPrefs.notifPromptShownOnce())
+                                existingPrefs.notifPromptShownOnce(),
+                                existingPrefs.autoFollowEnabled())
                         : null;
         diskCache.saveSessionsAsync(Collections.emptyList(), scrubbedPrefs);
         if (notificationManager != null) {

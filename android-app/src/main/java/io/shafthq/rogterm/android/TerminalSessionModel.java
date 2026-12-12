@@ -792,6 +792,6 @@ public final class TerminalSessionModel {
         if (!last.isEmpty()) {
             return last;
         }
-        return running ? "Ready on ROG (" + backend + ")" : "Exited (" + exitCode + ")";
+        return running ? "" : "Exited (" + exitCode + ")";
     }
 }

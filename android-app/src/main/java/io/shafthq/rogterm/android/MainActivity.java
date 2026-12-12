@@ -183,7 +183,8 @@ public final class MainActivity extends Activity
     private String activeSessionId = null;
     private boolean rawInputMode = false;
     private boolean headedSpawnMode = true;
-    private TextView emptySpawnModeChip;
+    private boolean globalAutoFollowEnabled = true;
+    private Runnable activeSettingsWatchRefresh = null;
     private boolean suppressRawWatcher = false;
     private boolean partialBannerDismissed = false;
     private boolean imeVisible = false;
@@ -247,38 +248,27 @@ public final class MainActivity extends Activity
     private LinearLayout mainTerminalColumn;
     private VerticalTabDrawerView verticalTabDrawer;
 
-    // Top App Bar & Anchored Aa / Fit Quick-Zoom Bar
+    // Top App Bar
     private LinearLayout topAppBarLayout;
     private View topBarBorderView;
     private LinearLayout composerDockLayout;
     private View composerDockTopBorder;
     private FrameLayout tabBtnTouch;
     private LinearLayout topTitleCol;
-    private TextView topQuickAddBtn;
-    private TextView topSettingsBtn;
+    private ImageView topQuickAddBtn;
+    private ImageView topSettingsBtn;
     private TextView tabCounterSquareText;
     private GradientDrawable tabCounterSquareBg;
     private View unreadTabDotView;
     private GradientDrawable unreadTabDotBg;
     private TextView topSessionTitleView;
-    private ImageView topTitleRenameIconView;
     private TextView topSessionStatePillView;
     private GradientDrawable topSessionStatePillBg;
     private TextView topSessionCwdView;
-    private TextView topCopyBtn;
-    private FrameLayout watchBellTopBtn;
-    private GradientDrawable watchBellPillBg;
-    private ImageView watchBellIconView;
-    private View watchBellWorkingDotView;
+    private ImageView topCopyBtn;
     private TextView foregroundAlertHudChip;
     private GradientDrawable foregroundAlertHudBg;
     private final Runnable hideForegroundAlertHudRunnable = this::dismissForegroundAlertHudChip;
-    private TextView zoomFitTopBtn;
-    private GradientDrawable zoomFitTopBtnBg;
-    private HorizontalScrollView zoomControlBarScroll;
-    private TextView zoomResetBtn;
-    private TextView zoomFitSyncToggleBtn;
-    private TextView zoomPolicyBtn;
     private TextView ultrawideSyncBanner;
     private LinearLayout topHandshakeBannerView;
     private TextView topHandshakeBannerText;
@@ -574,7 +564,7 @@ public final class MainActivity extends Activity
                 diskCache.clearNow();
                 wsClient.clearSessions();
             }
-            watchController.attachUi(this, this::updateWatchBellUi);
+            watchController.attachUi(this, this::notifySettingsWatchRefresh);
 
             // Restore persisted font/scaling/watch preferences & offline disk session snapshots FIRST
             TerminalSessionDiskCache.WorkspacePrefs prefs = diskCache.loadPrefs();
@@ -590,6 +580,7 @@ public final class MainActivity extends Activity
                 }
                 autoWatchEnabled = prefs.autoWatchEnabled();
                 notifPromptShownOnce = prefs.notifPromptShownOnce();
+                globalAutoFollowEnabled = prefs.autoFollowEnabled();
                 watchController.setAutoWatchEnabled(autoWatchEnabled);
             }
 
@@ -633,8 +624,6 @@ public final class MainActivity extends Activity
             terminalAdapter.setThemePalette(activePalette);
             terminalAdapter.setFontSizeSp(effectiveFontSp);
             applyThemeToAllViews();
-            syncSpawnModeUi();
-            updateWatchBellUi();
             updateZoomAndFitUi(wsClient.getSession(activeSessionId));
             setContentView(rootInsetsContainer);
             installWindowInsetsHandling();
@@ -718,7 +707,6 @@ public final class MainActivity extends Activity
                 watchStartedForCurrentResume = true;
                 watchController.onActivityStarted(true);
                 applyPendingDeepLinkIfAvailable();
-                updateWatchBellUi();
                 return;
             }
             evaluateIntegrityAndBoot(intent);
@@ -744,7 +732,6 @@ public final class MainActivity extends Activity
                 if (activeSessionId != null) {
                     watchController.dismissAlertForSession(activeSessionId);
                 }
-                updateWatchBellUi();
             }
         } catch (Throwable t) {
             persistLastCrashTraceQuietly(getApplicationContext(), Thread.currentThread(), t);
@@ -777,7 +764,7 @@ public final class MainActivity extends Activity
                     watchController.dismissAlertForSession(activeSessionId);
                 }
                 applyPendingDeepLinkIfAvailable();
-                updateWatchBellUi();
+                notifySettingsWatchRefresh();
             }
             if (pendingUiRefreshOnResume) {
                 pendingUiRefreshOnResume = false;
@@ -845,11 +832,11 @@ public final class MainActivity extends Activity
                     watchController.setWatchPinned(true);
                     persistWorkspacePrefsOnly();
                     showWatchStatusFeedback(
-                            "🔔 Watch pinned (60m) — notifies on input or finish");
+                            "Watch pinned (60m) — notifies on input or finish");
                 }
-                updateWatchBellUi();
+                notifySettingsWatchRefresh();
             } else {
-                updateWatchBellUi();
+                notifySettingsWatchRefresh();
                 if (wantPin
                         && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                         && !shouldShowRequestPermissionRationale(
@@ -896,6 +883,7 @@ public final class MainActivity extends Activity
             }
         }
         activeModalDialog = null;
+        activeSettingsWatchRefresh = null;
         activeActionMode = null;
         unregisterPredictiveBackIfSupported();
         if (foregroundAlertHudChip != null) {
@@ -931,10 +919,6 @@ public final class MainActivity extends Activity
     @SuppressWarnings("deprecation")
     @Override
     public void onBackPressed() {
-        if (zoomControlBarScroll != null && zoomControlBarScroll.getVisibility() == View.VISIBLE) {
-            zoomControlBarScroll.setVisibility(View.GONE);
-            return;
-        }
         if (verticalTabDrawer != null
                 && !verticalTabDrawer.isPinnedMode()
                 && verticalTabDrawer.isDrawerOpen()) {
@@ -956,6 +940,16 @@ public final class MainActivity extends Activity
             }
         }
         return fallbackBottomLock;
+    }
+
+    private boolean shouldAutoFollowNow() {
+        return globalAutoFollowEnabled && activeBottomLock().shouldAutoFollow();
+    }
+
+    private void notifySettingsWatchRefresh() {
+        if (activeSettingsWatchRefresh != null) {
+            activeSettingsWatchRefresh.run();
+        }
     }
 
     private boolean isActiveInAltScreen() {
@@ -980,6 +974,7 @@ public final class MainActivity extends Activity
         dialog.setOnDismissListener(d -> {
             if (activeModalDialog == dialog) {
                 activeModalDialog = null;
+                activeSettingsWatchRefresh = null;
             }
         });
         try {
@@ -994,10 +989,7 @@ public final class MainActivity extends Activity
     private void registerPredictiveBackIfSupported() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             OnBackInvokedCallback cb = () -> {
-                if (zoomControlBarScroll != null
-                        && zoomControlBarScroll.getVisibility() == View.VISIBLE) {
-                    zoomControlBarScroll.setVisibility(View.GONE);
-                } else if (verticalTabDrawer != null
+                if (verticalTabDrawer != null
                         && !verticalTabDrawer.isPinnedMode()
                         && verticalTabDrawer.isDrawerOpen()) {
                     verticalTabDrawer.closeDrawer();
@@ -1026,7 +1018,8 @@ public final class MainActivity extends Activity
                 scalePolicy,
                 activeSessionId,
                 autoWatchEnabled,
-                notifPromptShownOnce);
+                notifPromptShownOnce,
+                globalAutoFollowEnabled);
     }
 
     private void persistWorkspacePrefsOnly() {
@@ -1048,7 +1041,9 @@ public final class MainActivity extends Activity
                     .append('|')
                     .append(prefs.autoWatchEnabled())
                     .append('|')
-                    .append(prefs.notifPromptShownOnce());
+                    .append(prefs.notifPromptShownOnce())
+                    .append('|')
+                    .append(prefs.autoFollowEnabled());
         }
         sb.append("#n=").append(sessions != null ? sessions.size() : 0);
         if (sessions != null) {
@@ -1203,7 +1198,6 @@ public final class MainActivity extends Activity
             lastSnapshotSignature =
                     computeWorkspaceSnapshotSignature(
                             Collections.emptyList(), currentWorkspacePrefs());
-            updateWatchBellUi();
             permissionReasonView.setText(integrity.failureReason());
             permissionDiagCodeView.setText("Diagnostic Hash: " + integrity.diagnosticCode());
             transitionToState(UiState.PERMISSION_DENIED);
@@ -1248,7 +1242,6 @@ public final class MainActivity extends Activity
             lastSnapshotSignature =
                     computeWorkspaceSnapshotSignature(
                             Collections.emptyList(), currentWorkspacePrefs());
-            updateWatchBellUi();
             unauthHostInput.setText(deviceGuard.loadRogHost());
             unauthPortInput.setText(Integer.toString(deviceGuard.loadRogPort()));
             transitionToState(UiState.UNAUTHENTICATED);
@@ -1316,7 +1309,7 @@ public final class MainActivity extends Activity
                     lastInsetBottom = combined.bottom;
                     v.setPadding(combined.left, combined.top, combined.right, combined.bottom);
                     if (activityStarted
-                            && activeBottomLock().shouldAutoFollow()
+                            && shouldAutoFollowNow()
                             && terminalListView != null
                             && terminalAdapter != null) {
                         jumpToBottomDeterministically();
@@ -1348,7 +1341,7 @@ public final class MainActivity extends Activity
             lastInsetBottom = bottomInset;
             v.setPadding(leftInset, topInset, rightInset, bottomInset);
             if (activityStarted
-                    && activeBottomLock().shouldAutoFollow()
+                    && shouldAutoFollowNow()
                     && terminalListView != null
                     && terminalAdapter != null) {
                 jumpToBottomDeterministically();
@@ -1619,7 +1612,7 @@ public final class MainActivity extends Activity
                         "Save Endpoint", COLOR_ELEVATED, COLOR_OPTICAL_WHITE, COLOR_BORDER);
         saveEndpointBtn.setOnClickListener(v -> {
             saveEndpointFromInputs(unauthHostInput, unauthPortInput);
-            Toast.makeText(this, "Saved encrypted ROG endpoint in Keystore", Toast.LENGTH_SHORT)
+            Toast.makeText(this, "Saved encrypted server endpoint in Keystore", Toast.LENGTH_SHORT)
                     .show();
         });
         btnRow.addView(
@@ -1734,30 +1727,6 @@ public final class MainActivity extends Activity
         return Math.min(maxDp, baseSp * safeScale);
     }
 
-    static String formatTopBarAutoFitLabel(int cols, int screenWidthDp, float fontScale) {
-        return shouldUseCompactTopBarChrome(screenWidthDp, fontScale)
-                ? (cols + "c")
-                : ("Fit " + cols + "c");
-    }
-
-    static int computeTopBarTitleColInnerWidthDp(
-            int viewportWidthDp, float fontScale, int autoFitCols, boolean autoFitActive) {
-        boolean compact = shouldUseCompactTopBarChrome(viewportWidthDp, fontScale);
-        int barHorizPadDp = compact ? 4 : 12;
-        int titleHorizPadDp = compact ? 4 : 8;
-        int fitHorizPadDp = compact ? 8 : 16;
-        int fitMarginEndDp = compact ? 0 : 2;
-        float badgeTextDp = cappedTopBarBadgeTextDp(11.5f, fontScale, 12.5f);
-        String label =
-                autoFitActive
-                        ? formatTopBarAutoFitLabel(autoFitCols, viewportWidthDp, fontScale)
-                        : "Aa";
-        int fitTextWidthDp = Math.round(label.length() * (badgeTextDp * 0.62f) + fitHorizPadDp);
-        int slotFitDp = Math.max(48, fitTextWidthDp) + fitMarginEndDp;
-        int fixedControlsDp = barHorizPadDp + 48 + 48 + slotFitDp + 48 + 48;
-        return viewportWidthDp - fixedControlsDp - titleHorizPadDp;
-    }
-
     static final class AccessibleButtonFrameLayout extends FrameLayout {
         private final String clickActionLabel;
         private final String longClickActionLabel;
@@ -1830,7 +1799,7 @@ public final class MainActivity extends Activity
         if (topSessionTitleView != null) {
             topSessionTitleView.setTextSize(
                     TypedValue.COMPLEX_UNIT_DIP,
-                    cappedTopBarBadgeTextDp(14f, fontScale, 16f));
+                    cappedTopBarBadgeTextDp(15f, fontScale, 16.5f));
         }
         if (topSessionStatePillView != null) {
             topSessionStatePillView.setTextSize(
@@ -1841,33 +1810,6 @@ public final class MainActivity extends Activity
             topSessionCwdView.setTextSize(
                     TypedValue.COMPLEX_UNIT_DIP,
                     cappedTopBarBadgeTextDp(10.5f, fontScale, 12f));
-        }
-        if (zoomFitTopBtn != null) {
-            int fitSidePad = compact ? dp(4) : dp(8);
-            zoomFitTopBtn.setPadding(fitSidePad, dp(4), fitSidePad, dp(4));
-            zoomFitTopBtn.setTextSize(
-                    TypedValue.COMPLEX_UNIT_DIP,
-                    cappedTopBarBadgeTextDp(11.5f, fontScale, 12.5f));
-            ViewGroup.LayoutParams rawLp = zoomFitTopBtn.getLayoutParams();
-            if (rawLp instanceof LinearLayout.LayoutParams zLp) {
-                zLp.setMarginEnd(compact ? 0 : dp(2));
-                zoomFitTopBtn.setLayoutParams(zLp);
-            }
-        }
-        if (topQuickAddBtn != null) {
-            topQuickAddBtn.setTextSize(
-                    TypedValue.COMPLEX_UNIT_DIP,
-                    cappedTopBarBadgeTextDp(21f, fontScale, 22f));
-        }
-        if (topCopyBtn != null) {
-            topCopyBtn.setTextSize(
-                    TypedValue.COMPLEX_UNIT_DIP,
-                    cappedTopBarBadgeTextDp(15f, fontScale, 17f));
-        }
-        if (topSettingsBtn != null) {
-            topSettingsBtn.setTextSize(
-                    TypedValue.COMPLEX_UNIT_DIP,
-                    cappedTopBarBadgeTextDp(17f, fontScale, 19f));
         }
     }
 
@@ -1925,12 +1867,15 @@ public final class MainActivity extends Activity
 
         topAppBarLayout.addView(tabBtnTouch, new LinearLayout.LayoutParams(dp(48), dp(48)));
 
+        ThemePalette pal = activePalette != null ? activePalette : ThemePalette.DARK;
+        float density = getResources().getDisplayMetrics().density;
+
         topTitleCol = new LinearLayout(this);
         topTitleCol.setOrientation(LinearLayout.VERTICAL);
-        topTitleCol.setPadding(dp(4), dp(2), dp(4), dp(2));
+        topTitleCol.setPadding(dp(4), dp(2), dp(6), dp(2));
         topTitleCol.setClickable(true);
         topTitleCol.setFocusable(true);
-        topTitleCol.setContentDescription("Active chat title. Tap to rename chat");
+        topTitleCol.setContentDescription("Active session title. Tap to rename session");
         topTitleCol.setOnClickListener(v -> {
             TerminalSessionModel cur =
                     (wsClient != null && activeSessionId != null)
@@ -1941,218 +1886,102 @@ public final class MainActivity extends Activity
             }
         });
 
-        LinearLayout topTitleRow = new LinearLayout(this);
-        topTitleRow.setOrientation(LinearLayout.HORIZONTAL);
-        topTitleRow.setGravity(Gravity.CENTER_VERTICAL);
-
         topSessionTitleView = new TextView(this);
         topSessionTitleView.setText("Chaos Terminal");
-        topSessionTitleView.setTextColor(COLOR_OPTICAL_WHITE);
+        topSessionTitleView.setTextColor(pal.textPrimary);
         topSessionTitleView.setTypeface(Typeface.DEFAULT_BOLD);
-        topSessionTitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        topSessionTitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
         topSessionTitleView.setSingleLine(true);
         topSessionTitleView.setEllipsize(TextUtils.TruncateAt.END);
-        topTitleRow.addView(
+        topTitleCol.addView(
                 topSessionTitleView,
                 new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        0f));
-
-        topTitleRenameIconView = new ImageView(this);
-        topTitleRenameIconView.setImageDrawable(
-                TerminalVectorIcons.createEditPencilDrawable(
-                        getResources().getDisplayMetrics().density, COLOR_MUTED));
-        topTitleRenameIconView.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        topTitleRenameIconView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        LinearLayout.LayoutParams renameIconLp = new LinearLayout.LayoutParams(dp(13), dp(13));
-        renameIconLp.setMarginStart(dp(5));
-        topTitleRow.addView(topTitleRenameIconView, renameIconLp);
-        topTitleCol.addView(topTitleRow);
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT));
 
         LinearLayout topSubtitleRow = new LinearLayout(this);
         topSubtitleRow.setOrientation(LinearLayout.HORIZONTAL);
         topSubtitleRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams subtitleRowLp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+        subtitleRowLp.topMargin = dp(2);
 
         topSessionStatePillView = new TextView(this);
-        topSessionStatePillView.setText("○ Idle");
-        topSessionStatePillView.setTextColor(activePalette.textMuted);
+        topSessionStatePillView.setText("Idle");
+        topSessionStatePillView.setTextColor(pal.textMuted);
         topSessionStatePillView.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         topSessionStatePillView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
         topSessionStatePillView.setSingleLine(true);
-        topSessionStatePillView.setPadding(dp(5), dp(1), dp(5), dp(1));
+        topSessionStatePillView.setPadding(dp(6), dp(1), dp(6), dp(1));
         topSessionStatePillBg = new GradientDrawable();
-        topSessionStatePillBg.setColor(activePalette.bgElevated);
+        topSessionStatePillBg.setColor(pal.bgElevated);
         topSessionStatePillBg.setCornerRadius(dp(6));
-        topSessionStatePillBg.setStroke(dp(1), activePalette.divider);
+        topSessionStatePillBg.setStroke(dp(1), pal.divider);
         topSessionStatePillView.setBackground(topSessionStatePillBg);
         topSessionStatePillView.setVisibility(View.GONE);
         LinearLayout.LayoutParams statePillLp =
                 new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT);
-        statePillLp.setMarginEnd(dp(5));
+        statePillLp.setMarginEnd(dp(6));
         topSubtitleRow.addView(topSessionStatePillView, statePillLp);
 
         topSessionCwdView = new TextView(this);
-        topSessionCwdView.setText("🔒 TLSv1.3 • ~/ • 80×24");
-        topSessionCwdView.setTextColor(activePalette.textMuted);
+        topSessionCwdView.setTextColor(pal.textMuted);
         topSessionCwdView.setTypeface(Typeface.MONOSPACE);
         topSessionCwdView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
         topSessionCwdView.setSingleLine(true);
-        topSessionCwdView.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        topSessionCwdView.setEllipsize(TextUtils.TruncateAt.END);
+        topSessionCwdView.setVisibility(View.GONE);
         topSubtitleRow.addView(
                 topSessionCwdView,
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        topTitleCol.addView(topSubtitleRow);
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT));
+        topTitleCol.addView(topSubtitleRow, subtitleRowLp);
 
         topAppBarLayout.addView(
                 topTitleCol,
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        watchBellTopBtn =
-                new AccessibleButtonFrameLayout(
-                        this, "pin 60-minute background watch", "open watch settings");
-        watchBellTopBtn.setMinimumWidth(dp(48));
-        watchBellTopBtn.setMinimumHeight(dp(48));
-        watchBellTopBtn.setContentDescription(
-                "Background watch: Auto. Tap to pin, long press for watch settings");
-        applyViewStateDescription(watchBellTopBtn, "Auto");
-        watchBellTopBtn.setOnClickListener(this::onWatchBellShortTap);
-        watchBellTopBtn.setOnLongClickListener(v -> {
-            v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
-            showWatchSettingsSheet();
-            return true;
-        });
-
-        FrameLayout watchPillInner = new FrameLayout(this);
-        watchBellPillBg = new GradientDrawable();
-        watchBellPillBg.setCornerRadius(dp(12));
-        watchBellPillBg.setColor(0x00000000);
-        watchPillInner.setBackground(watchBellPillBg);
-
-        watchBellIconView = new ImageView(this);
-        watchBellIconView.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        watchPillInner.addView(
-                watchBellIconView,
-                new FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER));
-
-        watchBellWorkingDotView = new View(this);
-        GradientDrawable watchDotBg = new GradientDrawable();
-        watchDotBg.setShape(GradientDrawable.OVAL);
-        watchDotBg.setColor(COLOR_EMERALD);
-        watchDotBg.setStroke(Math.max(1, dp(1)), COLOR_CARBON);
-        watchBellWorkingDotView.setBackground(watchDotBg);
-        watchBellWorkingDotView.setVisibility(View.GONE);
-        FrameLayout.LayoutParams watchDotLp =
-                new FrameLayout.LayoutParams(dp(7), dp(7), Gravity.TOP | Gravity.END);
-        watchDotLp.setMargins(0, dp(4), dp(4), 0);
-        watchPillInner.addView(watchBellWorkingDotView, watchDotLp);
-
-        watchBellTopBtn.addView(
-                watchPillInner,
-                new FrameLayout.LayoutParams(dp(34), dp(34), Gravity.CENTER));
-        topAppBarLayout.addView(watchBellTopBtn, new LinearLayout.LayoutParams(dp(48), dp(48)));
-
-        zoomFitTopBtn = new TextView(this);
-        zoomFitTopBtn.setText("Aa");
-        zoomFitTopBtn.setTextColor(COLOR_MUTED);
-        zoomFitTopBtn.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        zoomFitTopBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        zoomFitTopBtn.setGravity(Gravity.CENTER);
-        zoomFitTopBtn.setSingleLine(true);
-        zoomFitTopBtn.setMinWidth(dp(48));
-        zoomFitTopBtn.setMinimumWidth(dp(48));
-        zoomFitTopBtn.setMinHeight(dp(48));
-        zoomFitTopBtn.setMinimumHeight(dp(48));
-        zoomFitTopBtn.setPadding(dp(8), dp(4), dp(8), dp(4));
-        zoomFitTopBtnBg = roundedSurface(COLOR_ELEVATED, dp(12), dp(1), COLOR_BORDER);
-        zoomFitTopBtn.setBackground(zoomFitTopBtnBg);
-        zoomFitTopBtn.setContentDescription(
-                "Font size and column fit controls, long press to toggle Auto-Fit and PTY Sync");
-        zoomFitTopBtn.setOnClickListener(v -> toggleAnchoredZoomBar());
-        zoomFitTopBtn.setOnLongClickListener(v -> {
-            v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
-            instantToggleAutoFitOrPtySync();
-            return true;
-        });
-        LinearLayout.LayoutParams zoomBtnLp =
-                new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48));
-        zoomBtnLp.setMarginEnd(dp(2));
-        topAppBarLayout.addView(zoomFitTopBtn, zoomBtnLp);
-
-        topCopyBtn = createTopBarIconButton("📋", COLOR_MUTED, "Copy multiple terminal lines unbroken");
-        topCopyBtn.setMinWidth(dp(40));
-        topCopyBtn.setMinimumWidth(dp(40));
-        topCopyBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+        topCopyBtn = new ImageView(this);
+        topCopyBtn.setScaleType(ImageView.ScaleType.CENTER);
+        topCopyBtn.setImageDrawable(
+                TerminalVectorIcons.createCopyDrawable(density, pal.textMuted));
+        topCopyBtn.setContentDescription("Copy terminal lines unbroken");
+        topCopyBtn.setClickable(true);
+        topCopyBtn.setFocusable(true);
         topCopyBtn.setOnClickListener(v -> showMultiLineCopySheet(-1));
-        topAppBarLayout.addView(topCopyBtn, new LinearLayout.LayoutParams(dp(40), dp(48)));
+        topAppBarLayout.addView(topCopyBtn, new LinearLayout.LayoutParams(dp(44), dp(48)));
 
-        topQuickAddBtn = createTopBarIconButton("+", COLOR_ELECTRIC_CYAN, "New terminal");
-        topQuickAddBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 21f);
+        topQuickAddBtn = new ImageView(this);
+        topQuickAddBtn.setScaleType(ImageView.ScaleType.CENTER);
+        topQuickAddBtn.setImageDrawable(
+                TerminalVectorIcons.createPlusDrawable(density, pal.accentCyan));
+        topQuickAddBtn.setContentDescription("New terminal. Long press for custom options");
+        topQuickAddBtn.setClickable(true);
+        topQuickAddBtn.setFocusable(true);
         topQuickAddBtn.setOnClickListener(v -> onQuickNewTerminal());
         topQuickAddBtn.setOnLongClickListener(v -> {
             onCustomNewTerminalDialog();
             return true;
         });
-        topAppBarLayout.addView(topQuickAddBtn, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        topAppBarLayout.addView(topQuickAddBtn, new LinearLayout.LayoutParams(dp(44), dp(48)));
 
-        topSettingsBtn = createTopBarIconButton("⚙", COLOR_MUTED, "Connection settings");
-        topSettingsBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f);
-        topSettingsBtn.setOnClickListener(v -> showConnectionSettingsDialog());
-        topAppBarLayout.addView(topSettingsBtn, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        topSettingsBtn = new ImageView(this);
+        topSettingsBtn.setScaleType(ImageView.ScaleType.CENTER);
+        topSettingsBtn.setImageDrawable(
+                TerminalVectorIcons.createSettingsGearDrawable(density, pal.textMuted));
+        topSettingsBtn.setContentDescription("Settings");
+        topSettingsBtn.setClickable(true);
+        topSettingsBtn.setFocusable(true);
+        topSettingsBtn.setOnClickListener(v -> showUnifiedSettingsDialog());
+        topAppBarLayout.addView(topSettingsBtn, new LinearLayout.LayoutParams(dp(44), dp(48)));
 
         applyResponsiveTopBarChrome(getResources().getConfiguration());
         return topAppBarLayout;
-    }
-
-    private HorizontalScrollView buildAnchoredZoomControlBar() {
-        zoomControlBarScroll = new HorizontalScrollView(this);
-        zoomControlBarScroll.setHorizontalScrollBarEnabled(false);
-        zoomControlBarScroll.setElevation(dp(8));
-        zoomControlBarScroll.setBackground(
-                roundedSurface(COLOR_CARBON, dp(12), dp(1), COLOR_BORDER));
-        zoomControlBarScroll.setVisibility(View.GONE);
-
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(8), dp(4), dp(8), dp(6));
-
-        TextView minusBtn =
-                createToolbarKeyButton("A−", dp(48), "Decrease base terminal font size");
-        minusBtn.setOnClickListener(v -> adjustBaseFontSp(-0.5f));
-        addSpacedBarButton(row, minusBtn);
-
-        zoomResetBtn =
-                createToolbarKeyButton("Reset 11.5", dp(72), "Reset base font size to 11.5sp");
-        zoomResetBtn.setOnClickListener(v -> resetBaseFontSpToDefault());
-        addSpacedBarButton(row, zoomResetBtn);
-
-        TextView plusBtn =
-                createToolbarKeyButton("A+", dp(48), "Increase base terminal font size");
-        plusBtn.setOnClickListener(v -> adjustBaseFontSp(+0.5f));
-        addSpacedBarButton(row, plusBtn);
-
-        zoomFitSyncToggleBtn =
-                createToolbarKeyButton(
-                        "⇔ Sync",
-                        dp(84),
-                        "Toggle between Auto-Fit desktop columns and Mobile PTY Sync");
-        zoomFitSyncToggleBtn.setTextColor(COLOR_ELECTRIC_CYAN);
-        zoomFitSyncToggleBtn.setOnClickListener(v -> instantToggleAutoFitOrPtySync());
-        addSpacedBarButton(row, zoomFitSyncToggleBtn);
-
-        zoomPolicyBtn =
-                createToolbarKeyButton(
-                        "Policy: Auto-Fit",
-                        dp(96),
-                        "Cycle desktop column scaling policy");
-        zoomPolicyBtn.setOnClickListener(v -> cycleScalePolicy());
-        addSpacedBarButton(row, zoomPolicyBtn);
-
-        zoomControlBarScroll.addView(row);
-        return zoomControlBarScroll;
     }
 
     private TextView buildUltrawideSyncBanner() {
@@ -2274,7 +2103,7 @@ public final class MainActivity extends Activity
         partialReplayBannerView.setVisibility(View.GONE);
 
         TextView label = new TextView(this);
-        label.setText("⚡ Partial scrollback replay — attached to live ROG ring buffer");
+        label.setText("⚡ Partial scrollback replay — attached to live workstation ring buffer");
         label.setTextColor(COLOR_ELECTRIC_CYAN);
         label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         label.setSingleLine(true);
@@ -2560,20 +2389,6 @@ public final class MainActivity extends Activity
         esLp.topMargin = dp(8);
         emptySessionsCard.addView(emptySub, esLp);
 
-        emptySpawnModeChip =
-                createActionPillButton(
-                        "🖥 Mode: Headed (ROG Window)",
-                        COLOR_ELEVATED,
-                        COLOR_ELECTRIC_CYAN,
-                        COLOR_BORDER);
-        emptySpawnModeChip.setOnClickListener(v -> onToggleSpawnMode());
-        LinearLayout.LayoutParams modeChipLp =
-                new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT);
-        modeChipLp.topMargin = dp(14);
-        emptySessionsCard.addView(emptySpawnModeChip, modeChipLp);
-
         TextView spawnCtaBtn =
                 createActionPillButton(
                         "+  Spawn Chaos Terminal",
@@ -2609,7 +2424,7 @@ public final class MainActivity extends Activity
         loadingHandshakeCard.addView(pb, new LinearLayout.LayoutParams(dp(36), dp(36)));
 
         TextView hsTitle = new TextView(this);
-        hsTitle.setText("Negotiating mTLS 1.3 & ROG MAC Proof...");
+        hsTitle.setText("Negotiating mTLS 1.3 & Host MAC Proof...");
         hsTitle.setTextColor(COLOR_OPTICAL_WHITE);
         hsTitle.setTypeface(Typeface.DEFAULT_BOLD);
         hsTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
@@ -2644,13 +2459,6 @@ public final class MainActivity extends Activity
         topHudOverlay = new LinearLayout(this);
         topHudOverlay.setOrientation(LinearLayout.VERTICAL);
         topHudOverlay.setPadding(dp(8), dp(6), dp(8), 0);
-
-        LinearLayout.LayoutParams zoomOverlayLp =
-                new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT);
-        zoomOverlayLp.bottomMargin = dp(4);
-        topHudOverlay.addView(buildAnchoredZoomControlBar(), zoomOverlayLp);
 
         LinearLayout.LayoutParams alertHudLp =
                 new LinearLayout.LayoutParams(
@@ -2759,7 +2567,7 @@ public final class MainActivity extends Activity
                         if (wasUnmeasured && viewportMeasured) {
                             refreshActiveSessionViewport(false, true);
                         }
-                        if (newH < oldH && oldH > 0 && activeBottomLock().shouldAutoFollow()) {
+                        if (newH < oldH && oldH > 0 && shouldAutoFollowNow()) {
                             jumpToBottomDeterministically();
                         }
                     }
@@ -2826,7 +2634,7 @@ public final class MainActivity extends Activity
                     || terminalListView.getPaddingBottom() != targetPadBottom) {
                 terminalListView.setPadding(0, targetPadTop, 0, targetPadBottom);
             }
-            if (activeBottomLock().shouldAutoFollow() && !activeListTouchDown) {
+            if (shouldAutoFollowNow() && !activeListTouchDown) {
                 jumpToBottomDeterministically();
             } else {
                 syncJumpPillUi();
@@ -4272,10 +4080,6 @@ public final class MainActivity extends Activity
                         new GestureDetector.SimpleOnGestureListener() {
                             @Override
                             public boolean onSingleTapConfirmed(MotionEvent e) {
-                                if (zoomControlBarScroll != null
-                                        && zoomControlBarScroll.getVisibility() == View.VISIBLE) {
-                                    zoomControlBarScroll.setVisibility(View.GONE);
-                                }
                                 if (rawInputMode) {
                                     focusAndShowSoftKeyboard();
                                     return true;
@@ -4609,17 +4413,6 @@ public final class MainActivity extends Activity
         return rows <= 0 ? 24 : Math.max(8, Math.min(120, rows));
     }
 
-    private void toggleAnchoredZoomBar() {
-        if (zoomControlBarScroll == null) {
-            return;
-        }
-        boolean show = zoomControlBarScroll.getVisibility() != View.VISIBLE;
-        zoomControlBarScroll.setVisibility(show ? View.VISIBLE : View.GONE);
-        if (show) {
-            updateZoomAndFitUi(wsClient != null ? wsClient.getSession(activeSessionId) : null);
-        }
-    }
-
     private void adjustBaseFontSp(float deltaSp) {
         baseFontSp = sanitizeBaseFontSp(baseFontSp + deltaSp);
         if (scalePolicy == ScalePolicy.LOCK_AUTO_FIT) {
@@ -4680,7 +4473,7 @@ public final class MainActivity extends Activity
                 }, 120L);
             }
             if (scalePolicy == ScalePolicy.ALWAYS_SYNC_ON_FOCUS) {
-                scalePolicy = ScalePolicy.AUTO_FIT_UNTIL_INPUT;
+                scalePolicy = ScalePolicy.LOCK_AUTO_FIT;
             }
             recalculateViewportAndArbitrate(false, false);
             refreshActiveSessionViewport(false, true);
@@ -4690,100 +4483,9 @@ public final class MainActivity extends Activity
         }
     }
 
-    private void instantToggleAutoFitOrPtySync() {
-        TerminalSessionModel active =
-                wsClient != null ? wsClient.getSession(activeSessionId) : null;
-        if (active == null) {
-            return;
-        }
-        boolean currentlySynced =
-                active.isMobilePtySynced() || active.sessionId().equals(mobileSizedSessionId);
-        if (currentlySynced) {
-            releaseToDesktopAutoFit();
-        } else {
-            syncActivePtyToPhoneNow();
-        }
-    }
-
-    private void cycleScalePolicy() {
-        scalePolicy = switch (scalePolicy) {
-            case AUTO_FIT_UNTIL_INPUT -> ScalePolicy.ALWAYS_SYNC_ON_FOCUS;
-            case ALWAYS_SYNC_ON_FOCUS -> ScalePolicy.LOCK_AUTO_FIT;
-            case LOCK_AUTO_FIT -> ScalePolicy.AUTO_FIT_UNTIL_INPUT;
-        };
-        if (scalePolicy == ScalePolicy.LOCK_AUTO_FIT && activeSessionId != null) {
-            releaseToDesktopAutoFit();
-        } else {
-            recalculateViewportAndArbitrate(false, false);
-            refreshActiveSessionViewport(false, true);
-        }
-        if (diskCache != null) {
-            diskCache.savePrefsAsync(currentWorkspacePrefs());
-        }
-    }
-
     private void updateZoomAndFitUi(TerminalSessionModel active) {
-        int bufCols =
-                active != null ? active.buffer().cols() : basePhoneCols;
         int srvCols =
                 active != null ? sanitizeCols(active.serverCols()) : basePhoneCols;
-        int baselineCols =
-                active != null ? sanitizeCols(active.desktopBaselineCols()) : srvCols;
-        boolean activelyAutoFitScaled =
-                active != null
-                        && !active.isMobilePtySynced()
-                        && !active.sessionId().equals(mobileSizedSessionId)
-                        && (effectiveFontSp < (baseFontSp - 0.05f));
-
-        if (zoomFitTopBtn != null && zoomFitTopBtnBg != null) {
-            Configuration cfg = getResources().getConfiguration();
-            String fitLabel =
-                    formatTopBarAutoFitLabel(bufCols, cfg.screenWidthDp, cfg.fontScale);
-            ThemePalette pal = activePalette != null ? activePalette : ThemePalette.DARK;
-            if (activelyAutoFitScaled) {
-                zoomFitTopBtn.setText(fitLabel);
-                zoomFitTopBtn.setTextColor(pal.accentCyan);
-                zoomFitTopBtnBg.setColor(pal.deepIonTint);
-                zoomFitTopBtnBg.setStroke(Math.max(2, dp(2)), pal.accentCyan);
-                zoomFitTopBtn.setContentDescription(
-                        "Fit "
-                                + bufCols
-                                + "c Auto-Fit active. Tap for zoom controls, long press to sync to "
-                                + basePhoneCols
-                                + " columns");
-            } else {
-                zoomFitTopBtn.setText("Aa");
-                zoomFitTopBtn.setTextColor(pal.textPrimary);
-                zoomFitTopBtnBg.setColor(pal.bgElevated);
-                zoomFitTopBtnBg.setStroke(dp(1), pal.border);
-                zoomFitTopBtn.setContentDescription(
-                        "Font size "
-                                + String.format(Locale.US, "%.1fsp", baseFontSp)
-                                + ". Tap for zoom controls, long press to toggle Auto-Fit");
-            }
-        }
-
-        if (zoomResetBtn != null) {
-            zoomResetBtn.setText(String.format(Locale.US, "Reset %.1f", baseFontSp));
-        }
-        if (zoomFitSyncToggleBtn != null) {
-            boolean synced =
-                    active != null
-                            && (active.isMobilePtySynced()
-                                    || active.sessionId().equals(mobileSizedSessionId));
-            zoomFitSyncToggleBtn.setText(
-                    synced
-                            ? ("⇄ Fit " + baselineCols + "c")
-                            : ("⇔ Sync " + basePhoneCols + "c"));
-        }
-        if (zoomPolicyBtn != null) {
-            String policyLabel = switch (scalePolicy) {
-                case AUTO_FIT_UNTIL_INPUT -> "Policy: Auto-Fit";
-                case ALWAYS_SYNC_ON_FOCUS -> "Policy: Sync-on-Open";
-                case LOCK_AUTO_FIT -> "Policy: Lock-Fit";
-            };
-            zoomPolicyBtn.setText(policyLabel);
-        }
 
         if (ultrawideSyncBanner != null) {
             if (viewportMeasured
@@ -5346,8 +5048,6 @@ public final class MainActivity extends Activity
                             + tabState
                             + "). Tap to toggle drawer, long press for new terminal");
         }
-        updateWatchBellUi();
-
         if (verticalTabDrawer.isPinnedMode() || verticalTabDrawer.isDrawerOpen()) {
             long nowMs = SystemClock.uptimeMillis();
             if (forceDrawerUpdate
@@ -5439,7 +5139,7 @@ public final class MainActivity extends Activity
             BottomLockStateMachine lock = activeBottomLock();
             if (inAltScreen) {
                 syncJumpPillUi();
-            } else if (lock.shouldAutoFollow()) {
+            } else if (globalAutoFollowEnabled && lock.shouldAutoFollow()) {
                 if (!activeListTouchDown) {
                     if (forceViewportUpdate
                             || !sameSession
@@ -5473,54 +5173,33 @@ public final class MainActivity extends Activity
         }
         ThemePalette pal = activePalette != null ? activePalette : ThemePalette.DARK;
         boolean auth = wsClient != null && wsClient.isAuthenticated();
-        long rttMs = wsClient != null ? wsClient.lastPingRttMs() : -1L;
-        String lockAndRtt;
-        int statusColor;
-        if (auth) {
-            if (rttMs > 0L) {
-                lockAndRtt = "🔒 " + rttMs + "ms";
-                statusColor =
-                        rttMs < 80L
-                                ? pal.emerald
-                                : (rttMs <= 250L ? pal.amber : pal.red);
-            } else {
-                lockAndRtt = "🔒 TLSv1.3";
-                statusColor = pal.emerald;
-            }
-        } else if (active.isCachedOfflineSnapshot()) {
-            lockAndRtt = "📦 Cached";
-            statusColor = pal.amber;
-        } else {
-            lockAndRtt = "⏳ Offline";
-            statusColor = pal.red;
-        }
 
         final String statePillText;
         final int pillTextColor;
         final int pillStrokeColor;
         final int pillFillColor;
         if (active.needsInput()) {
-            statePillText = "🟡 Needs Input";
+            statePillText = "Needs Input";
             pillTextColor = pal.amber;
             pillStrokeColor = pal.red;
             pillFillColor = pal.amberTint;
         } else if (active.isWorking()) {
-            statePillText = "⚡ Running";
+            statePillText = "Running";
             pillTextColor = pal.accentCyan;
             pillStrokeColor = pal.accentCyan;
             pillFillColor = pal.rawCyanTint;
         } else if (active.isTaskFinished()) {
-            statePillText = "✅ Turn Done";
+            statePillText = "Turn Done";
             pillTextColor = pal.emerald;
             pillStrokeColor = pal.emerald;
             pillFillColor = pal.emeraldTint;
         } else if (!active.running()) {
-            statePillText = "⏹ Exited";
+            statePillText = "Exited";
             pillTextColor = pal.textMuted;
             pillStrokeColor = pal.divider;
             pillFillColor = pal.bgElevated;
         } else {
-            statePillText = "○ Idle";
+            statePillText = "Idle";
             pillTextColor = pal.textMuted;
             pillStrokeColor = pal.divider;
             pillFillColor = pal.bgElevated;
@@ -5541,47 +5220,39 @@ public final class MainActivity extends Activity
             }
         }
 
-        String shortCwd = shortenHomePath(active.cwd());
-        String geom = active.buffer().cols() + "×" + active.buffer().rows();
-        String exitSuffix =
-                active.running() ? "" : (" (exit " + active.exitCode() + ")");
-        String tail =
-                " • " + shortCwd + " • " + geom + " • " + active.backend() + exitSuffix;
-        String fullKey = pal.isLight + "|" + statusColor + "|" + lockAndRtt + tail;
+        if (topSessionCwdView == null) {
+            return;
+        }
+        final String statusNote;
+        final int statusColor;
+        if (!auth) {
+            if (active.isCachedOfflineSnapshot()) {
+                statusNote = "Cached";
+                statusColor = pal.amber;
+            } else {
+                statusNote = "Offline";
+                statusColor = pal.red;
+            }
+        } else if (!active.running()) {
+            statusNote = "Exit " + active.exitCode();
+            statusColor = pal.textMuted;
+        } else {
+            statusNote = "";
+            statusColor = pal.textMuted;
+        }
+
+        String fullKey = pal.isLight + "|" + statusColor + "|" + statusNote;
         if (Objects.equals(fullKey, lastRenderedCwdMeta)) {
             return;
         }
         lastRenderedCwdMeta = fullKey;
-
-        SpannableStringBuilder ssb = new SpannableStringBuilder();
-        ssb.append(lockAndRtt);
-        ssb.setSpan(
-                new ForegroundColorSpan(statusColor),
-                0,
-                lockAndRtt.length(),
-                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        int tailStart = ssb.length();
-        ssb.append(tail);
-        ssb.setSpan(
-                new ForegroundColorSpan(pal.textMuted),
-                tailStart,
-                ssb.length(),
-                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        topSessionCwdView.setText(new SpannedString(ssb), TextView.BufferType.NORMAL);
-    }
-
-    private static String shortenHomePath(String cwd) {
-        if (cwd == null || cwd.isEmpty()) {
-            return "~";
+        if (statusNote.isEmpty()) {
+            topSessionCwdView.setVisibility(View.GONE);
+        } else {
+            topSessionCwdView.setText(statusNote);
+            topSessionCwdView.setTextColor(statusColor);
+            topSessionCwdView.setVisibility(View.VISIBLE);
         }
-        if (cwd.startsWith("/home/")) {
-            int nextSlash = cwd.indexOf('/', 6);
-            if (nextSlash < 0) {
-                return "~";
-            }
-            return "~" + cwd.substring(nextSlash);
-        }
-        return cwd;
     }
 
     private boolean isListViewAtExactPixelBottom(AbsListView view) {
@@ -5636,7 +5307,7 @@ public final class MainActivity extends Activity
                 || terminalAdapter == null
                 || activeListTouchDown
                 || userGestureOrFlingActive
-                || !activeBottomLock().shouldAutoFollow()) {
+                || !shouldAutoFollowNow()) {
             followBottomLayoutRetries = 0;
             return;
         }
@@ -5668,7 +5339,7 @@ public final class MainActivity extends Activity
                     || terminalAdapter == null
                     || activeListTouchDown
                     || userGestureOrFlingActive
-                    || !activeBottomLock().shouldAutoFollow()) {
+                    || !shouldAutoFollowNow()) {
                 return;
             }
             int curCount = terminalAdapter.getCount();
@@ -5877,7 +5548,7 @@ public final class MainActivity extends Activity
         terminalAdapter.invalidateAllSpans();
         recalculateViewportAndArbitrate(false, false);
         refreshActiveSessionViewport(true, true);
-        if (activeBottomLock().shouldAutoFollow()) {
+        if (shouldAutoFollowNow()) {
             jumpToBottomDeterministically();
         } else {
             syncJumpPillUi();
@@ -5889,40 +5560,12 @@ public final class MainActivity extends Activity
     }
 
     @Override
-    public void onToggleSpawnMode() {
-        headedSpawnMode = !headedSpawnMode;
-        deviceGuard.saveDefaultHeadedMode(headedSpawnMode);
-        syncSpawnModeUi();
-        Toast.makeText(
-                        this,
-                        headedSpawnMode
-                                ? "Default set to Headed (opens GUI terminal window on ROG)"
-                                : "Default set to Headless (runs silently in background)",
-                        Toast.LENGTH_SHORT)
-                .show();
-    }
-
-    private void syncSpawnModeUi() {
-        String label =
-                headedSpawnMode
-                        ? "🖥 Mode: Headed (ROG Window)"
-                        : "👻 Mode: Headless (Background)";
-        if (emptySpawnModeChip != null) {
-            emptySpawnModeChip.setText(label);
-            emptySpawnModeChip.setTextColor(headedSpawnMode ? COLOR_ELECTRIC_CYAN : COLOR_MUTED);
-        }
-        if (verticalTabDrawer != null) {
-            verticalTabDrawer.updateSpawnModeLabel(headedSpawnMode);
-        }
-    }
-
-    @Override
     public void onQuickNewTerminal() {
         int nextIdx = wsClient.snapshotSessions().size() + 1;
         int spawnCols = viewportMeasured ? basePhoneCols : 80;
         int spawnRows = viewportMeasured ? basePhoneRows : 24;
         wsClient.startSession(
-                "rog-" + nextIdx,
+                "term-" + nextIdx,
                 "~",
                 "/bin/bash",
                 "tmux",
@@ -5939,7 +5582,7 @@ public final class MainActivity extends Activity
 
         final EditText titleInput =
                 createStyledEditText(
-                        "Session title", "rog-" + (wsClient.snapshotSessions().size() + 1));
+                        "Session title", "term-" + (wsClient.snapshotSessions().size() + 1));
         final EditText cwdInput = createStyledEditText("Working directory", "~/projects");
         final EditText shellInput = createStyledEditText("Shell executable", "/bin/bash");
         final EditText modeInput =
@@ -5998,7 +5641,7 @@ public final class MainActivity extends Activity
                 newThemedAlertDialogBuilder()
                         .setTitle("Stop " + session.title() + "?")
                         .setMessage(
-                                "Session is currently running on ROG ("
+                                "Session is currently running on workstation ("
                                         + session.backend()
                                         + " • "
                                         + session.cwd()
@@ -6219,76 +5862,12 @@ public final class MainActivity extends Activity
         }
     }
 
-    private void updateWatchBellUi() {
-        if (watchBellTopBtn == null
-                || watchBellIconView == null
-                || watchBellPillBg == null
-                || watchBellWorkingDotView == null
-                || watchController == null) {
-            return;
-        }
-        ThemePalette pal = activePalette != null ? activePalette : ThemePalette.DARK;
-        float density = getResources().getDisplayMetrics().density;
-        boolean enabled = notificationsEnabled && watchController.isNotificationsEnabled();
-        boolean permitted = watchController.areNotificationsPermitted();
-        boolean pinned = watchController.isWatchPinned();
-        boolean autoEnabled = watchController.isAutoWatchEnabled();
-        int workingCount = watchController.countWorkingSessions();
-
-        if (!enabled || !permitted || (!autoEnabled && !pinned)) {
-            watchBellIconView.setImageDrawable(
-                    TerminalVectorIcons.createWatchBellDrawable(
-                            density, pal.modOffBorder, false, true));
-            watchBellPillBg.setColor(0x00000000);
-            watchBellPillBg.setStroke(0, 0x00000000);
-            watchBellWorkingDotView.setVisibility(View.GONE);
-            applyViewStateDescription(watchBellTopBtn, "Off");
-            watchBellTopBtn.setContentDescription(
-                    !enabled
-                            ? "Notifications: Off. Tap for watch settings"
-                            : "Background watch: Off. Tap to pin, long press for watch settings");
-        } else if (pinned) {
-            watchBellIconView.setImageDrawable(
-                    TerminalVectorIcons.createWatchBellDrawable(
-                            density, pal.accentCyan, true, false));
-            watchBellPillBg.setColor(pal.rawCyanTint);
-            watchBellPillBg.setStroke(
-                    Math.max(2, Math.round(1.5f * density)), pal.accentCyan);
-            watchBellWorkingDotView.setVisibility(
-                    workingCount > 0 ? View.VISIBLE : View.GONE);
-            applyViewStateDescription(watchBellTopBtn, "Pinned 60m");
-            watchBellTopBtn.setContentDescription(
-                    "Background watch: Pinned for 60 minutes. Tap to unpin, long press for watch settings");
-        } else if (workingCount > 0) {
-            watchBellIconView.setImageDrawable(
-                    TerminalVectorIcons.createWatchBellDrawable(
-                            density, pal.textPrimary, false, false));
-            watchBellPillBg.setColor(0x00000000);
-            watchBellPillBg.setStroke(0, 0x00000000);
-            watchBellWorkingDotView.setVisibility(View.VISIBLE);
-            applyViewStateDescription(watchBellTopBtn, "Armed");
-            watchBellTopBtn.setContentDescription(
-                    "Background watch: Armed for active task. Tap to pin, long press for watch settings");
-        } else {
-            watchBellIconView.setImageDrawable(
-                    TerminalVectorIcons.createWatchBellDrawable(
-                            density, pal.textMuted, false, false));
-            watchBellPillBg.setColor(0x00000000);
-            watchBellPillBg.setStroke(0, 0x00000000);
-            watchBellWorkingDotView.setVisibility(View.GONE);
-            applyViewStateDescription(watchBellTopBtn, "Auto");
-            watchBellTopBtn.setContentDescription(
-                    "Background watch: Auto. Tap to pin, long press for watch settings");
-        }
-    }
-
-    private void onWatchBellShortTap(View v) {
+    private void togglePinWatchFromSettings(Runnable onStateChanged) {
         if (watchController == null) {
             return;
         }
         if (!notificationsEnabled) {
-            showWatchSettingsSheet();
-            return;
+            applyNotificationsEnabled(true, false);
         }
         watchController.refreshNotificationPermissionState();
         if (!watchController.hasPostNotificationsRuntimePermission()) {
@@ -6313,25 +5892,19 @@ public final class MainActivity extends Activity
             return;
         }
 
-        if (v != null) {
-            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
-        }
-        if (!watchController.isAutoWatchEnabled() && !watchController.isWatchPinned()) {
+        if (!watchController.isWatchPinned()) {
             autoWatchEnabled = true;
             watchController.setAutoWatchEnabled(true);
             watchController.setWatchPinned(true);
             persistWorkspacePrefsOnly();
-            updateWatchBellUi();
-            showWatchStatusFeedback("🔔 Watch pinned (60m) — notifies on input or finish");
-        } else if (!watchController.isWatchPinned()) {
-            watchController.setWatchPinned(true);
-            updateWatchBellUi();
             showWatchStatusFeedback(
-                    "🔔 Watch pinned (60m) — safe to lock phone & start on ROG");
+                    "Watch pinned (60m) — safe to lock phone & start on workstation");
         } else {
             watchController.setWatchPinned(false);
-            updateWatchBellUi();
             showWatchStatusFeedback("Background watch: Auto (active tasks only)");
+        }
+        if (onStateChanged != null) {
+            onStateChanged.run();
         }
     }
 
@@ -6355,183 +5928,6 @@ public final class MainActivity extends Activity
                     new String[] {Manifest.permission.POST_NOTIFICATIONS},
                     REQ_POST_NOTIFICATIONS);
         }
-    }
-
-    private void showWatchSettingsSheet() {
-        if (watchController == null) {
-            return;
-        }
-        watchController.refreshNotificationPermissionState();
-        final Dialog sheet = new Dialog(this);
-        sheet.requestWindowFeature(Window.FEATURE_NO_TITLE);
-
-        ThemePalette pal = activePalette != null ? activePalette : ThemePalette.DARK;
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(18), dp(14), dp(18), dp(20));
-        card.setBackground(roundedSurface(pal.bgCarbon, dp(20), dp(1), pal.border));
-
-        TextView titleTv = new TextView(this);
-        titleTv.setText("Chaos Term Background Watch & Alerts");
-        titleTv.setTextColor(pal.textPrimary);
-        titleTv.setTypeface(Typeface.DEFAULT_BOLD);
-        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
-        card.addView(titleTv);
-
-        StringBuilder watchScope = new StringBuilder();
-        if (wsClient != null) {
-            List<TerminalSessionModel> allSessions = wsClient.snapshotSessions();
-            List<String> workingNames = new ArrayList<>();
-            for (int i = 0; i < allSessions.size(); i++) {
-                TerminalSessionModel s = allSessions.get(i);
-                if (s != null && s.isWorking()) {
-                    workingNames.add(
-                            SessionNameStore.resolveDisplayName(
-                                    this, s.sessionId(), s.displayTitle()));
-                }
-            }
-            if (!workingNames.isEmpty()) {
-                watchScope.append("Working: ").append(TextUtils.join(", ", workingNames));
-            } else if (activeSessionId != null) {
-                TerminalSessionModel cur = wsClient.getSession(activeSessionId);
-                if (cur != null) {
-                    watchScope
-                            .append("Active chat: ")
-                            .append(
-                                    SessionNameStore.resolveDisplayName(
-                                            this, cur.sessionId(), cur.displayTitle()));
-                }
-            }
-        }
-        if (watchScope.length() > 0) {
-            TextView scopeTv = new TextView(this);
-            scopeTv.setText(watchScope.toString());
-            scopeTv.setTextColor(pal.accentCyan);
-            scopeTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-            scopeTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-            scopeTv.setSingleLine(true);
-            scopeTv.setEllipsize(TextUtils.TruncateAt.END);
-            addTopMarginView(card, scopeTv, dp(4));
-        }
-
-        TextView subTv = new TextView(this);
-        subTv.setText(
-                notificationsEnabled
-                        ? "Zero stream bytes while backgrounded · auto-stops 3s after task alerts · 0% idle drain"
-                        : "Notifications are OFF · background watch service & alerts are completely disabled");
-        subTv.setTextColor(pal.textMuted);
-        subTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        addTopMarginView(card, subTv, dp(4));
-
-        LinearLayout rowsBox = new LinearLayout(this);
-        rowsBox.setOrientation(LinearLayout.VERTICAL);
-        addTopMarginView(card, rowsBox, dp(12));
-
-        addContextSheetActionRow(
-                rowsBox,
-                notificationsEnabled
-                        ? "🔔  Notifications: ON (Tap to Turn OFF)"
-                        : "🔕  Notifications: OFF (Tap to Turn ON)",
-                notificationsEnabled
-                        ? "Stop watch service, cancel alerts & mute all task notifications"
-                        : "Re-enable background watch & task completion notifications",
-                () -> {
-                    sheet.dismiss();
-                    applyNotificationsEnabled(!notificationsEnabled, true);
-                });
-
-        View sp0 = new View(this);
-        rowsBox.addView(sp0, new LinearLayout.LayoutParams(1, dp(8)));
-
-        boolean pinned = watchController.isWatchPinned();
-        addContextSheetActionRow(
-                rowsBox,
-                pinned
-                        ? "🔔  Unpin 60-Min Watch (Return to Auto)"
-                        : "🔔  Pin Watch Now (60 min — ROG Keyboard Start)",
-                pinned
-                        ? "Currently PINNED · auto-stops 3s after watched task alerts"
-                        : "Arm background watch before starting a build or agent on ROG",
-                () -> {
-                    sheet.dismiss();
-                    if (!pinned) {
-                        if (!watchController.areNotificationsPermitted()) {
-                            onWatchBellShortTap(watchBellTopBtn);
-                            return;
-                        }
-                        autoWatchEnabled = true;
-                        watchController.setAutoWatchEnabled(true);
-                        watchController.setWatchPinned(true);
-                        persistWorkspacePrefsOnly();
-                        updateWatchBellUi();
-                        showWatchStatusFeedback(
-                                "🔔 Watch pinned (60m) — safe to lock phone & start on ROG");
-                    } else {
-                        watchController.setWatchPinned(false);
-                        updateWatchBellUi();
-                        showWatchStatusFeedback("Background watch: Auto (active tasks only)");
-                    }
-                });
-
-        View sp1 = new View(this);
-        rowsBox.addView(sp1, new LinearLayout.LayoutParams(1, dp(8)));
-
-        addContextSheetActionRow(
-                rowsBox,
-                "⚡  Auto-Watch Running Tasks: " + (autoWatchEnabled ? "ON" : "OFF"),
-                "Auto-watch active CLI/agent runs on Home/Lock; disconnect in 1.5s when idle",
-                () -> {
-                    sheet.dismiss();
-                    autoWatchEnabled = !autoWatchEnabled;
-                    watchController.setAutoWatchEnabled(autoWatchEnabled);
-                    persistWorkspacePrefsOnly();
-                    updateWatchBellUi();
-                    showWatchStatusFeedback(
-                            autoWatchEnabled
-                                    ? "⚡ Auto-Watch enabled for active ROG tasks"
-                                    : "Auto-Watch disabled");
-                });
-
-        View sp2 = new View(this);
-        rowsBox.addView(sp2, new LinearLayout.LayoutParams(1, dp(8)));
-
-        addContextSheetActionRow(
-                rowsBox,
-                "🔕  Turn Off Background Watch",
-                "Disable auto-watch & unpin; always disconnect 1.5s after backgrounding",
-                () -> {
-                    sheet.dismiss();
-                    autoWatchEnabled = false;
-                    watchController.setAutoWatchEnabled(false);
-                    watchController.setWatchPinned(false);
-                    persistWorkspacePrefsOnly();
-                    updateWatchBellUi();
-                    showWatchStatusFeedback("🔕 Background watch turned off (0% background drain)");
-                });
-
-        View sp3 = new View(this);
-        rowsBox.addView(sp3, new LinearLayout.LayoutParams(1, dp(8)));
-
-        addContextSheetActionRow(
-                rowsBox,
-                "⚙  Notification Sound & Vibration Settings",
-                "Configure Android notification channels for Input Needed & Task Finished",
-                () -> {
-                    sheet.dismiss();
-                    openSystemAppNotificationSettings();
-                });
-
-        sheet.setContentView(wrapBottomSheetCardInScrollView(card));
-        Window win = sheet.getWindow();
-        if (win != null) {
-            win.setBackgroundDrawable(new ColorDrawable(0x00000000));
-            WindowManager.LayoutParams wlp = win.getAttributes();
-            wlp.gravity = Gravity.BOTTOM;
-            wlp.width = ViewGroup.LayoutParams.MATCH_PARENT;
-            wlp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
-            win.setAttributes(wlp);
-        }
-        showTrackedDialog(sheet);
     }
 
     private void showNotificationPermissionSettingsDialog() {
@@ -6654,7 +6050,6 @@ public final class MainActivity extends Activity
         lastSnapshotSignature =
                 computeWorkspaceSnapshotSignature(
                         Collections.emptyList(), currentWorkspacePrefs());
-        updateWatchBellUi();
         permissionReasonView.setText(fatalSecurityMessage);
         permissionDiagCodeView.setText(
                 "Diagnostic Hash: " + PhoneDeviceGuard.computeEnrollmentDiagnosticCode(this));
@@ -7644,64 +7039,206 @@ public final class MainActivity extends Activity
         showTrackedDialog(sheet);
     }
 
-    private void showConnectionSettingsDialog() {
-        ThemePalette pal = activePalette != null ? activePalette : ThemePalette.DARK;
+    private void showUnifiedSettingsDialog() {
+        if (watchController != null) {
+            watchController.refreshNotificationPermissionState();
+        }
+        final Dialog dialog = new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        ThemePalette initPal = activePalette != null ? activePalette : ThemePalette.DARK;
         GooglePkceAuthManager.AuthSession auth = authManager.loadSavedSession();
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(20), dp(12), dp(20), dp(8));
 
-        TextView accountLabel = new TextView(this);
-        accountLabel.setText(
-                auth != null ? ("Signed in: " + auth.email()) : "Not signed in");
-        accountLabel.setTextColor(pal.accentCyan);
-        accountLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
-        box.addView(accountLabel);
+        final LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(18), dp(16), dp(18), dp(18));
 
-        final EditText hostField = createStyledEditText("ROG Host", deviceGuard.loadRogHost());
-        final EditText portField =
-                createStyledEditText("ROG Port", Integer.toString(deviceGuard.loadRogPort()));
-        portField.setInputType(InputType.TYPE_CLASS_NUMBER);
+        // Header Row: "Settings" + Close X
+        LinearLayout headerRow = new LinearLayout(this);
+        headerRow.setOrientation(LinearLayout.HORIZONTAL);
+        headerRow.setGravity(Gravity.CENTER_VERTICAL);
+        final TextView titleTv = new TextView(this);
+        titleTv.setText("Settings");
+        titleTv.setTypeface(Typeface.DEFAULT_BOLD);
+        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f);
+        headerRow.addView(
+                titleTv,
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        final TextView closeXBtn = createTopBarIconButton("✕", initPal.textMuted, "Close settings");
+        closeXBtn.setMinWidth(dp(40));
+        closeXBtn.setMinimumWidth(dp(40));
+        closeXBtn.setMinHeight(dp(40));
+        closeXBtn.setMinimumHeight(dp(40));
+        closeXBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
+        closeXBtn.setOnClickListener(v -> dialog.dismiss());
+        headerRow.addView(closeXBtn, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        card.addView(headerRow);
 
-        addTopMarginView(box, hostField, dp(10));
-        addTopMarginView(box, portField, dp(8));
+        final List<TextView> sectionHeaders = new ArrayList<>();
+        final List<View> sectionDividers = new ArrayList<>();
 
-        // Appearance: System Default / Dark Mode / Light Mode selector
-        TextView themeHeader = new TextView(this);
-        themeHeader.setText("Appearance (" + themeMode.displayLabel() + ")");
-        themeHeader.setTextColor(pal.textMuted);
-        themeHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        themeHeader.setTypeface(Typeface.DEFAULT_BOLD);
-        addTopMarginView(box, themeHeader, dp(14));
+        // =====================================================================
+        // Section 1: TEXT SIZE & LAYOUT
+        // =====================================================================
+        TextView sec1Header = buildSettingsSectionHeader("TEXT SIZE & LAYOUT", sectionHeaders);
+        addTopMarginView(card, sec1Header, dp(10));
+
+        LinearLayout layoutModeRow = new LinearLayout(this);
+        layoutModeRow.setOrientation(LinearLayout.HORIZONTAL);
+        final TextView autoFitSegBtn = buildSettingsSegmentButton("Auto-Fit");
+        final TextView syncPhoneSegBtn = buildSettingsSegmentButton("Sync to Phone");
+        layoutModeRow.addView(
+                autoFitSegBtn,
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams syncSegLp =
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        syncSegLp.setMarginStart(dp(6));
+        layoutModeRow.addView(syncPhoneSegBtn, syncSegLp);
+        addTopMarginView(card, layoutModeRow, dp(8));
+
+        final TextView layoutHelperTv = new TextView(this);
+        layoutHelperTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        addTopMarginView(card, layoutHelperTv, dp(6));
+
+        // Font size stepper row: [ − ]  11.5 sp · N cols  [ + ]  [ Reset ]
+        LinearLayout stepperRow = new LinearLayout(this);
+        stepperRow.setOrientation(LinearLayout.HORIZONTAL);
+        stepperRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        final TextView minusBtn = new TextView(this);
+        minusBtn.setText("−");
+        minusBtn.setGravity(Gravity.CENTER);
+        minusBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        minusBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f);
+        minusBtn.setContentDescription("Decrease text size");
+        stepperRow.addView(minusBtn, new LinearLayout.LayoutParams(dp(44), dp(42)));
+
+        final TextView fontReadoutTv = new TextView(this);
+        fontReadoutTv.setGravity(Gravity.CENTER);
+        fontReadoutTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        fontReadoutTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        fontReadoutTv.setSingleLine(true);
+        stepperRow.addView(
+                fontReadoutTv,
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final TextView plusBtn = new TextView(this);
+        plusBtn.setText("+");
+        plusBtn.setGravity(Gravity.CENTER);
+        plusBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        plusBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f);
+        plusBtn.setContentDescription("Increase text size");
+        stepperRow.addView(plusBtn, new LinearLayout.LayoutParams(dp(44), dp(42)));
+
+        final TextView resetBtn = new TextView(this);
+        resetBtn.setText("Reset");
+        resetBtn.setGravity(Gravity.CENTER);
+        resetBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        resetBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        resetBtn.setPadding(dp(12), 0, dp(12), 0);
+        resetBtn.setContentDescription("Reset text size to default");
+        LinearLayout.LayoutParams resetLp =
+                new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(42));
+        resetLp.setMarginStart(dp(6));
+        stepperRow.addView(resetBtn, resetLp);
+        addTopMarginView(card, stepperRow, dp(10));
+
+        // Live Monospace Terminal Preview Box
+        final LinearLayout previewBox = new LinearLayout(this);
+        previewBox.setOrientation(LinearLayout.VERTICAL);
+        previewBox.setPadding(dp(10), dp(8), dp(10), dp(8));
+
+        final TextView previewTerminalTv = new TextView(this);
+        previewTerminalTv.setTypeface(Typeface.MONOSPACE);
+        previewTerminalTv.setIncludeFontPadding(false);
+        previewTerminalTv.setLineSpacing(0f, 1.12f);
+        previewBox.addView(
+                previewTerminalTv,
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT));
+        addTopMarginView(card, previewBox, dp(10));
+
+        final TextView previewCaptionTv = new TextView(this);
+        previewCaptionTv.setTypeface(Typeface.MONOSPACE);
+        previewCaptionTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        addTopMarginView(card, previewCaptionTv, dp(4));
+
+        addSettingsDivider(card, sectionDividers);
+
+        // =====================================================================
+        // Section 2: TERMINAL BEHAVIOR
+        // =====================================================================
+        TextView sec2Header = buildSettingsSectionHeader("TERMINAL BEHAVIOR", sectionHeaders);
+        addTopMarginView(card, sec2Header, dp(12));
+
+        // Global Auto-Follow Toggle Row
+        LinearLayout autoFollowRow = new LinearLayout(this);
+        autoFollowRow.setOrientation(LinearLayout.HORIZONTAL);
+        autoFollowRow.setGravity(Gravity.CENTER_VERTICAL);
+        autoFollowRow.setPadding(0, dp(6), 0, dp(6));
+        LinearLayout autoFollowTextCol = new LinearLayout(this);
+        autoFollowTextCol.setOrientation(LinearLayout.VERTICAL);
+        final TextView autoFollowTitleTv = new TextView(this);
+        autoFollowTitleTv.setText("Auto-Follow Latest Output");
+        autoFollowTitleTv.setTypeface(Typeface.DEFAULT_BOLD);
+        autoFollowTitleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        autoFollowTextCol.addView(autoFollowTitleTv);
+        final TextView autoFollowSubTv = new TextView(this);
+        autoFollowSubTv.setText("Automatically scroll to bottom as new output arrives");
+        autoFollowSubTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        autoFollowTextCol.addView(autoFollowSubTv);
+        autoFollowRow.addView(
+                autoFollowTextCol,
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        final TextView autoFollowPill = buildSettingsTogglePill();
+        LinearLayout.LayoutParams afPillLp =
+                new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
+        afPillLp.setMarginStart(dp(10));
+        autoFollowRow.addView(autoFollowPill, afPillLp);
+        addTopMarginView(card, autoFollowRow, dp(6));
+
+        // Default New Terminal Mode
+        final TextView spawnModeLabelTv = new TextView(this);
+        spawnModeLabelTv.setText("Default New Terminal Mode");
+        spawnModeLabelTv.setTypeface(Typeface.DEFAULT_BOLD);
+        spawnModeLabelTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        addTopMarginView(card, spawnModeLabelTv, dp(10));
+
+        LinearLayout spawnModeRow = new LinearLayout(this);
+        spawnModeRow.setOrientation(LinearLayout.HORIZONTAL);
+        final TextView headedSegBtn = buildSettingsSegmentButton("Desktop Window");
+        final TextView headlessSegBtn = buildSettingsSegmentButton("Background");
+        spawnModeRow.addView(
+                headedSegBtn,
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams hlSegLp =
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        hlSegLp.setMarginStart(dp(6));
+        spawnModeRow.addView(headlessSegBtn, hlSegLp);
+        addTopMarginView(card, spawnModeRow, dp(6));
+
+        addSettingsDivider(card, sectionDividers);
+
+        // =====================================================================
+        // Section 3: APPEARANCE
+        // =====================================================================
+        TextView sec3Header = buildSettingsSectionHeader("APPEARANCE", sectionHeaders);
+        addTopMarginView(card, sec3Header, dp(12));
 
         LinearLayout themeRow = new LinearLayout(this);
         themeRow.setOrientation(LinearLayout.HORIZONTAL);
-        ThemePalette.ThemeMode[] modes =
+        final ThemePalette.ThemeMode[] themeModes =
                 new ThemePalette.ThemeMode[] {
                     ThemePalette.ThemeMode.SYSTEM,
                     ThemePalette.ThemeMode.DARK,
                     ThemePalette.ThemeMode.LIGHT
                 };
-        String[] modeLabels = new String[] {"System", "Dark", "Light"};
-        final TextView[] modeBtns = new TextView[modes.length];
-        for (int i = 0; i < modes.length; i++) {
-            final ThemePalette.ThemeMode targetMode = modes[i];
-            TextView btn = new TextView(this);
-            btn.setText(modeLabels[i]);
-            btn.setGravity(Gravity.CENTER);
-            btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-            btn.setTypeface(Typeface.DEFAULT_BOLD);
-            btn.setMinHeight(dp(40));
-            btn.setPadding(dp(8), dp(8), dp(8), dp(8));
-            boolean selected = (targetMode == themeMode);
-            btn.setTextColor(selected ? pal.accentCyan : pal.textPrimary);
-            btn.setBackground(
-                    roundedSurface(
-                            selected ? pal.deepIonTint : pal.bgElevated,
-                            dp(10),
-                            selected ? Math.max(2, dp(2)) : dp(1),
-                            selected ? pal.accentCyan : pal.border));
-            modeBtns[i] = btn;
+        String[] themeLabels = new String[] {"System", "Dark", "Light"};
+        final TextView[] themeModeBtns = new TextView[themeModes.length];
+        for (int i = 0; i < themeModes.length; i++) {
+            TextView btn = buildSettingsSegmentButton(themeLabels[i]);
+            themeModeBtns[i] = btn;
             LinearLayout.LayoutParams btnLp =
                     new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
             if (i > 0) {
@@ -7709,61 +7246,189 @@ public final class MainActivity extends Activity
             }
             themeRow.addView(btn, btnLp);
         }
-        for (int i = 0; i < modes.length; i++) {
-            final ThemePalette.ThemeMode targetMode = modes[i];
-            modeBtns[i].setOnClickListener(v -> {
-                applyThemeMode(targetMode);
-                ThemePalette updated = activePalette;
-                themeHeader.setText("Appearance (" + themeMode.displayLabel() + ")");
-                themeHeader.setTextColor(updated.textMuted);
-                accountLabel.setTextColor(updated.accentCyan);
-                for (int j = 0; j < modes.length; j++) {
-                    boolean sel = (modes[j] == themeMode);
-                    modeBtns[j].setTextColor(sel ? updated.accentCyan : updated.textPrimary);
-                    modeBtns[j].setBackground(
-                            roundedSurface(
-                                    sel ? updated.deepIonTint : updated.bgElevated,
-                                    dp(10),
-                                    sel ? Math.max(2, dp(2)) : dp(1),
-                                    sel ? updated.accentCyan : updated.border));
-                }
-            });
-        }
-        addTopMarginView(box, themeRow, dp(6));
+        addTopMarginView(card, themeRow, dp(8));
 
-        // Master Notifications Toggle (Persisted ON / OFF)
-        final TextView notifToggleBtn = new TextView(this);
-        notifToggleBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        notifToggleBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        notifToggleBtn.setPadding(dp(12), dp(10), dp(12), dp(10));
-        Runnable refreshNotifBtn = () -> {
-            ThemePalette cur = activePalette != null ? activePalette : ThemePalette.DARK;
-            notifToggleBtn.setText(
-                    notificationsEnabled
-                            ? "🔔 Notifications: ON (Tap to Turn OFF)"
-                            : "🔕 Notifications: OFF (All alerts muted)");
-            notifToggleBtn.setTextColor(notificationsEnabled ? cur.emerald : cur.textMuted);
-            notifToggleBtn.setBackground(
-                    roundedSurface(
-                            notificationsEnabled ? cur.emeraldTint : cur.bgElevated,
-                            dp(10),
-                            dp(1),
-                            notificationsEnabled ? cur.emerald : cur.border));
-        };
-        refreshNotifBtn.run();
-        notifToggleBtn.setOnClickListener(v -> {
-            applyNotificationsEnabled(!notificationsEnabled, true);
-            refreshNotifBtn.run();
+        addSettingsDivider(card, sectionDividers);
+
+        // =====================================================================
+        // Section 4: NOTIFICATIONS & WATCH
+        // =====================================================================
+        TextView sec4Header = buildSettingsSectionHeader("NOTIFICATIONS & WATCH", sectionHeaders);
+        addTopMarginView(card, sec4Header, dp(12));
+
+        // Master Notifications Row
+        LinearLayout masterNotifRow = new LinearLayout(this);
+        masterNotifRow.setOrientation(LinearLayout.HORIZONTAL);
+        masterNotifRow.setGravity(Gravity.CENTER_VERTICAL);
+        masterNotifRow.setPadding(0, dp(6), 0, dp(6));
+        LinearLayout masterNotifTextCol = new LinearLayout(this);
+        masterNotifTextCol.setOrientation(LinearLayout.VERTICAL);
+        final TextView masterNotifTitleTv = new TextView(this);
+        masterNotifTitleTv.setText("Notifications");
+        masterNotifTitleTv.setTypeface(Typeface.DEFAULT_BOLD);
+        masterNotifTitleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        masterNotifTextCol.addView(masterNotifTitleTv);
+        final TextView masterNotifSubTv = new TextView(this);
+        masterNotifSubTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        masterNotifTextCol.addView(masterNotifSubTv);
+        masterNotifRow.addView(
+                masterNotifTextCol,
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        final TextView masterNotifPill = buildSettingsTogglePill();
+        LinearLayout.LayoutParams mnPillLp =
+                new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
+        mnPillLp.setMarginStart(dp(10));
+        masterNotifRow.addView(masterNotifPill, mnPillLp);
+        addTopMarginView(card, masterNotifRow, dp(6));
+
+        // Sub-controls (visible only when notificationsEnabled == true)
+        final LinearLayout watchSubControls = new LinearLayout(this);
+        watchSubControls.setOrientation(LinearLayout.VERTICAL);
+
+        // Auto-Watch Running Tasks Row
+        LinearLayout autoWatchRow = new LinearLayout(this);
+        autoWatchRow.setOrientation(LinearLayout.HORIZONTAL);
+        autoWatchRow.setGravity(Gravity.CENTER_VERTICAL);
+        autoWatchRow.setPadding(0, dp(6), 0, dp(6));
+        LinearLayout autoWatchTextCol = new LinearLayout(this);
+        autoWatchTextCol.setOrientation(LinearLayout.VERTICAL);
+        final TextView autoWatchTitleTv = new TextView(this);
+        autoWatchTitleTv.setText("Auto-Watch Running Tasks");
+        autoWatchTitleTv.setTypeface(Typeface.DEFAULT_BOLD);
+        autoWatchTitleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        autoWatchTextCol.addView(autoWatchTitleTv);
+        final TextView autoWatchSubTv = new TextView(this);
+        autoWatchSubTv.setText("Alert when active tasks need input or finish in background");
+        autoWatchSubTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        autoWatchTextCol.addView(autoWatchSubTv);
+        autoWatchRow.addView(
+                autoWatchTextCol,
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        final TextView autoWatchPill = buildSettingsTogglePill();
+        LinearLayout.LayoutParams awPillLp =
+                new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
+        awPillLp.setMarginStart(dp(10));
+        autoWatchRow.addView(autoWatchPill, awPillLp);
+        watchSubControls.addView(autoWatchRow);
+
+        // Pin 60-Min Watch Row
+        LinearLayout pinWatchRow = new LinearLayout(this);
+        pinWatchRow.setOrientation(LinearLayout.HORIZONTAL);
+        pinWatchRow.setGravity(Gravity.CENTER_VERTICAL);
+        pinWatchRow.setPadding(0, dp(6), 0, dp(6));
+        LinearLayout pinWatchTextCol = new LinearLayout(this);
+        pinWatchTextCol.setOrientation(LinearLayout.VERTICAL);
+        final TextView pinWatchTitleTv = new TextView(this);
+        pinWatchTitleTv.setText("Pin 60-Min Watch");
+        pinWatchTitleTv.setTypeface(Typeface.DEFAULT_BOLD);
+        pinWatchTitleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        pinWatchTextCol.addView(pinWatchTitleTv);
+        final TextView pinWatchSubTv = new TextView(this);
+        pinWatchSubTv.setText("Arm watch before starting a build or agent on workstation");
+        pinWatchSubTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        pinWatchTextCol.addView(pinWatchSubTv);
+        pinWatchRow.addView(
+                pinWatchTextCol,
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        final TextView pinWatchPill = buildSettingsTogglePill();
+        LinearLayout.LayoutParams pwPillLp =
+                new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
+        pwPillLp.setMarginStart(dp(10));
+        pinWatchRow.addView(pinWatchPill, pwPillLp);
+        addTopMarginView(watchSubControls, pinWatchRow, dp(2));
+
+        // Sound & Vibration Settings Link
+        final TextView soundSettingsBtn = new TextView(this);
+        soundSettingsBtn.setText("Sound & Vibration Settings →");
+        soundSettingsBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        soundSettingsBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        soundSettingsBtn.setPadding(dp(12), dp(10), dp(12), dp(10));
+        soundSettingsBtn.setOnClickListener(v -> openSystemAppNotificationSettings());
+        addTopMarginView(watchSubControls, soundSettingsBtn, dp(6));
+
+        addTopMarginView(card, watchSubControls, dp(4));
+
+        addSettingsDivider(card, sectionDividers);
+
+        // =====================================================================
+        // Section 5: CONNECTION & ACCOUNT
+        // =====================================================================
+        TextView sec5Header = buildSettingsSectionHeader("CONNECTION & ACCOUNT", sectionHeaders);
+        addTopMarginView(card, sec5Header, dp(12));
+
+        final TextView accountLabel = new TextView(this);
+        accountLabel.setText(auth != null ? ("Signed in: " + auth.email()) : "Not signed in");
+        accountLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        accountLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        addTopMarginView(card, accountLabel, dp(6));
+
+        final EditText hostField =
+                createStyledEditText("Server Host", deviceGuard.loadRogHost());
+        final EditText portField =
+                createStyledEditText("Server Port", Integer.toString(deviceGuard.loadRogPort()));
+        portField.setInputType(InputType.TYPE_CLASS_NUMBER);
+        addTopMarginView(card, hostField, dp(8));
+        addTopMarginView(card, portField, dp(8));
+
+        // Save & Reconnect + Sign Out Row
+        LinearLayout connActionRow = new LinearLayout(this);
+        connActionRow.setOrientation(LinearLayout.HORIZONTAL);
+        final TextView saveReconnectBtn = new TextView(this);
+        saveReconnectBtn.setText("Save & Reconnect");
+        saveReconnectBtn.setGravity(Gravity.CENTER);
+        saveReconnectBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        saveReconnectBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        saveReconnectBtn.setMinHeight(dp(42));
+        saveReconnectBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
+        saveReconnectBtn.setOnClickListener(v -> {
+            saveEndpointFromInputs(hostField, portField);
+            dialog.dismiss();
+            transitionToState(UiState.LOADING);
+            wsClient.reconnectNow();
         });
-        addTopMarginView(box, notifToggleBtn, dp(12));
+        connActionRow.addView(
+                saveReconnectBtn,
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f));
 
-        TextView copyCrashBtn = new TextView(this);
-        copyCrashBtn.setText("📋 Copy Crash & Exit Diagnostics");
-        copyCrashBtn.setTextColor(pal.amber);
+        final TextView signOutBtn = new TextView(this);
+        signOutBtn.setText("Sign Out");
+        signOutBtn.setGravity(Gravity.CENTER);
+        signOutBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        signOutBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        signOutBtn.setMinHeight(dp(42));
+        signOutBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
+        signOutBtn.setOnClickListener(v -> {
+            dialog.dismiss();
+            authManager.signOut();
+            activeSessionId = null;
+            pendingDeepLinkSessionId = null;
+            alertedUnreadSessionIds.clear();
+            unreadSessionIds.clear();
+            lastSeenRevisionBySession.clear();
+            dismissForegroundAlertHudChip();
+            if (watchController != null) {
+                watchController.onSignedOutOrLocked();
+            } else {
+                wsClient.disconnect();
+                wsClient.clearSessions();
+            }
+            lastSnapshotSignature =
+                    computeWorkspaceSnapshotSignature(
+                            Collections.emptyList(), currentWorkspacePrefs());
+            evaluateIntegrityAndBoot(null);
+        });
+        LinearLayout.LayoutParams soLp =
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f);
+        soLp.setMarginStart(dp(8));
+        connActionRow.addView(signOutBtn, soLp);
+        addTopMarginView(card, connActionRow, dp(10));
+
+        final TextView copyCrashBtn = new TextView(this);
+        copyCrashBtn.setText("Copy Crash & Exit Diagnostics");
+        copyCrashBtn.setGravity(Gravity.CENTER);
         copyCrashBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         copyCrashBtn.setTypeface(Typeface.DEFAULT_BOLD);
         copyCrashBtn.setPadding(dp(12), dp(10), dp(12), dp(10));
-        copyCrashBtn.setBackground(roundedSurface(pal.bgElevated, dp(10), dp(1), pal.border));
         copyCrashBtn.setOnClickListener(v -> {
             String report = buildDiagnosticCrashReport();
             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
@@ -7772,40 +7437,329 @@ public final class MainActivity extends Activity
             }
             Toast.makeText(this, "Copied crash & OS exit diagnostics", Toast.LENGTH_SHORT).show();
         });
-        addTopMarginView(box, copyCrashBtn, dp(10));
+        addTopMarginView(card, copyCrashBtn, dp(8));
 
-        AlertDialog dialog =
-                newThemedAlertDialogBuilder()
-                        .setTitle("Chaos Term mTLS 1.3 Endpoint & Identity")
-                        .setView(box)
-                        .setPositiveButton("Save & Reconnect", (d, w) -> {
-                            saveEndpointFromInputs(hostField, portField);
-                            transitionToState(UiState.LOADING);
-                            wsClient.reconnectNow();
-                        })
-                        .setNeutralButton("Sign Out", (d, w) -> {
-                            authManager.signOut();
-                            activeSessionId = null;
-                            pendingDeepLinkSessionId = null;
-                            alertedUnreadSessionIds.clear();
-                            unreadSessionIds.clear();
-                            lastSeenRevisionBySession.clear();
-                            dismissForegroundAlertHudChip();
-                            if (watchController != null) {
-                                watchController.onSignedOutOrLocked();
-                            } else {
-                                wsClient.disconnect();
-                                wsClient.clearSessions();
-                            }
-                            lastSnapshotSignature =
-                                    computeWorkspaceSnapshotSignature(
-                                            Collections.emptyList(), currentWorkspacePrefs());
-                            updateWatchBellUi();
-                            evaluateIntegrityAndBoot(null);
-                        })
-                        .setNegativeButton("Close", null)
-                        .create();
+        final TextView doneBtn = new TextView(this);
+        doneBtn.setText("Done");
+        doneBtn.setGravity(Gravity.CENTER);
+        doneBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        doneBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        doneBtn.setMinHeight(dp(44));
+        doneBtn.setPadding(dp(16), dp(10), dp(16), dp(10));
+        doneBtn.setOnClickListener(v -> dialog.dismiss());
+        addTopMarginView(card, doneBtn, dp(14));
+
+        // Live refresh closure: updates ALL colors, segmented states, toggles, and preview
+        final Runnable refreshSettingsUi = () -> {
+            ThemePalette pal = activePalette != null ? activePalette : ThemePalette.DARK;
+            card.setBackground(roundedSurface(pal.bgCarbon, dp(18), dp(1), pal.border));
+            titleTv.setTextColor(pal.textPrimary);
+            closeXBtn.setTextColor(pal.textMuted);
+
+            for (TextView sh : sectionHeaders) {
+                sh.setTextColor(pal.textMuted);
+            }
+            for (View div : sectionDividers) {
+                div.setBackgroundColor(pal.divider);
+            }
+
+            // Section 1: Layout mode, font stepper & live terminal preview
+            boolean isSyncMode = (scalePolicy == ScalePolicy.ALWAYS_SYNC_ON_FOCUS);
+            styleSettingsSegmentButton(autoFitSegBtn, !isSyncMode, pal);
+            styleSettingsSegmentButton(syncPhoneSegBtn, isSyncMode, pal);
+            layoutHelperTv.setText(
+                    isSyncMode
+                            ? "Uses your chosen text size below and reflows terminal columns to your phone width."
+                            : "Automatically scales text to fit desktop columns without resizing your desktop window.");
+            layoutHelperTv.setTextColor(pal.textMuted);
+
+            minusBtn.setTextColor(pal.textPrimary);
+            minusBtn.setBackground(roundedSurface(pal.bgElevated, dp(10), dp(1), pal.border));
+            plusBtn.setTextColor(pal.textPrimary);
+            plusBtn.setBackground(roundedSurface(pal.bgElevated, dp(10), dp(1), pal.border));
+            resetBtn.setTextColor(pal.textMuted);
+            resetBtn.setBackground(roundedSurface(pal.bgElevated, dp(10), dp(1), pal.border));
+
+            DisplayMetrics dm = getResources().getDisplayMetrics();
+            int fallbackUsablePx = Math.max(dp(240), dm.widthPixels - dp(16));
+            int usablePx = (viewportMeasured && usableViewportWidthPx > 0)
+                    ? usableViewportWidthPx
+                    : fallbackUsablePx;
+            float scaledDens = currentScaledDensity();
+            int phoneColsAtBase =
+                    ViewportMetricsCalculator.computeColsForFontSp(
+                            usablePx, baseFontSp, scaledDens, dm.density);
+            if (phoneColsAtBase <= 0) {
+                phoneColsAtBase = basePhoneCols;
+            }
+            fontReadoutTv.setText(
+                    String.format(Locale.US, "%.1f sp · %d cols", baseFontSp, phoneColsAtBase));
+            fontReadoutTv.setTextColor(pal.textPrimary);
+
+            TerminalSessionModel active =
+                    (wsClient != null && activeSessionId != null)
+                            ? wsClient.getSession(activeSessionId)
+                            : null;
+            int activeDesktopCols =
+                    active != null ? sanitizeCols(active.desktopBaselineCols()) : 80;
+            float previewSp =
+                    isSyncMode
+                            ? baseFontSp
+                            : ViewportMetricsCalculator.solveExactFitSp(
+                                    usablePx, activeDesktopCols, baseFontSp, scaledDens, dm.density);
+
+            previewBox.setBackground(roundedSurface(pal.terminalBg, dp(10), dp(1), pal.border));
+            previewTerminalTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, previewSp);
+            SpannableStringBuilder previewSsb = new SpannableStringBuilder();
+            appendColoredSpan(previewSsb, "$ ", pal.accentCyan);
+            appendColoredSpan(previewSsb, "git status --short\n", pal.terminalFg);
+            appendColoredSpan(previewSsb, "M  ", pal.amber);
+            appendColoredSpan(previewSsb, "android-app/.../MainActivity.java\n", pal.terminalFg);
+            appendColoredSpan(previewSsb, "●  ", pal.emerald);
+            appendColoredSpan(previewSsb, "Build passing · 0 warnings (-Werror)", pal.textMuted);
+            previewTerminalTv.setText(new SpannedString(previewSsb), TextView.BufferType.NORMAL);
+
+            previewCaptionTv.setText(
+                    isSyncMode
+                            ? String.format(
+                                    Locale.US, "Preview at %.1f sp (%d cols)", previewSp, phoneColsAtBase)
+                            : String.format(
+                                    Locale.US,
+                                    "Preview at %.1f sp (Auto-Fit %dc)",
+                                    previewSp,
+                                    activeDesktopCols));
+            previewCaptionTv.setTextColor(pal.textMuted);
+
+            // Section 2: Terminal Behavior
+            autoFollowTitleTv.setTextColor(pal.textPrimary);
+            autoFollowSubTv.setTextColor(pal.textMuted);
+            styleSettingsTogglePill(autoFollowPill, globalAutoFollowEnabled, pal);
+
+            spawnModeLabelTv.setTextColor(pal.textPrimary);
+            styleSettingsSegmentButton(headedSegBtn, headedSpawnMode, pal);
+            styleSettingsSegmentButton(headlessSegBtn, !headedSpawnMode, pal);
+
+            // Section 3: Appearance
+            for (int i = 0; i < themeModes.length; i++) {
+                styleSettingsSegmentButton(themeModeBtns[i], themeModes[i] == themeMode, pal);
+            }
+
+            // Section 4: Notifications & Watch
+            masterNotifTitleTv.setTextColor(pal.textPrimary);
+            masterNotifSubTv.setText(
+                    notificationsEnabled
+                            ? "Background watch & task alerts are active"
+                            : "All background alerts are muted");
+            masterNotifSubTv.setTextColor(pal.textMuted);
+            styleSettingsTogglePill(masterNotifPill, notificationsEnabled, pal);
+            watchSubControls.setVisibility(notificationsEnabled ? View.VISIBLE : View.GONE);
+
+            autoWatchTitleTv.setTextColor(pal.textPrimary);
+            autoWatchSubTv.setTextColor(pal.textMuted);
+            styleSettingsTogglePill(autoWatchPill, autoWatchEnabled, pal);
+
+            boolean pinned = watchController != null && watchController.isWatchPinned();
+            pinWatchTitleTv.setTextColor(pal.textPrimary);
+            pinWatchSubTv.setTextColor(pal.textMuted);
+            styleSettingsTogglePill(pinWatchPill, pinned, pal);
+
+            soundSettingsBtn.setTextColor(pal.accentCyan);
+            soundSettingsBtn.setBackground(
+                    roundedSurface(pal.bgElevated, dp(10), dp(1), pal.border));
+
+            // Section 5: Connection & Account
+            accountLabel.setTextColor(pal.accentCyan);
+            hostField.setTextColor(pal.textPrimary);
+            hostField.setHintTextColor(pal.textMuted);
+            hostField.setBackground(roundedSurface(pal.bgElevated, dp(10), dp(1), pal.border));
+            portField.setTextColor(pal.textPrimary);
+            portField.setHintTextColor(pal.textMuted);
+            portField.setBackground(roundedSurface(pal.bgElevated, dp(10), dp(1), pal.border));
+
+            saveReconnectBtn.setTextColor(pal.jumpPillText);
+            saveReconnectBtn.setBackground(
+                    roundedSurface(pal.jumpPillFill, dp(10), dp(1), pal.accentCyan));
+            signOutBtn.setTextColor(pal.red);
+            signOutBtn.setBackground(roundedSurface(pal.bgElevated, dp(10), dp(1), pal.red));
+            copyCrashBtn.setTextColor(pal.amber);
+            copyCrashBtn.setBackground(roundedSurface(pal.bgElevated, dp(10), dp(1), pal.border));
+            doneBtn.setTextColor(pal.textPrimary);
+            doneBtn.setBackground(roundedSurface(pal.bgElevated, dp(10), dp(1), pal.border));
+        };
+
+        // Wire interactive listeners
+        autoFitSegBtn.setOnClickListener(v -> {
+            scalePolicy = ScalePolicy.LOCK_AUTO_FIT;
+            releaseToDesktopAutoFit();
+            persistWorkspacePrefsOnly();
+            refreshSettingsUi.run();
+        });
+        syncPhoneSegBtn.setOnClickListener(v -> {
+            scalePolicy = ScalePolicy.ALWAYS_SYNC_ON_FOCUS;
+            recalculateViewportAndArbitrate(true, true);
+            refreshActiveSessionViewport(false, true);
+            persistWorkspacePrefsOnly();
+            refreshSettingsUi.run();
+        });
+        minusBtn.setOnClickListener(v -> {
+            adjustBaseFontSp(-0.5f);
+            refreshSettingsUi.run();
+        });
+        plusBtn.setOnClickListener(v -> {
+            adjustBaseFontSp(+0.5f);
+            refreshSettingsUi.run();
+        });
+        resetBtn.setOnClickListener(v -> {
+            resetBaseFontSpToDefault();
+            refreshSettingsUi.run();
+        });
+
+        autoFollowRow.setOnClickListener(v -> {
+            globalAutoFollowEnabled = !globalAutoFollowEnabled;
+            persistWorkspacePrefsOnly();
+            if (globalAutoFollowEnabled && !isActiveInAltScreen()) {
+                jumpToBottomDeterministically();
+            } else {
+                syncJumpPillUi();
+            }
+            refreshSettingsUi.run();
+        });
+
+        headedSegBtn.setOnClickListener(v -> {
+            if (!headedSpawnMode) {
+                headedSpawnMode = true;
+                deviceGuard.saveDefaultHeadedMode(true);
+                refreshSettingsUi.run();
+            }
+        });
+        headlessSegBtn.setOnClickListener(v -> {
+            if (headedSpawnMode) {
+                headedSpawnMode = false;
+                deviceGuard.saveDefaultHeadedMode(false);
+                refreshSettingsUi.run();
+            }
+        });
+
+        for (int i = 0; i < themeModes.length; i++) {
+            final ThemePalette.ThemeMode targetMode = themeModes[i];
+            themeModeBtns[i].setOnClickListener(v -> {
+                applyThemeMode(targetMode);
+                refreshSettingsUi.run();
+            });
+        }
+
+        masterNotifRow.setOnClickListener(v -> {
+            applyNotificationsEnabled(!notificationsEnabled, true);
+            refreshSettingsUi.run();
+        });
+        autoWatchRow.setOnClickListener(v -> {
+            autoWatchEnabled = !autoWatchEnabled;
+            if (watchController != null) {
+                watchController.setAutoWatchEnabled(autoWatchEnabled);
+            }
+            persistWorkspacePrefsOnly();
+            refreshSettingsUi.run();
+        });
+        pinWatchRow.setOnClickListener(v -> togglePinWatchFromSettings(refreshSettingsUi));
+
+        refreshSettingsUi.run();
+        activeSettingsWatchRefresh = refreshSettingsUi;
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        FrameLayout marginBox = new FrameLayout(this);
+        FrameLayout.LayoutParams cardLp =
+                new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+        cardLp.setMargins(dp(16), dp(20), dp(16), dp(20));
+        marginBox.addView(card, cardLp);
+        scroll.addView(marginBox);
+
+        dialog.setContentView(scroll);
+        Window win = dialog.getWindow();
+        if (win != null) {
+            win.setBackgroundDrawable(new ColorDrawable(0x00000000));
+            WindowManager.LayoutParams wlp = win.getAttributes();
+            wlp.gravity = Gravity.CENTER;
+            wlp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+            wlp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+            win.setAttributes(wlp);
+        }
         showTrackedDialog(dialog);
+    }
+
+    private TextView buildSettingsSectionHeader(String title, List<TextView> registry) {
+        TextView tv = new TextView(this);
+        tv.setText(title);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        tv.setLetterSpacing(0.08f);
+        registry.add(tv);
+        return tv;
+    }
+
+    private void addSettingsDivider(LinearLayout parent, List<View> registry) {
+        View div = new View(this);
+        LinearLayout.LayoutParams lp =
+                new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+        lp.topMargin = dp(12);
+        parent.addView(div, lp);
+        registry.add(div);
+    }
+
+    private TextView buildSettingsSegmentButton(String label) {
+        TextView btn = new TextView(this);
+        btn.setText(label);
+        btn.setGravity(Gravity.CENTER);
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        btn.setTypeface(Typeface.DEFAULT_BOLD);
+        btn.setMinHeight(dp(40));
+        btn.setPadding(dp(8), dp(8), dp(8), dp(8));
+        btn.setSingleLine(true);
+        btn.setEllipsize(TextUtils.TruncateAt.END);
+        return btn;
+    }
+
+    private void styleSettingsSegmentButton(TextView btn, boolean selected, ThemePalette pal) {
+        btn.setTextColor(selected ? pal.accentCyan : pal.textPrimary);
+        btn.setBackground(
+                roundedSurface(
+                        selected ? pal.deepIonTint : pal.bgElevated,
+                        dp(10),
+                        selected ? Math.max(2, dp(2)) : dp(1),
+                        selected ? pal.accentCyan : pal.border));
+    }
+
+    private TextView buildSettingsTogglePill() {
+        TextView pill = new TextView(this);
+        pill.setGravity(Gravity.CENTER);
+        pill.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        pill.setMinWidth(dp(54));
+        pill.setPadding(dp(12), dp(4), dp(12), dp(4));
+        return pill;
+    }
+
+    private void styleSettingsTogglePill(TextView pill, boolean on, ThemePalette pal) {
+        pill.setText(on ? "ON" : "OFF");
+        pill.setTextColor(on ? pal.emerald : pal.textMuted);
+        pill.setBackground(
+                roundedSurface(
+                        on ? pal.emeraldTint : pal.bgElevated,
+                        dp(16),
+                        dp(1),
+                        on ? pal.emerald : pal.border));
+    }
+
+    private static void appendColoredSpan(SpannableStringBuilder ssb, String text, int color) {
+        int start = ssb.length();
+        ssb.append(text);
+        ssb.setSpan(
+                new ForegroundColorSpan(color),
+                start,
+                ssb.length(),
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
     }
 
     private void showOneTimeSerialActivationDialog() {
@@ -7912,7 +7866,7 @@ public final class MainActivity extends Activity
             dismissForegroundAlertHudChip();
             alertedUnreadSessionIds.clear();
         }
-        updateWatchBellUi();
+        notifySettingsWatchRefresh();
         if (showToast) {
             showWatchStatusFeedback(
                     enabled
@@ -7965,16 +7919,13 @@ public final class MainActivity extends Activity
             unreadTabDotBg.setColor(pal.accentCyan);
             unreadTabDotBg.setStroke(Math.max(1, dp(1)), pal.bgCarbon);
         }
+        float topIconDensity = getResources().getDisplayMetrics().density;
         if (topSessionTitleView != null) {
             topSessionTitleView.setTextColor(pal.textPrimary);
         }
-        if (topTitleRenameIconView != null) {
-            topTitleRenameIconView.setImageDrawable(
-                    TerminalVectorIcons.createEditPencilDrawable(
-                            getResources().getDisplayMetrics().density, pal.textMuted));
-        }
         if (topCopyBtn != null) {
-            topCopyBtn.setTextColor(pal.textMuted);
+            topCopyBtn.setImageDrawable(
+                    TerminalVectorIcons.createCopyDrawable(topIconDensity, pal.textMuted));
         }
         lastRenderedCwdMeta = null;
         lastRenderedTopStatePill = null;
@@ -7988,14 +7939,12 @@ public final class MainActivity extends Activity
             }
         }
         if (topQuickAddBtn != null) {
-            topQuickAddBtn.setTextColor(pal.accentCyan);
+            topQuickAddBtn.setImageDrawable(
+                    TerminalVectorIcons.createPlusDrawable(topIconDensity, pal.accentCyan));
         }
         if (topSettingsBtn != null) {
-            topSettingsBtn.setTextColor(pal.textMuted);
-        }
-        if (zoomControlBarScroll != null) {
-            zoomControlBarScroll.setBackground(
-                    roundedSurface(pal.bgCarbon, dp(12), dp(1), pal.border));
+            topSettingsBtn.setImageDrawable(
+                    TerminalVectorIcons.createSettingsGearDrawable(topIconDensity, pal.textMuted));
         }
         if (viewportFrame != null) {
             viewportFrame.setBackgroundColor(pal.terminalBg);
@@ -8077,7 +8026,6 @@ public final class MainActivity extends Activity
         if (loadingHandshakeEndpointText != null) {
             loadingHandshakeEndpointText.setTextColor(pal.textMuted);
         }
-        updateWatchBellUi();
         updateZoomAndFitUi(wsClient != null ? wsClient.getSession(activeSessionId) : null);
         onModifiersStateChanged(
                 modMachine.stateOf(ModifierStateMachine.Modifier.CTRL),

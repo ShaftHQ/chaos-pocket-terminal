@@ -33,13 +33,29 @@ public final class TerminalSessionDiskCache {
             ViewportMetricsCalculator.ScalePolicy scalePolicy,
             String lastActiveSessionId,
             boolean autoWatchEnabled,
-            boolean notifPromptShownOnce) {
+            boolean notifPromptShownOnce,
+            boolean autoFollowEnabled) {
 
         public WorkspacePrefs(
                 float baseFontSp,
                 ViewportMetricsCalculator.ScalePolicy scalePolicy,
                 String lastActiveSessionId) {
-            this(baseFontSp, scalePolicy, lastActiveSessionId, true, false);
+            this(baseFontSp, scalePolicy, lastActiveSessionId, true, false, true);
+        }
+
+        public WorkspacePrefs(
+                float baseFontSp,
+                ViewportMetricsCalculator.ScalePolicy scalePolicy,
+                String lastActiveSessionId,
+                boolean autoWatchEnabled,
+                boolean notifPromptShownOnce) {
+            this(
+                    baseFontSp,
+                    scalePolicy,
+                    lastActiveSessionId,
+                    autoWatchEnabled,
+                    notifPromptShownOnce,
+                    true);
         }
     }
 
@@ -110,7 +126,9 @@ public final class TerminalSessionDiskCache {
                     sanitizeNullableId(asString(root.get("lastActiveSessionId"), null));
             boolean autoWatch = asBoolean(root.get("autoWatchEnabled"), true);
             boolean notifPromptShown = asBoolean(root.get("notifPromptShownOnce"), false);
-            return new WorkspacePrefs(safeSp, policy, lastActive, autoWatch, notifPromptShown);
+            boolean autoFollow = asBoolean(root.get("autoFollowEnabled"), true);
+            return new WorkspacePrefs(
+                    safeSp, policy, lastActive, autoWatch, notifPromptShown, autoFollow);
         } catch (Throwable corruptPrefsEx) {
             clearNow();
             return defaultPrefs();
@@ -508,6 +526,7 @@ public final class TerminalSessionDiskCache {
         sb.append(",\n");
         sb.append("  \"autoWatchEnabled\": ").append(p.autoWatchEnabled()).append(",\n");
         sb.append("  \"notifPromptShownOnce\": ").append(p.notifPromptShownOnce()).append(",\n");
+        sb.append("  \"autoFollowEnabled\": ").append(p.autoFollowEnabled()).append(",\n");
         sb.append("  \"sessions\": [");
         List<CachedSessionEntry> safeEntries =
                 (entries == null) ? Collections.emptyList() : entries;
@@ -583,7 +602,8 @@ public final class TerminalSessionDiskCache {
                 ViewportMetricsCalculator.ScalePolicy.AUTO_FIT_UNTIL_INPUT,
                 null,
                 true,
-                false);
+                false,
+                true);
     }
 
     private static WorkspacePrefs sanitizePrefs(WorkspacePrefs prefs) {
@@ -601,7 +621,8 @@ public final class TerminalSessionDiskCache {
                 policy,
                 activeId,
                 prefs.autoWatchEnabled(),
-                prefs.notifPromptShownOnce());
+                prefs.notifPromptShownOnce(),
+                prefs.autoFollowEnabled());
     }
 
     static float sanitizeBaseFontSp(float sp) {

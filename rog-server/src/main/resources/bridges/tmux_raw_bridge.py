@@ -94,6 +94,8 @@ except Exception:
 pane_target = root_pane_id if root_pane_id else tmux_target
 managed_remain_on_exit = pre_armed_roe
 exit_opts_restored = [False]
+captured_exit_code = [None]
+reap_lock = threading.Lock()
 try:
     roe_args = (
         ["show-options", "-p", "-v", "-t", root_pane_id, "remain-on-exit"]
@@ -110,37 +112,73 @@ try:
         )
         subprocess.run(tmux_cmd(*set_args), capture_output=True, timeout=0.6)
         managed_remain_on_exit = True
-    dq = chr(34)
-    q_exit = shlex.quote(exit_status_path)
-    tmux_cli = ("tmux -L " + shlex.quote(tmux_sock)) if tmux_sock else "tmux"
-    if root_pane_id:
-        q_pane = shlex.quote(root_pane_id)
-        sh_cmd = (
-            f"if [ '#{{pane_id}}' = {q_pane} ]; then "
-            f"printf '%s' '#{{pane_dead_status}}' > {q_exit}; "
-            f"{tmux_cli} kill-pane -t {q_pane}; "
-            f"fi"
+    if managed_remain_on_exit:
+        fmt_args = (
+            ["set-option", "-p", "-t", root_pane_id, "remain-on-exit-format", ""]
+            if root_pane_id
+            else ["set-option", "-t", tmux_target, "remain-on-exit-format", ""]
         )
-    else:
-        sh_cmd = f"printf '%s' '#{{pane_dead_status}}' > {q_exit}; {tmux_cli} kill-pane -t '#{{pane_id}}'"
-    hook_spec = "run-shell " + dq + sh_cmd + dq
-    subprocess.run(
-        tmux_cmd("set-hook", "-t", tmux_target, "pane-died", hook_spec),
-        capture_output=True,
-        timeout=0.6,
-    )
+        subprocess.run(tmux_cmd(*fmt_args), capture_output=True, timeout=0.4)
 except Exception:
     pass
+
+
+def check_and_reap_dead_pane(kill_when_dead=True):
+    with reap_lock:
+        if captured_exit_code[0] is not None:
+            return True
+        code = None
+        pid_cur = ""
+        for _ in range(25):
+            dp = subprocess.run(
+                tmux_cmd(
+                    "display-message",
+                    "-p",
+                    "-t",
+                    pane_target,
+                    "#{pane_dead},#{pane_dead_status},#{pane_dead_signal},#{pane_id}",
+                ),
+                capture_output=True,
+                text=True,
+                timeout=0.6,
+            )
+            if dp.returncode != 0 or not dp.stdout:
+                return False
+            parts = dp.stdout.strip().split(",")
+            if not parts or parts[0].strip() != "1":
+                return False
+            pid_cur = parts[3].strip() if len(parts) > 3 else ""
+            if root_pane_id and pid_cur and pid_cur != root_pane_id:
+                return False
+            ds = parts[1].strip() if len(parts) > 1 else ""
+            dsig = parts[2].strip() if len(parts) > 2 else ""
+            if ds and (ds.isdigit() or (ds.startswith("-") and ds[1:].isdigit())):
+                code = int(ds) & 0xFF
+                break
+            if dsig and dsig.isdigit():
+                code = (128 + int(dsig)) & 0xFF
+                break
+            # Nudge tmux server event loop to reap pending SIGCHLD (PANE_STATUSREADY)
+            try:
+                subprocess.run(tmux_cmd("run-shell", "true"), capture_output=True, timeout=0.4)
+            except Exception:
+                pass
+            time.sleep(0.01)
+        captured_exit_code[0] = 0 if code is None else code
+        if kill_when_dead:
+            kill_target = pid_cur if pid_cur else pane_target
+            try:
+                subprocess.run(tmux_cmd("pipe-pane", "-t", kill_target), capture_output=True, timeout=0.5)
+            except Exception:
+                pass
+            subprocess.run(tmux_cmd("kill-pane", "-t", kill_target), capture_output=True, timeout=0.6)
+        return True
 
 
 def restore_tmux_exit_options():
     if exit_opts_restored[0]:
         return
     exit_opts_restored[0] = True
-    try:
-        subprocess.run(tmux_cmd("set-hook", "-u", "-t", tmux_target, "pane-died"), capture_output=True, timeout=0.4)
-    except Exception:
-        pass
     if managed_remain_on_exit:
         try:
             if root_pane_id:
@@ -149,8 +187,18 @@ def restore_tmux_exit_options():
                     capture_output=True,
                     timeout=0.4,
                 )
+                subprocess.run(
+                    tmux_cmd("set-option", "-p", "-u", "-t", root_pane_id, "remain-on-exit-format"),
+                    capture_output=True,
+                    timeout=0.4,
+                )
             subprocess.run(
                 tmux_cmd("set-option", "-u", "-t", tmux_target, "remain-on-exit"),
+                capture_output=True,
+                timeout=0.4,
+            )
+            subprocess.run(
+                tmux_cmd("set-option", "-u", "-t", tmux_target, "remain-on-exit-format"),
                 capture_output=True,
                 timeout=0.4,
             )
@@ -371,26 +419,7 @@ if initial_bytes:
     write_all(1, initial_bytes)
 
 try:
-    dead_q = subprocess.run(
-        tmux_cmd("display-message", "-p", "-t", pane_target, "#{pane_dead},#{pane_dead_status}"),
-        capture_output=True,
-        text=True,
-        timeout=0.5,
-    )
-    if dead_q.returncode == 0 and dead_q.stdout:
-        dp = dead_q.stdout.strip().split(",", 1)
-        if dp and dp[0].strip() == "1":
-            dead_code = 0
-            if len(dp) > 1:
-                ds = dp[1].strip()
-                if ds.isdigit() or (ds.startswith("-") and ds[1:].isdigit()):
-                    dead_code = int(ds) & 0xFF
-            try:
-                with open(exit_status_path, "w", encoding="utf-8") as ef_out:
-                    ef_out.write(str(dead_code))
-            except Exception:
-                pass
-            subprocess.run(tmux_cmd("kill-pane", "-t", pane_target), capture_output=True, timeout=0.5)
+    check_and_reap_dead_pane()
 except Exception:
     pass
 
@@ -566,26 +595,11 @@ def pty_input_flusher():
 
 def dead_pane_watchdog():
     while not stop_event.is_set():
-        time.sleep(0.15)
+        time.sleep(0.04)
         if stop_event.is_set():
             break
         try:
-            dp = subprocess.run(
-                tmux_cmd("display-message", "-p", "-t", pane_target, "#{pane_dead},#{pane_dead_status},#{pane_id}"),
-                capture_output=True,
-                text=True,
-                timeout=0.6,
-            )
-            if dp.returncode != 0:
-                break
-            parts = dp.stdout.strip().split(",")
-            if len(parts) >= 3 and parts[0] == "1":
-                if root_pane_id and parts[2] != root_pane_id:
-                    continue
-                if not os.path.exists(exit_status_path) and parts[1]:
-                    with open(exit_status_path, "w", encoding="utf-8") as ef:
-                        ef.write(parts[1])
-                subprocess.run(tmux_cmd("kill-pane", "-t", parts[2]), capture_output=True, timeout=0.6)
+            if check_and_reap_dead_pane():
                 break
         except Exception:
             pass
@@ -751,6 +765,10 @@ def external_gui_watchdog():
             zero_streak += 1
             if observed_external or (session_kind == "desk" and zero_streak >= 4):
                 try:
+                    check_and_reap_dead_pane(kill_when_dead=False)
+                except Exception:
+                    pass
+                try:
                     subprocess.run(tmux_cmd("pipe-pane", "-t", pane_target), capture_output=True, timeout=0.4)
                 except Exception:
                     pass
@@ -863,17 +881,13 @@ except ChildProcessError:
 stop_event.set()
 with input_cond:
     input_cond.notify_all()
-try:
-    for _ in range(15):
-        if os.path.exists(exit_status_path):
-            with open(exit_status_path, "r", encoding="utf-8", errors="ignore") as ef_in:
-                raw_st = ef_in.read().strip()
-            if raw_st and (raw_st.isdigit() or (raw_st.startswith("-") and raw_st[1:].isdigit())):
-                exit_code = int(raw_st) & 0xFF
-                break
-        time.sleep(0.01)
-except Exception:
-    pass
+if captured_exit_code[0] is None:
+    try:
+        check_and_reap_dead_pane(kill_when_dead=False)
+    except Exception:
+        pass
+if captured_exit_code[0] is not None:
+    exit_code = captured_exit_code[0]
 try:
     subprocess.run(tmux_cmd("pipe-pane", "-t", pane_target), capture_output=True, timeout=0.6)
 except Exception:

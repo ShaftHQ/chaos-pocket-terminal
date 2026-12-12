@@ -1343,7 +1343,8 @@ public final class MtlsWebSocketServer implements AutoCloseable {
             Map<String, String> sig = new HashMap<>();
             if (summaries != null) {
                 for (SessionSummary s : summaries) {
-                    sig.put(s.sessionId(), s.alive() + "|" + s.activityState());
+                    String cmd = s.activeCommand() == null ? "" : s.activeCommand();
+                    sig.put(s.sessionId(), s.alive() + "|" + s.activityState() + "|" + cmd);
                 }
             }
             return sig;
@@ -1372,6 +1373,7 @@ public final class MtlsWebSocketServer implements AutoCloseable {
                     long adjusted = Math.max(0L, totalWritten - unsent);
                     quietWatermarksBySession.put(sid, adjusted);
                     quietGatedSessions.add(sid);
+                    queueLock.notifyAll();
                 }
             });
         }
@@ -1796,6 +1798,12 @@ public final class MtlsWebSocketServer implements AutoCloseable {
 
                 String effReqSid = requiredSessionId;
                 long effReqWm = requiredOutputWatermark;
+                if (effReqSid != null
+                        && !CAUSAL_BARRIER_ALL_PRECEDING.equals(effReqSid)
+                        && (quietWatchMode || quietGatedSessions.contains(effReqSid))) {
+                    effReqSid = null;
+                    effReqWm = 0L;
+                }
                 // Keep post-exit unrequested SESSION_LIST ordered behind all queued SESSION_EXITED barriers
                 if (effReqSid == null
                         && WsEnvelope.TYPE_SESSION_LIST.equals(frame.type())
@@ -1833,7 +1841,11 @@ public final class MtlsWebSocketServer implements AutoCloseable {
         }
 
         private boolean hasBlockingOutputForWatermarkLocked(String sid, long watermark) {
-            if (sid == null || sid.isEmpty() || outputQueue.isEmpty()) {
+            if (sid == null
+                    || sid.isEmpty()
+                    || outputQueue.isEmpty()
+                    || quietWatchMode
+                    || quietGatedSessions.contains(sid)) {
                 return false;
             }
             for (PendingOutputChunk chunk : outputQueue) {

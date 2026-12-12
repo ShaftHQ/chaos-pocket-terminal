@@ -205,6 +205,7 @@ public final class PtySessionManager implements AutoCloseable {
     private final Object recentAlertsLock = new Object();
     private final ConcurrentHashMap<String, String> attachedTmuxSessionIds = new ConcurrentHashMap<>();
     private final Set<String> detachedTmuxNames = ConcurrentHashMap.newKeySet();
+    private final Set<String> spawningTmuxNames = ConcurrentHashMap.newKeySet();
     private final CopyOnWriteArrayList<Consumer<List<SessionSummary>>> sessionListListeners =
             new CopyOnWriteArrayList<>();
     private final CopyOnWriteArrayList<Consumer<String>> newSessionListeners =
@@ -563,49 +564,51 @@ public final class PtySessionManager implements AutoCloseable {
                 if (sessionsById.size() >= maxSessions) {
                     throw new IllegalStateException("Maximum active sessions limit reached (" + maxSessions + ")");
                 }
-                List<String> createCmd = new ArrayList<>(buildTmuxCommand(
-                        "new-session", "-d",
-                        "-s", tmuxName,
-                        "-c", resolvedCwd,
-                        "-x", Integer.toString(safeCols),
-                        "-y", Integer.toString(safeRows),
-                        "cat"));
-                Map<String, String> createEnv = Map.of(
-                        "TERM", "xterm-256color",
-                        "COLORTERM", "truecolor",
-                        "ROGTERM_MANAGED_PTY", "1");
-                Optional<BoundedProcessRunner.ProcessResult> createRes =
-                        BoundedProcessRunner.run(createCmd, Path.of(resolvedCwd), createEnv, 3_000L, 32_768);
-                boolean createdOk = createRes.isPresent() && createRes.get().isSuccess();
+                spawningTmuxNames.add(tmuxName);
+                try {
+                    List<String> createCmd = new ArrayList<>(buildTmuxCommand(
+                            "new-session", "-d",
+                            "-s", tmuxName,
+                            "-c", resolvedCwd,
+                            "-x", Integer.toString(safeCols),
+                            "-y", Integer.toString(safeRows)));
+                    createCmd.addAll(commandArgv);
+                    createCmd.add(";");
+                    createCmd.add("set-option");
+                    createCmd.add("-p");
+                    createCmd.add("-t");
+                    createCmd.add(tmuxName);
+                    createCmd.add("remain-on-exit");
+                    createCmd.add("on");
+                    Map<String, String> createEnv = Map.of(
+                            "TERM", "xterm-256color",
+                            "COLORTERM", "truecolor",
+                            "ROGTERM_MANAGED_PTY", "1");
+                    Optional<BoundedProcessRunner.ProcessResult> createRes =
+                            BoundedProcessRunner.run(createCmd, Path.of(resolvedCwd), createEnv, 3_000L, 32_768);
+                    boolean createdOk = createRes.isPresent() && createRes.get().isSuccess();
 
-                if (createdOk) {
-                    BoundedProcessRunner.run(
-                            buildTmuxCommand("set-option", "-p", "-t", tmuxName, "remain-on-exit", "on"),
-                            800L,
-                            8_192);
-                    configureTmuxSessionErgonomicsQuietly(tmuxName, !wantHeaded);
-                    List<String> respawnCmd = new ArrayList<>(buildTmuxCommand(
-                            "respawn-pane", "-k", "-t", tmuxName, "-c", resolvedCwd));
-                    respawnCmd.addAll(commandArgv);
-                    Optional<BoundedProcessRunner.ProcessResult> respawnRes =
-                            BoundedProcessRunner.run(respawnCmd, Path.of(resolvedCwd), createEnv, 3_000L, 32_768);
-                    if (respawnRes.isEmpty() || !respawnRes.get().isSuccess()) {
-                        BoundedProcessRunner.run(buildTmuxCommand("kill-session", "-t", tmuxName), 800L, 4_096);
-                        session = null;
-                    } else {
+                    if (createdOk) {
+                        BoundedProcessRunner.run(
+                                buildTmuxCommand("set-option", "-p", "-t", tmuxName, "remain-on-exit-format", ""),
+                                600L,
+                                4_096);
+                        configureTmuxSessionErgonomicsQuietly(tmuxName, !wantHeaded);
                         List<String> attachCmd = buildTmuxCommand("attach-session", "-t", tmuxName);
                         String badge = wantHeaded ? "headed" : "headless";
                         String kind = wantHeaded ? "headed" : "headless";
                         session = spawnManagedSession(
                                 effectiveTitle, effectiveTitle, resolvedCwd, safeCols, safeRows, badge, tmuxName, kind, true, attachCmd);
+                        long panePid = queryTmuxPanePidQuietly(tmuxName);
+                        if (panePid > 0L) {
+                            session.updateRootShellPid(panePid);
+                        }
+                        attachedTmuxSessionIds.put(tmuxName, session.sessionId);
+                    } else {
+                        session = null;
                     }
-                    long panePid = queryTmuxPanePidQuietly(tmuxName);
-                    if (panePid > 0L) {
-                        session.updateRootShellPid(panePid);
-                    }
-                    attachedTmuxSessionIds.put(tmuxName, session.sessionId);
-                } else {
-                    session = null;
+                } finally {
+                    spawningTmuxNames.remove(tmuxName);
                 }
             }
 
@@ -1331,6 +1334,7 @@ public final class PtySessionManager implements AutoCloseable {
         if (s == null) {
             return false;
         }
+        s.testingActivityStatePinned = true;
         s.activityState = newActivityState;
         if (activeCmd != null) {
             s.activeCommand = activeCmd;
@@ -1587,7 +1591,7 @@ public final class PtySessionManager implements AutoCloseable {
                     continue;
                 }
                 liveTmuxNames.add(sessionName);
-                if (detachedTmuxNames.contains(sessionName)) {
+                if (detachedTmuxNames.contains(sessionName) || spawningTmuxNames.contains(sessionName)) {
                     continue;
                 }
                 String panePath = (parts.length >= 2) ? parts[1].trim() : "";
@@ -1620,7 +1624,9 @@ public final class PtySessionManager implements AutoCloseable {
                     attachedTmuxSessionIds.remove(sessionName, existingId);
                 }
 
-                if (sessionsById.size() >= maxSessions) {
+                if (sessionsById.size() >= maxSessions
+                        || spawningTmuxNames.contains(sessionName)
+                        || attachedTmuxSessionIds.containsKey(sessionName)) {
                     continue;
                 }
 
@@ -2098,6 +2104,7 @@ public final class PtySessionManager implements AutoCloseable {
         private volatile int rows;
         private volatile long rootShellPid = 0L;
         private volatile String activityState = SessionSummary.STATE_IDLE;
+        private volatile boolean testingActivityStatePinned = false;
         private volatile String activeCommand = "";
         private volatile long lastOutputAtMillis = 0L;
         private volatile long lastProcWalkMillis = 0L;
@@ -2224,11 +2231,11 @@ public final class PtySessionManager implements AutoCloseable {
             TerminalAgentStateDetector.StepEvaluation step = stateDetector.evaluate(procSnap, hookSignal, nowMillis);
             String nextState = step.currentState().name();
             String nextCmd = step.activeCommand();
-            if (!Objects.equals(this.activityState, nextState)) {
+            if (!this.testingActivityStatePinned && !Objects.equals(this.activityState, nextState)) {
                 this.activityState = nextState;
                 this.summaryDirty = true;
             }
-            if (!Objects.equals(this.activeCommand, nextCmd)) {
+            if (!this.testingActivityStatePinned && !Objects.equals(this.activeCommand, nextCmd)) {
                 this.activeCommand = nextCmd;
                 if (step.stateChanged()) {
                     this.summaryDirty = true;
@@ -2392,6 +2399,7 @@ public final class PtySessionManager implements AutoCloseable {
                         continue;
                     }
                     byte[] chunk = Arrays.copyOf(buf, n);
+                    this.testingActivityStatePinned = false;
                     long now = System.currentTimeMillis();
                     this.lastOutputAtMillis = now;
                     long oscSeqBefore = shadowBuffer.latestOscNotificationSequence();

@@ -385,11 +385,13 @@ public final class QuietWatchModeIntegrationTest {
             String sid = startBashSession(client, "q-churn");
             try {
                 sendLineAndAwaitMarker(client, sid, "echo CHURN_READY", "CHURN_READY");
+                ptyManager.forceActivityStateTransitionForTesting(sid, SessionSummary.STATE_IDLE, "");
 
                 client.send(WsEnvelope.watchModeSet("watch-on-15", true, List.of("*")));
                 client.awaitMatching(
                         f -> WsEnvelope.TYPE_SESSION_LIST.equals(f.type()) && "watch-on-15".equals(f.requestId()),
                         4_000L);
+                client.stash.clear();
 
                 for (int i = 0; i < 20; i++) {
                     ptyManager.updateSessionTitleForTesting(sid, "⠋ claude · frame-" + i);

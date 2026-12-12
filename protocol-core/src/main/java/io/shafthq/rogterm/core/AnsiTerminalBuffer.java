@@ -6,13 +6,19 @@ import java.nio.charset.CharsetDecoder;
 import java.nio.charset.CoderResult;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
+import java.util.AbstractList;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.RandomAccess;
 
 /**
  * Streaming UTF-8 + full 2D VT100 / xterm-256color / 24-bit TrueColor ANSI terminal emulator
@@ -30,10 +36,23 @@ public final class AnsiTerminalBuffer {
     public static final int COMMAND_BUBBLE_FG_ARGB = 0xFF58A6FF;
     public static final int COMMAND_BUBBLE_BG_ARGB = 0xFF161B22;
 
+    public static final int MIN_TERMINAL_COLS = 20;
+    public static final int MAX_TERMINAL_COLS = 240;
+    public static final int MIN_TERMINAL_ROWS = 5;
+    public static final int MAX_TERMINAL_ROWS = 200;
+
     private static final int DEFAULT_COLS = 96;
     private static final int DEFAULT_ROWS = 36;
-    private static final int MIN_COLS = 20;
-    private static final int MAX_DYNAMIC_SCREEN_ROWS = 200;
+    private static final int MIN_COLS = MIN_TERMINAL_COLS;
+    private static final int MAX_OSC99_DRAFTS = 8;
+
+    public static int clampCols(int cols) {
+        return Math.max(MIN_TERMINAL_COLS, Math.min(MAX_TERMINAL_COLS, cols));
+    }
+
+    public static int clampRows(int rows) {
+        return Math.max(MIN_TERMINAL_ROWS, Math.min(MAX_TERMINAL_ROWS, rows));
+    }
     private static final int HOT_TAIL_THRESHOLD = 240;
     private static final int HOT_TAIL_TARGET_LINES = 180;
     private static final int HOT_TAIL_MAX_WALK_LINES = 320;
@@ -244,7 +263,7 @@ public final class AnsiTerminalBuffer {
     }
 
     private enum ParserState {
-        NORMAL,
+        GROUND,
         ESC,
         ESC_CHARSET,
         CSI,
@@ -278,8 +297,15 @@ public final class AnsiTerminalBuffer {
         }
     }
 
+    private static final class Osc99Draft {
+        final StringBuilder title = new StringBuilder(64);
+        final StringBuilder body = new StringBuilder(128);
+        final StringBuilder pendingTitleBase64 = new StringBuilder();
+        final StringBuilder pendingBodyBase64 = new StringBuilder();
+    }
+
     private final int maxLines;
-    private final ArrayDeque<StyledLine> historyLines;
+    private final HistoryBlockRing historyLines;
 
     // Streaming UTF-8 decoder state across arbitrary chunk boundaries
     private final CharsetDecoder utf8Decoder;
@@ -289,9 +315,10 @@ public final class AnsiTerminalBuffer {
     private boolean hasPendingHighSurrogate;
 
     // VT100 escape sequence state across arbitrary chunk boundaries
-    private ParserState state = ParserState.NORMAL;
+    private ParserState state = ParserState.GROUND;
     private final StringBuilder csiBuf = new StringBuilder(32);
     private final StringBuilder oscBuf = new StringBuilder(64);
+    private boolean oscSawEsc = false;
     private int stringIgnoreLen = 0;
     private String latestTitle = "";
     public static final int MAX_RECENT_OSC_NOTIFICATIONS = 16;
@@ -299,8 +326,15 @@ public final class AnsiTerminalBuffer {
     private long standaloneBellCount = 0L;
     private long oscSequenceCounter = 0L;
     private OscNotification latestOscNotification = null;
-    private final java.util.ArrayDeque<OscNotification> recentOscNotifications =
-            new java.util.ArrayDeque<>(MAX_RECENT_OSC_NOTIFICATIONS);
+    private final ArrayDeque<OscNotification> recentOscNotifications =
+            new ArrayDeque<>(MAX_RECENT_OSC_NOTIFICATIONS);
+    private final LinkedHashMap<String, Osc99Draft> osc99Drafts =
+            new LinkedHashMap<>(8, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Osc99Draft> eldest) {
+                    return size() > MAX_OSC99_DRAFTS;
+                }
+            };
     private OscProgressState latestOscProgressState = null;
     private OscShellMark latestOscShellMark = null;
 
@@ -331,6 +365,10 @@ public final class AnsiTerminalBuffer {
     private boolean cursorVisible = true;        // DECTCEM (?25h default ON)
     private boolean applicationCursorKeys = false; // DECCKM (?1h/?1l)
     private boolean bracketedPasteMode = false;    // Bracketed Paste (?2004h/?2004l)
+    private int mouseTrackingMode = 0;             // DEC ?1000 / ?1002 / ?1003
+    private boolean sgrMouseEncoding = false;      // DEC ?1006h/?1006l
+    private boolean focusReportingEnabled = false; // DEC ?1004h/?1004l
+    private long printableCodePointsWritten = 0L;
     private int primaryKittyFlags = 0;
     private int altKittyFlags = 0;
     private final int[] primaryKittyStack = new int[8];
@@ -350,6 +388,7 @@ public final class AnsiTerminalBuffer {
     private boolean clusterPendingZwj = false;
     private boolean clusterUnpairedRegional = false;
     private boolean clusterEmojiCapable = false;
+    private boolean clusterModifierBase = false;
 
     // Alternate screen (?1049h / ?1049l / ?47h / ?1047h) state
     private boolean inAltScreen = false;
@@ -377,16 +416,22 @@ public final class AnsiTerminalBuffer {
         this(DEFAULT_COLS, Math.min(DEFAULT_ROWS, Math.max(1, maxLines)), maxLines);
     }
 
+    private int clampEffectiveRows(int candidateRows) {
+        int minEff = Math.min(MIN_TERMINAL_ROWS, maxLines);
+        int maxEff = Math.min(MAX_TERMINAL_ROWS, maxLines);
+        return Math.max(minEff, Math.min(maxEff, candidateRows));
+    }
+
     public AnsiTerminalBuffer(int cols, int rows, int maxLines) {
         if (maxLines < 1) {
             throw new IllegalArgumentException("maxLines must be >= 1, got " + maxLines);
         }
         this.maxLines = maxLines;
-        this.cols = Math.max(MIN_COLS, cols);
-        this.rows = Math.max(1, Math.min(Math.max(1, rows), maxLines));
+        this.cols = clampCols(cols);
+        this.rows = clampEffectiveRows(rows);
         this.scrollTop = 0;
         this.scrollBottom = this.rows - 1;
-        this.historyLines = new ArrayDeque<>(Math.min(maxLines, 512));
+        this.historyLines = new HistoryBlockRing();
         this.screen = allocateBlankScreen(this.rows);
         this.utf8Decoder = StandardCharsets.UTF_8.newDecoder()
                 .onMalformedInput(CodingErrorAction.REPLACE)
@@ -409,9 +454,9 @@ public final class AnsiTerminalBuffer {
      * before feeding a fresh reconnect scrollback replay.
      */
     public synchronized void resetForReplay(int newCols, int newRows) {
-        this.cols = Math.max(MIN_COLS, newCols > 0 ? newCols : this.cols);
+        this.cols = clampCols(newCols > 0 ? newCols : this.cols);
         int effRows = newRows > 0 ? newRows : this.rows;
-        this.rows = Math.max(1, Math.min(effRows, maxLines));
+        this.rows = clampEffectiveRows(effRows);
         this.historyLines.clear();
         this.screen = allocateBlankScreen(this.rows);
         this.savedPrimaryScreen = null;
@@ -435,9 +480,10 @@ public final class AnsiTerminalBuffer {
         this.primaryDecscState.reset();
         this.altDecscState.reset();
         this.altEntryPrimaryState.reset();
-        this.state = ParserState.NORMAL;
+        this.state = ParserState.GROUND;
         this.csiBuf.setLength(0);
         this.oscBuf.setLength(0);
+        this.oscSawEsc = false;
         this.stringIgnoreLen = 0;
         this.utf8Decoder.reset();
         this.utf8InBuf.clear();
@@ -448,9 +494,11 @@ public final class AnsiTerminalBuffer {
         this.latestTitle = "";
         this.latestOscNotification = null;
         this.recentOscNotifications.clear();
+        this.osc99Drafts.clear();
         this.latestOscProgressState = null;
         this.latestOscShellMark = null;
         this.committedPrimaryLinesCounter = 0L;
+        this.printableCodePointsWritten = 0L;
         this.geometryGeneration++;
         this.pendingColdGeneration = -1L;
         this.evictedSinceHotResize = 0L;
@@ -475,10 +523,10 @@ public final class AnsiTerminalBuffer {
     }
 
     public synchronized void resize(int newCols, int newRows) {
-        int targetCols = Math.max(MIN_COLS, newCols);
+        int targetCols = clampCols(newCols);
         int targetRows = newRows <= 0
                 ? this.rows
-                : Math.max(1, Math.min(Math.max(1, newRows), maxLines));
+                : clampEffectiveRows(newRows);
         if (targetCols == this.cols && targetRows == this.rows) {
             return;
         }
@@ -557,10 +605,10 @@ public final class AnsiTerminalBuffer {
      * immutable {@link ColdReflowJob} for lock-free background cold-prefix reflow.
      */
     public synchronized ColdReflowJob resizeImmediateHotTail(int targetColsInput, int targetRowsInput) {
-        int targetCols = Math.max(MIN_COLS, targetColsInput);
+        int targetCols = clampCols(targetColsInput);
         int targetRows = targetRowsInput <= 0
                 ? this.rows
-                : Math.max(1, Math.min(Math.max(1, targetRowsInput), maxLines));
+                : clampEffectiveRows(targetRowsInput);
         if (targetCols == this.cols && targetRows == this.rows) {
             return null;
         }
@@ -573,7 +621,7 @@ public final class AnsiTerminalBuffer {
             return null;
         }
 
-        StyledLine[] histArr = historyLines.toArray(new StyledLine[0]);
+        StyledLine[] histArr = historyLines.toArray();
         int histTotal = histArr.length;
         int desiredHot = Math.max(HOT_TAIL_TARGET_LINES, targetRows * 3);
         int maxWalk = Math.max(HOT_TAIL_MAX_WALK_LINES, desiredHot + 140);
@@ -734,7 +782,7 @@ public final class AnsiTerminalBuffer {
         if (job == null || job.coldPrefix().isEmpty()) {
             return Collections.emptyList();
         }
-        int targetCols = Math.max(MIN_COLS, job.targetCols());
+        int targetCols = clampCols(job.targetCols());
         List<StyledLine> coldPrefix = job.coldPrefix();
         ArrayList<ReflowItem> reflowed = new ArrayList<>(coldPrefix.size() + 16);
         ParagraphAccumulator para = new ParagraphAccumulator();
@@ -751,6 +799,10 @@ public final class AnsiTerminalBuffer {
                     para.flushTo(targetCols, true, reflowed, cursorOut, true, fallbackLineId);
                 }
                 reflowed.add(new ReflowItem(h, null, null));
+            } else if (!h.softWrapped()
+                    && para.isEmpty()
+                    && tryEmitDirectAsciiHistoryLine(h, targetCols, fallbackLineId, reflowed)) {
+                // Fast-path: pure printable ASCII single-span hard-newline row reflowed directly.
             } else {
                 decodeStyledLineIntoMutable(h, scratchDecode);
                 para.appendRow(scratchDecode, false, 0);
@@ -793,7 +845,7 @@ public final class AnsiTerminalBuffer {
                 (int) Math.max(
                         0L,
                         Math.min((long) historyLines.size(), (long) oldColdCount - this.evictedSinceHotResize));
-        StyledLine[] curHist = historyLines.toArray(new StyledLine[0]);
+        StyledLine[] curHist = historyLines.toArray();
         int suffixLen = Math.max(0, curHist.length - remainingOldCold);
         int suffixKeep = Math.min(maxLines, suffixLen);
         int suffixStart = curHist.length - suffixKeep;
@@ -837,7 +889,42 @@ public final class AnsiTerminalBuffer {
                 : clampRange(this.cursorCol, 0, oldCols - 1);
 
         int lastActiveRow = Math.max(findLastActiveScreenRow(), clampedCurScreenRow);
-        ArrayList<ReflowItem> reflowed = new ArrayList<>(historyLines.size() + lastActiveRow + 8);
+        StyledLine[] histArr = historyLines.toArray();
+        int histTotal = histArr.length;
+        int startHistIdx = 0;
+        if (targetCols < oldCols && histTotal > targetRows + 8) {
+            int neededRows = maxLines + targetRows + 8;
+            int guaranteedRows = 0;
+            for (int idx = histTotal - 1; idx >= 0; idx--) {
+                StyledLine cand = histArr[idx];
+                if (cand.isCommandBubble()) {
+                    startHistIdx = 0;
+                    break;
+                }
+                if (!cand.softWrapped()) {
+                    boolean standalone = (idx == 0 || !histArr[idx - 1].softWrapped());
+                    List<StyledSpan> sp = cand.spans();
+                    if (standalone && sp.size() == 1) {
+                        String sText = sp.get(0).text();
+                        if (sText.length() > targetCols && isPurePrintableAscii(sText)) {
+                            guaranteedRows += (sText.length() + targetCols - 1) / targetCols;
+                        } else {
+                            guaranteedRows += 1;
+                        }
+                    } else {
+                        guaranteedRows += 1;
+                    }
+                }
+                if (guaranteedRows >= neededRows && (idx == 0 || !histArr[idx - 1].softWrapped())) {
+                    startHistIdx = idx;
+                    break;
+                }
+            }
+        }
+        int estCap = (targetCols < oldCols)
+                ? Math.min(maxLines + targetRows + 512, ((histTotal - startHistIdx) * Math.max(1, (oldCols + targetCols - 1) / targetCols)) + lastActiveRow + 16)
+                : (histTotal - startHistIdx) + lastActiveRow + 16;
+        ArrayList<ReflowItem> reflowed = new ArrayList<>(Math.max(16, estCap));
 
         ParagraphAccumulator para = new ParagraphAccumulator();
         MutableLine scratchDecode = new MutableLine();
@@ -847,17 +934,20 @@ public final class AnsiTerminalBuffer {
         int[] cursorOut = new int[]{-1, 0, 0};
         long fallbackLineId = Math.max(1L, this.nextLineId - 1L);
 
-        int histTotal = historyLines.size();
         int directHistoryCutoff = Math.max(0, histTotal - targetRows - 4);
-        int hIdx = 0;
-        for (StyledLine h : historyLines) {
+        for (int hIdx = startHistIdx; hIdx < histTotal; hIdx++) {
+            StyledLine h = histArr[hIdx];
             boolean emitDirect = (hIdx < directHistoryCutoff);
-            hIdx++;
             if (h.isCommandBubble()) {
                 if (!para.isEmpty()) {
                     para.flushTo(targetCols, autoWrapMode, reflowed, cursorOut, emitDirect, fallbackLineId);
                 }
                 reflowed.add(new ReflowItem(h, null, null));
+            } else if (emitDirect
+                    && !h.softWrapped()
+                    && para.isEmpty()
+                    && tryEmitDirectAsciiHistoryLine(h, targetCols, fallbackLineId, reflowed)) {
+                // Fast-path: pure printable ASCII single-span hard-newline row reflowed directly.
             } else {
                 decodeStyledLineIntoMutable(h, scratchDecode);
                 para.appendRow(scratchDecode, false, 0);
@@ -896,7 +986,8 @@ public final class AnsiTerminalBuffer {
 
         int historySplit = Math.max(lastBubbleIdx + 1, reflowed.size() - targetRows);
         historyLines.clear();
-        for (int i = 0; i < historySplit; i++) {
+        int firstKeptHistoryIdx = Math.max(0, historySplit - maxLines);
+        for (int i = firstKeptHistoryIdx; i < historySplit; i++) {
             ReflowItem item = reflowed.get(i);
             if (item.commandBubble != null) {
                 pushHistoryLine(item.commandBubble);
@@ -1117,6 +1208,7 @@ public final class AnsiTerminalBuffer {
         private int[] bgs = new int[256];
         private int[] flgs = new int[256];
         private String[] extras = null;
+        private final StringBuilder sliceSb = new StringBuilder(256);
         private int len = 0;
         private boolean hasRows = false;
         private boolean anyTouched = false;
@@ -1193,8 +1285,10 @@ public final class AnsiTerminalBuffer {
             if (subLen <= 0) {
                 return new StyledLine(id, Collections.emptyList(), softWrap, -1);
             }
-            List<StyledSpan> spans = new ArrayList<>(2);
-            StringBuilder runText = new StringBuilder(subLen);
+            ArrayList<StyledSpan> multiSpans = null;
+            StyledSpan firstSpan = null;
+            StringBuilder runText = sliceSb;
+            runText.setLength(0);
             int runFg = 0, runBg = 0, runFlags = 0;
             boolean hasRun = false;
             int end = pos + subLen;
@@ -1209,21 +1303,50 @@ public final class AnsiTerminalBuffer {
                     runFlags = flgs[i];
                     hasRun = true;
                 } else if (fgs[i] != runFg || bgs[i] != runBg || flgs[i] != runFlags) {
-                    spans.add(MutableLine.makeSpan(runText.toString(), runFg, runBg, runFlags));
+                    StyledSpan built = MutableLine.makeSpan(runText.toString(), runFg, runBg, runFlags);
+                    if (firstSpan == null && multiSpans == null) {
+                        firstSpan = built;
+                    } else {
+                        if (multiSpans == null) {
+                            multiSpans = new ArrayList<>(4);
+                            multiSpans.add(firstSpan);
+                            firstSpan = null;
+                        }
+                        multiSpans.add(built);
+                    }
                     runText.setLength(0);
                     runFg = fgs[i];
                     runBg = bgs[i];
                     runFlags = flgs[i];
                 }
-                runText.appendCodePoint(cp);
+                if (cp < 0x10000) {
+                    runText.append((char) cp);
+                } else {
+                    runText.appendCodePoint(cp);
+                }
                 if (extras != null && i < extras.length && extras[i] != null) {
                     runText.append(extras[i]);
                 }
             }
             if (hasRun && runText.length() > 0) {
-                spans.add(MutableLine.makeSpan(runText.toString(), runFg, runBg, runFlags));
+                StyledSpan built = MutableLine.makeSpan(runText.toString(), runFg, runBg, runFlags);
+                if (firstSpan == null && multiSpans == null) {
+                    return new StyledLine(id, Collections.singletonList(built), softWrap, -1);
+                }
+                if (multiSpans == null) {
+                    multiSpans = new ArrayList<>(2);
+                    multiSpans.add(firstSpan);
+                }
+                multiSpans.add(built);
             }
-            return new StyledLine(id, Collections.unmodifiableList(spans), softWrap, -1);
+            if (multiSpans != null) {
+                return new StyledLine(id, Collections.unmodifiableList(multiSpans), softWrap, -1);
+            }
+            return new StyledLine(
+                    id,
+                    firstSpan != null ? Collections.singletonList(firstSpan) : Collections.emptyList(),
+                    softWrap,
+                    -1);
         }
 
         void flushTo(
@@ -1359,6 +1482,49 @@ public final class AnsiTerminalBuffer {
         }
     }
 
+    private static boolean tryEmitDirectAsciiHistoryLine(
+            StyledLine h,
+            int targetCols,
+            long fallbackLineId,
+            ArrayList<ReflowItem> reflowed) {
+        List<StyledSpan> spans = h.spans();
+        if (spans.isEmpty()) {
+            reflowed.add(new ReflowItem(null, h, null));
+            return true;
+        }
+        if (spans.size() != 1) {
+            return false;
+        }
+        StyledSpan sole = spans.get(0);
+        String text = sole.text();
+        if (!isPurePrintableAscii(text)) {
+            return false;
+        }
+        int n = text.length();
+        if (n <= targetCols) {
+            reflowed.add(new ReflowItem(null, h, null));
+            return true;
+        }
+        long lid = h.lineId() > 0L ? h.lineId() : fallbackLineId;
+        for (int pos = 0; pos < n; pos += targetCols) {
+            int end = Math.min(n, pos + targetCols);
+            StyledSpan subSpan = new StyledSpan(
+                    text.substring(pos, end),
+                    sole.fgArgb(),
+                    sole.bgArgb(),
+                    sole.bold(),
+                    sole.italic(),
+                    sole.underline(),
+                    sole.strikethrough(),
+                    sole.dim());
+            reflowed.add(new ReflowItem(
+                    null,
+                    new StyledLine(lid, Collections.singletonList(subSpan), end < n, -1),
+                    null));
+        }
+        return true;
+    }
+
     private static boolean isPurePrintableAscii(String s) {
         int n = s.length();
         for (int i = 0; i < n; i++) {
@@ -1384,6 +1550,7 @@ public final class AnsiTerminalBuffer {
         boolean pendingZwj = false;
         boolean unpairedRegional = false;
         boolean emojiCapable = false;
+        boolean modifierBase = false;
 
         for (StyledSpan span : spans) {
             String text = span.text();
@@ -1409,6 +1576,7 @@ public final class AnsiTerminalBuffer {
                 baseCol = col - 1;
                 unpairedRegional = false;
                 emojiCapable = false;
+                modifierBase = false;
                 ml.invalidateCache();
                 continue;
             }
@@ -1434,6 +1602,7 @@ public final class AnsiTerminalBuffer {
                             ml.appendCombiningMark(baseCol, cp);
                             unpairedRegional = false;
                             emojiCapable = true;
+                            modifierBase = isEmojiModifierBase(cp);
                             if (!ml.isWideLeadAt(baseCol)) {
                                 ml.promoteSingleToWideInPlace(baseCol);
                                 col = baseCol + 2;
@@ -1445,12 +1614,15 @@ public final class AnsiTerminalBuffer {
                         ml.appendCombiningMark(baseCol, cp);
                         unpairedRegional = false;
                         pendingZwj = false;
+                        modifierBase = false;
                         continue;
                     }
-                    if (isSkinToneModifier(cp) && emojiCapable) {
+                    if (isSkinToneModifier(cp) && modifierBase) {
                         ml.appendCombiningMark(baseCol, cp);
                         unpairedRegional = false;
                         pendingZwj = false;
+                        modifierBase = false;
+                        emojiCapable = true;
                         if (!ml.isWideLeadAt(baseCol)) {
                             ml.promoteSingleToWideInPlace(baseCol);
                             col = baseCol + 2;
@@ -1480,6 +1652,7 @@ public final class AnsiTerminalBuffer {
                     pendingZwj = false;
                     unpairedRegional = isRegionalIndicator(cp);
                     emojiCapable = isEmojiCapableBase(cp);
+                    modifierBase = isEmojiModifierBase(cp);
                 } else {
                     ml.setCell(col, cp, fg, bg, flg);
                     baseCol = col;
@@ -1487,27 +1660,13 @@ public final class AnsiTerminalBuffer {
                     pendingZwj = false;
                     unpairedRegional = false;
                     emojiCapable = isEmojiCapableBase(cp);
+                    modifierBase = isEmojiModifierBase(cp);
                 }
             }
         }
     }
 
-    private void growScreenRowsIfNeeded(int requiredRows1Based) {
-        int cap = Math.min(MAX_DYNAMIC_SCREEN_ROWS, maxLines);
-        int target = Math.min(cap, requiredRows1Based);
-        if (target <= this.rows) {
-            return;
-        }
-        boolean fullRegion = (scrollTop == 0 && scrollBottom == this.rows - 1);
-        while (screen.size() < target) {
-            screen.add(new MutableLine());
-        }
-        this.rows = target;
-        if (fullRegion) {
-            scrollBottom = this.rows - 1;
-        }
-    }
-
+    // RETRO-CARBON-01: Screen rows are resized strictly via resize(cols, rows); CUP/VPA/DECSTBM never grow rows.
     public synchronized int cols() { return cols; }
     public synchronized int rows() { return rows; }
     public synchronized int cursorRow() { return cursorRow; }
@@ -1516,6 +1675,10 @@ public final class AnsiTerminalBuffer {
     public synchronized boolean applicationCursorKeys() { return applicationCursorKeys; }
     public synchronized boolean bracketedPasteMode() { return bracketedPasteMode; }
     public synchronized int kittyKeyboardFlags() { return inAltScreen ? altKittyFlags : primaryKittyFlags; }
+    public synchronized long printableCodePointsWritten() { return printableCodePointsWritten; }
+    public synchronized int mouseTrackingMode() { return mouseTrackingMode; }
+    public synchronized boolean sgrMouseEncoding() { return sgrMouseEncoding; }
+    public synchronized boolean focusReportingEnabled() { return focusReportingEnabled; }
     public synchronized boolean inAltScreen() { return inAltScreen; }
     public synchronized boolean isInAltScreen() { return inAltScreen; }
     public synchronized long committedPrimaryLinesCounter() { return committedPrimaryLinesCounter; }
@@ -1536,6 +1699,9 @@ public final class AnsiTerminalBuffer {
     private void resetInputModes() {
         this.applicationCursorKeys = false;
         this.bracketedPasteMode = false;
+        this.mouseTrackingMode = 0;
+        this.sgrMouseEncoding = false;
+        this.focusReportingEnabled = false;
         this.primaryKittyFlags = 0;
         this.altKittyFlags = 0;
         this.primaryKittyDepth = 0;
@@ -1545,9 +1711,23 @@ public final class AnsiTerminalBuffer {
     }
 
     public synchronized void clear() {
+        clearScreenAndHistoryInternal();
+        state = ParserState.GROUND;
+        csiBuf.setLength(0);
+        oscBuf.setLength(0);
+        oscSawEsc = false;
+        stringIgnoreLen = 0;
+        utf8Decoder.reset();
+        utf8InBuf.clear();
+        hasPendingHighSurrogate = false;
+    }
+
+    private void clearScreenAndHistoryInternal() {
         resetInputModes();
         historyLines.clear();
+        osc99Drafts.clear();
         committedPrimaryLinesCounter = 0L;
+        printableCodePointsWritten = 0L;
         geometryGeneration++;
         pendingColdGeneration = -1L;
         evictedSinceHotResize = 0L;
@@ -1589,6 +1769,79 @@ public final class AnsiTerminalBuffer {
         int remaining = length;
         int cursor = offset;
         while (remaining > 0) {
+            if (state == ParserState.GROUND && utf8InBuf.position() == 0 && !hasPendingHighSurrogate) {
+                int b0 = chunk[cursor] & 0xFF;
+                if (b0 == '\r') {
+                    clearClusterState();
+                    lastPrintedCodePoint = 0;
+                    pendingWrap = false;
+                    cursorCol = 0;
+                    cursor++;
+                    remaining--;
+                    continue;
+                }
+                if (b0 == '\n') {
+                    clearClusterState();
+                    lastPrintedCodePoint = 0;
+                    pendingWrap = false;
+                    screen.get(cursorRow).setSoftWrapped(false);
+                    if (lineFeedNewLineMode) {
+                        cursorCol = 0;
+                    }
+                    lineFeed();
+                    cursor++;
+                    remaining--;
+                    continue;
+                }
+                if (b0 >= 0x20 && b0 <= 0x7E) {
+                    if (pendingWrap) {
+                        pendingWrap = false;
+                        if (autoWrapMode) {
+                            screen.get(cursorRow).setSoftWrapped(true);
+                            cursorCol = 0;
+                            lineFeed();
+                        } else {
+                            cursorCol = cols - 1;
+                        }
+                    }
+                    cursorCol = clampRange(cursorCol, 0, cols - 1);
+                    int maxFit = Math.min(remaining, cols - cursorCol);
+                    int runLen = 1;
+                    while (runLen < maxFit) {
+                        int bn = chunk[cursor + runLen] & 0xFF;
+                        if (bn < 0x20 || bn > 0x7E) {
+                            break;
+                        }
+                        runLen++;
+                    }
+                    MutableLine cur = screen.get(cursorRow);
+                    touchLine(cur);
+                    cur.writeAsciiRun(cursorCol, chunk, cursor, runLen, effectiveFg(), effectiveBg(), curFlags);
+                    int lastWrittenCol = cursorCol + runLen - 1;
+                    lastPrintedCodePoint = chunk[cursor + runLen - 1] & 0xFF;
+                    printableCodePointsWritten += runLen;
+                    if (lastWrittenCol == cols - 1) {
+                        cursorCol = cols - 1;
+                        if (autoWrapMode) {
+                            pendingWrap = true;
+                        }
+                    } else {
+                        cursorCol = lastWrittenCol + 1;
+                    }
+                    clusterRow = cursorRow;
+                    clusterBaseCol = lastWrittenCol;
+                    clusterNextCursorCol = cursorCol;
+                    clusterPendingWrap = pendingWrap;
+                    clusterPendingZwj = false;
+                    clusterUnpairedRegional = false;
+                    clusterEmojiCapable = false;
+                    clusterModifierBase = false;
+                    cursor += runLen;
+                    remaining -= runLen;
+                    continue;
+                }
+            }
+
             int space = utf8InBuf.remaining();
             int toCopy = Math.min(remaining, space);
             utf8InBuf.put(chunk, cursor, toCopy);
@@ -1702,29 +1955,16 @@ public final class AnsiTerminalBuffer {
         if (total == 0) {
             return Collections.emptyList();
         }
-        List<StyledLine> out = new ArrayList<>(Math.min(total, maxLines));
         int skip = Math.max(0, total - maxLines);
-        int idx = 0;
-        if (!inAltScreen) {
-            for (StyledLine h : historyLines) {
-                if (idx++ >= skip) {
-                    out.add(h);
-                }
-            }
-        }
         int activeCurCol = clampRange(cursorCol, 0, Math.max(0, cols - 1));
-        for (int r = 0; r <= lastScreenRow; r++) {
-            if (idx++ >= skip) {
-                MutableLine ml = screen.get(r);
-                long id = ml.touched ? ml.lineId : -(r + 1L);
-                StyledLine line = ml.toStyledLine(id);
-                if (showCursor && r == clampedCurRow) {
-                    line = line.withCursorCol(activeCurCol);
-                }
-                out.add(line);
-            }
-        }
-        return Collections.unmodifiableList(out);
+        return historyLines.buildCompositeSnapshot(
+                inAltScreen,
+                skip,
+                screen,
+                lastScreenRow,
+                showCursor,
+                clampedCurRow,
+                activeCurCol);
     }
 
     private int findLastActiveScreenRow() {
@@ -1784,12 +2024,9 @@ public final class AnsiTerminalBuffer {
             }
         }
         if (!inAltScreen) {
-            Iterator<StyledLine> desc = historyLines.descendingIterator();
-            while (desc.hasNext()) {
-                String t = desc.next().plainText().trim();
-                if (!t.isEmpty()) {
-                    return t;
-                }
+            String fromHist = historyLines.findLastNonEmptyTrimmed();
+            if (!fromHist.isEmpty()) {
+                return fromHist;
             }
         }
         return "";
@@ -1869,6 +2106,7 @@ public final class AnsiTerminalBuffer {
         clusterPendingZwj = false;
         clusterUnpairedRegional = false;
         clusterEmojiCapable = false;
+        clusterModifierBase = false;
     }
 
     private boolean hasActivePrecedingCluster() {
@@ -1915,9 +2153,9 @@ public final class AnsiTerminalBuffer {
 
     private void processCodePoint(int cp) {
         switch (state) {
-            case NORMAL -> processNormal(cp);
+            case GROUND -> processNormal(cp);
             case ESC -> processEsc(cp);
-            case ESC_CHARSET -> state = ParserState.NORMAL;
+            case ESC_CHARSET -> state = ParserState.GROUND;
             case CSI -> processCsi(cp);
             case OSC -> processOsc(cp);
             case OSC_ESC -> processOscEsc(cp);
@@ -2044,6 +2282,7 @@ public final class AnsiTerminalBuffer {
             }
             case ']' -> {
                 oscBuf.setLength(0);
+                oscSawEsc = false;
                 state = ParserState.OSC;
             }
             case 'P', '_', '^', 'X', 'k' -> {
@@ -2054,15 +2293,15 @@ public final class AnsiTerminalBuffer {
             case '(', ')', '*', '+' -> state = ParserState.ESC_CHARSET;
             case '7' -> {
                 saveCursorState(currentDecscSlot());
-                state = ParserState.NORMAL;
+                state = ParserState.GROUND;
             }
             case '8' -> {
                 restoreCursorState(currentDecscSlot());
-                state = ParserState.NORMAL;
+                state = ParserState.GROUND;
             }
             case 'D' -> {
                 indexDownKeepCol();
-                state = ParserState.NORMAL;
+                state = ParserState.GROUND;
             }
             case 'E' -> {
                 clearClusterState();
@@ -2070,11 +2309,11 @@ public final class AnsiTerminalBuffer {
                 screen.get(cursorRow).setSoftWrapped(false);
                 cursorCol = 0;
                 lineFeed();
-                state = ParserState.NORMAL;
+                state = ParserState.GROUND;
             }
             case 'M' -> {
                 reverseIndexUp();
-                state = ParserState.NORMAL;
+                state = ParserState.GROUND;
             }
             case 'c' -> {
                 exitAltScreenIfActive(false);
@@ -2087,29 +2326,33 @@ public final class AnsiTerminalBuffer {
                 primaryDecscState.reset();
                 altDecscState.reset();
                 altEntryPrimaryState.reset();
-                clear();
-                state = ParserState.NORMAL;
+                clearScreenAndHistoryInternal();
+                csiBuf.setLength(0);
+                oscBuf.setLength(0);
+                oscSawEsc = false;
+                stringIgnoreLen = 0;
+                state = ParserState.GROUND;
             }
-            default -> state = ParserState.NORMAL;
+            default -> state = ParserState.GROUND;
         }
     }
 
     private void processStringIgnore(int cp) {
         if (cp == 0x07 || cp == 0x9C || cp == 0x18 || cp == 0x1A) {
             stringIgnoreLen = 0;
-            state = ParserState.NORMAL;
+            state = ParserState.GROUND;
         } else if (cp == 0x1B) {
             state = ParserState.STRING_IGNORE_ESC;
         } else if (++stringIgnoreLen >= MAX_STRING_IGNORE_CHARS) {
             stringIgnoreLen = 0;
-            state = ParserState.NORMAL;
+            state = ParserState.GROUND;
         }
     }
 
     private void processStringIgnoreEsc(int cp) {
         if (cp == '\\') {
             stringIgnoreLen = 0;
-            state = ParserState.NORMAL;
+            state = ParserState.GROUND;
         } else {
             stringIgnoreLen = 0;
             state = ParserState.ESC;
@@ -2146,10 +2389,16 @@ public final class AnsiTerminalBuffer {
         curInverse = slot.inverse;
     }
 
+    // RETRO-CARBON-02: Reset CSI/OSC parser to GROUND immediately on MAX_CSI_CHARS/MAX_OSC_CHARS or CAN/SUB
     private void processCsi(int cp) {
         if (cp == 0x1B) {
             csiBuf.setLength(0);
             state = ParserState.ESC;
+            return;
+        }
+        if (cp == 0x18 || cp == 0x1A) {
+            csiBuf.setLength(0);
+            state = ParserState.GROUND;
             return;
         }
         if (cp == '\r' || cp == '\n' || cp == 0x0B || cp == 0x0C || cp == '\b' || cp == '\t') {
@@ -2157,41 +2406,64 @@ public final class AnsiTerminalBuffer {
             return;
         }
         if (cp >= 0x20 && cp <= 0x3F) {
-            if (csiBuf.length() < MAX_CSI_CHARS) {
-                csiBuf.append((char) cp);
+            if (csiBuf.length() >= MAX_CSI_CHARS) {
+                csiBuf.setLength(0);
+                oscSawEsc = false;
+                state = ParserState.GROUND;
+                return;
+            }
+            csiBuf.append((char) cp);
+            if (csiBuf.length() >= MAX_CSI_CHARS) {
+                csiBuf.setLength(0);
+                oscSawEsc = false;
+                state = ParserState.GROUND;
             }
             return;
         }
         if (cp >= 0x40 && cp <= 0x7E) {
             dispatchCsi(csiBuf.toString(), (char) cp);
             csiBuf.setLength(0);
-            state = ParserState.NORMAL;
+            state = ParserState.GROUND;
             return;
         }
         if (cp < 0x20 || cp == 0x7F) {
             return;
         }
         csiBuf.setLength(0);
-        state = ParserState.NORMAL;
+        state = ParserState.GROUND;
     }
 
     private void processOsc(int cp) {
-        if (cp == 0x07) {
+        if (cp == 0x07 || cp == 0x9C) {
             handleOsc(oscBuf.toString());
             oscBuf.setLength(0);
-            state = ParserState.NORMAL;
+            oscSawEsc = false;
+            state = ParserState.GROUND;
+        } else if (cp == 0x18 || cp == 0x1A) {
+            oscBuf.setLength(0);
+            oscSawEsc = false;
+            state = ParserState.GROUND;
         } else if (cp == 0x1B) {
+            oscSawEsc = true;
             state = ParserState.OSC_ESC;
-        } else if (oscBuf.length() < MAX_OSC_CHARS) {
-            oscBuf.appendCodePoint(cp);
+        } else {
+            int cpChars = Character.charCount(cp);
+            if (oscBuf.length() + cpChars >= MAX_OSC_CHARS) {
+                oscBuf.setLength(0);
+                oscSawEsc = false;
+                state = ParserState.GROUND;
+            } else {
+                oscBuf.appendCodePoint(cp);
+            }
         }
     }
 
     private void processOscEsc(int cp) {
+        oscSawEsc = false;
         if (cp == '\\') {
             handleOsc(oscBuf.toString());
             oscBuf.setLength(0);
-            state = ParserState.NORMAL;
+            state = ParserState.GROUND;
         } else {
             oscBuf.setLength(0);
             state = ParserState.ESC;
@@ -2224,42 +2496,7 @@ public final class AnsiTerminalBuffer {
                 }
             }
         } else if ("99".equals(code)) {
-            int semi2 = rest.indexOf(';');
-            String meta = semi2 >= 0 ? rest.substring(0, semi2) : "";
-            String rawBody = semi2 >= 0 ? rest.substring(semi2 + 1) : rest;
-            boolean base64Encoded = false;
-            boolean isTitlePart = false;
-            if (!meta.isEmpty()) {
-                for (String kv : meta.split(":")) {
-                    if ("e=1".equals(kv.trim())) {
-                        base64Encoded = true;
-                    } else if ("p=title".equals(kv.trim())) {
-                        isTitlePart = true;
-                    }
-                }
-            }
-            String decoded = rawBody;
-            if (base64Encoded && !rawBody.isEmpty()) {
-                try {
-                    decoded = new String(java.util.Base64.getDecoder().decode(rawBody.trim()), StandardCharsets.UTF_8);
-                } catch (IllegalArgumentException ignored) {
-                    decoded = rawBody;
-                }
-            }
-            decoded = decoded.trim();
-            if (!decoded.isEmpty()) {
-                if (isTitlePart) {
-                    enqueueOscNotification(new OscNotification(99, decoded, "", ++oscSequenceCounter), false);
-                } else {
-                    boolean hadPendingTitle = (this.latestOscNotification != null
-                            && this.latestOscNotification.oscCode() == 99
-                            && this.latestOscNotification.body().isEmpty());
-                    String prevTitle = hadPendingTitle ? this.latestOscNotification.title() : "";
-                    enqueueOscNotification(
-                            new OscNotification(99, prevTitle, decoded, ++oscSequenceCounter),
-                            hadPendingTitle);
-                }
-            }
+            handleKittyOsc99(rest);
         } else if ("777".equals(code)) {
             if (rest.length() >= 7 && rest.regionMatches(true, 0, "notify;", 0, 7)) {
                 String afterNotify = rest.substring(7);
@@ -2290,6 +2527,156 @@ public final class AnsiTerminalBuffer {
                     this.latestOscShellMark = new OscShellMark(mark, exitCode, ++oscSequenceCounter);
                 }
             }
+        }
+    }
+
+    private void handleKittyOsc99(String rest) {
+        int semi2 = rest.indexOf(';');
+        String meta = semi2 >= 0 ? rest.substring(0, semi2) : "";
+        String rawPayload = semi2 >= 0 ? rest.substring(semi2 + 1) : rest;
+        boolean base64Encoded = false;
+        boolean hasExplicitDone = false;
+        boolean isDone = true;
+        String id = "";
+        String payloadType = "body";
+        if (!meta.isEmpty()) {
+            for (String rawKv : meta.split(":")) {
+                String kv = rawKv.trim();
+                if ("e=1".equals(kv)) {
+                    base64Encoded = true;
+                } else if (kv.startsWith("i=")) {
+                    id = kv.substring(2).trim();
+                } else if (kv.startsWith("p=")) {
+                    payloadType = kv.substring(2).trim();
+                } else if (kv.startsWith("d=")) {
+                    hasExplicitDone = true;
+                    isDone = !"0".equals(kv.substring(2).trim());
+                }
+            }
+        }
+        boolean isTitlePart = "title".equals(payloadType);
+        boolean isBodyPart = payloadType.isEmpty() || "body".equals(payloadType);
+        if (!isTitlePart && !isBodyPart) {
+            if (isDone && !id.isEmpty()) {
+                Osc99Draft finishedDraft = osc99Drafts.remove(id);
+                if (finishedDraft != null) {
+                    flushOsc99Draft(finishedDraft);
+                }
+            }
+            return;
+        }
+
+        if (!isDone || osc99Drafts.containsKey(id)) {
+            Osc99Draft draft = osc99Drafts.computeIfAbsent(id, k -> new Osc99Draft());
+            StringBuilder targetText = isTitlePart ? draft.title : draft.body;
+            StringBuilder pendingB64 = isTitlePart ? draft.pendingTitleBase64 : draft.pendingBodyBase64;
+            appendOsc99ChunkToDraft(targetText, pendingB64, rawPayload, base64Encoded, isDone);
+            if (isDone) {
+                osc99Drafts.remove(id);
+                flushOsc99Draft(draft);
+            }
+            return;
+        }
+
+        String decoded = decodeOsc99SingleChunk(rawPayload, base64Encoded).trim();
+        if (decoded.isEmpty()) {
+            return;
+        }
+        if (isTitlePart && !hasExplicitDone) {
+            enqueueOscNotification(new OscNotification(99, decoded, "", ++oscSequenceCounter), false);
+        } else if (isTitlePart) {
+            enqueueOscNotification(new OscNotification(99, decoded, "", ++oscSequenceCounter), false);
+        } else {
+            boolean hadPendingTitle = (this.latestOscNotification != null
+                    && this.latestOscNotification.oscCode() == 99
+                    && this.latestOscNotification.body().isEmpty());
+            String prevTitle = hadPendingTitle ? this.latestOscNotification.title() : "";
+            enqueueOscNotification(
+                    new OscNotification(99, prevTitle, decoded, ++oscSequenceCounter),
+                    hadPendingTitle);
+        }
+    }
+
+    private static String decodeOsc99SingleChunk(String rawPayload, boolean base64Encoded) {
+        if (!base64Encoded || rawPayload.isEmpty()) {
+            return rawPayload;
+        }
+        try {
+            return new String(Base64.getDecoder().decode(rawPayload.trim()), StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException ignored) {
+            return rawPayload;
+        }
+    }
+
+    private static void appendOsc99ChunkToDraft(
+            StringBuilder targetText,
+            StringBuilder pendingB64,
+            String rawPayload,
+            boolean base64Encoded,
+            boolean finalChunk
+    ) {
+        if (!base64Encoded) {
+            int room = Math.max(0, MAX_OSC_CHARS - targetText.length());
+            if (room > 0 && !rawPayload.isEmpty()) {
+                targetText.append(rawPayload, 0, Math.min(rawPayload.length(), room));
+            }
+            return;
+        }
+        String trimmed = rawPayload.trim();
+        if (pendingB64.length() == 0 && !trimmed.isEmpty()) {
+            try {
+                String decoded = new String(Base64.getDecoder().decode(trimmed), StandardCharsets.UTF_8);
+                int room = Math.max(0, MAX_OSC_CHARS - targetText.length());
+                if (room > 0) {
+                    targetText.append(decoded, 0, Math.min(decoded.length(), room));
+                }
+                return;
+            } catch (IllegalArgumentException ignored) {
+                // Fall through to stream-split Base64 assembly across d=0 chunks
+            }
+        }
+        if (!trimmed.isEmpty() && pendingB64.length() < MAX_OSC_CHARS * 2) {
+            pendingB64.append(trimmed);
+        }
+        int fullQuadsLen = (pendingB64.length() / 4) * 4;
+        if (finalChunk && pendingB64.length() > 0) {
+            try {
+                String decoded = new String(Base64.getDecoder().decode(pendingB64.toString()), StandardCharsets.UTF_8);
+                pendingB64.setLength(0);
+                int room = Math.max(0, MAX_OSC_CHARS - targetText.length());
+                if (room > 0) {
+                    targetText.append(decoded, 0, Math.min(decoded.length(), room));
+                }
+                return;
+            } catch (IllegalArgumentException ignored) {
+                pendingB64.setLength(0);
+            }
+        } else if (fullQuadsLen > 0 && pendingB64.indexOf("=") < 0) {
+            String quadSlice = pendingB64.substring(0, fullQuadsLen);
+            try {
+                String decoded = new String(Base64.getDecoder().decode(quadSlice), StandardCharsets.UTF_8);
+                pendingB64.delete(0, fullQuadsLen);
+                int room = Math.max(0, MAX_OSC_CHARS - targetText.length());
+                if (room > 0) {
+                    targetText.append(decoded, 0, Math.min(decoded.length(), room));
+                }
+            } catch (IllegalArgumentException ignored) {
+                // Wait for final chunk
+            }
+        }
+    }
+
+    private void flushOsc99Draft(Osc99Draft draft) {
+        if (draft.pendingTitleBase64.length() > 0) {
+            appendOsc99ChunkToDraft(draft.title, draft.pendingTitleBase64, "", true, true);
+        }
+        if (draft.pendingBodyBase64.length() > 0) {
+            appendOsc99ChunkToDraft(draft.body, draft.pendingBodyBase64, "", true, true);
+        }
+        String finalTitle = draft.title.toString().trim();
+        String finalBody = draft.body.toString().trim();
+        if (!finalTitle.isEmpty() || !finalBody.isEmpty()) {
+            enqueueOscNotification(new OscNotification(99, finalTitle, finalBody, ++oscSequenceCounter), false);
         }
     }
 
@@ -2407,8 +2794,11 @@ public final class AnsiTerminalBuffer {
                 clearClusterState();
                 pendingWrap = false;
                 int row1Based = Math.max(1, parseSingleParam(params, 1));
-                growScreenRowsIfNeeded(row1Based);
-                cursorRow = clampRange(row1Based - 1, 0, rows - 1);
+                if (originMode) {
+                    cursorRow = clampRange(scrollTop + (row1Based - 1), scrollTop, scrollBottom);
+                } else {
+                    cursorRow = clampRange(row1Based - 1, 0, rows - 1);
+                }
             }
             case 'I' -> { // CHT: Cursor Forward Tabulation
                 clearClusterState();
@@ -2518,7 +2908,6 @@ public final class AnsiTerminalBuffer {
             int target = scrollTop + (row1 - 1);
             cursorRow = clampRange(target, scrollTop, scrollBottom);
         } else {
-            growScreenRowsIfNeeded(row1);
             cursorRow = clampRange(row1 - 1, 0, rows - 1);
         }
         cursorCol = clampRange(col1 - 1, 0, cols - 1);
@@ -2541,7 +2930,6 @@ public final class AnsiTerminalBuffer {
                 String bStr = params.substring(semi + 1);
                 bot1 = bStr.isEmpty() ? rows : Math.max(1, parseNonNegativeInt(bStr, rows));
             }
-            growScreenRowsIfNeeded(bot1);
             int newTop = clampRange(top1 - 1, 0, rows - 1);
             int newBot = clampRange(bot1 - 1, 0, rows - 1);
             if (newBot > newTop) {
@@ -2613,6 +3001,15 @@ public final class AnsiTerminalBuffer {
                         exitAltScreenIfActive(mode == 1049);
                     }
                 }
+                case 1000, 1002, 1003 -> {
+                    if (enable) {
+                        mouseTrackingMode = mode;
+                    } else if (mouseTrackingMode == mode) {
+                        mouseTrackingMode = 0;
+                    }
+                }
+                case 1004 -> focusReportingEnabled = enable;
+                case 1006 -> sgrMouseEncoding = enable;
                 case 2004 -> bracketedPasteMode = enable;
                 case 2026 -> {
                     if (enable) {
@@ -2639,6 +3036,9 @@ public final class AnsiTerminalBuffer {
         pendingWrap = false;
         applicationCursorKeys = false;
         bracketedPasteMode = false;
+        mouseTrackingMode = 0;
+        sgrMouseEncoding = false;
+        focusReportingEnabled = false;
         if (inAltScreen) {
             altKittyFlags = 0;
             altKittyDepth = 0;
@@ -3068,6 +3468,7 @@ public final class AnsiTerminalBuffer {
                     activeLine.appendCombiningMark(baseCol, codePoint);
                     clusterUnpairedRegional = false;
                     clusterEmojiCapable = true;
+                    clusterModifierBase = isEmojiModifierBase(codePoint);
                     if (!activeLine.isWideLeadAt(baseCol)) {
                         widenActiveClusterToTwoCells();
                     }
@@ -3078,12 +3479,15 @@ public final class AnsiTerminalBuffer {
                 activeLine.appendCombiningMark(baseCol, codePoint);
                 clusterUnpairedRegional = false;
                 clusterPendingZwj = false;
+                clusterModifierBase = false;
                 return;
             }
-            if (isSkinToneModifier(codePoint) && clusterEmojiCapable) {
+            if (isSkinToneModifier(codePoint) && clusterModifierBase) {
                 activeLine.appendCombiningMark(baseCol, codePoint);
                 clusterUnpairedRegional = false;
                 clusterPendingZwj = false;
+                clusterModifierBase = false;
+                clusterEmojiCapable = true;
                 if (!activeLine.isWideLeadAt(baseCol)) {
                     widenActiveClusterToTwoCells();
                 }
@@ -3114,6 +3518,7 @@ public final class AnsiTerminalBuffer {
         }
 
         lastPrintedCodePoint = codePoint;
+        printableCodePointsWritten++;
 
         if (width == 2 && cols >= 2) {
             if (pendingWrap) {
@@ -3157,6 +3562,7 @@ public final class AnsiTerminalBuffer {
             clusterPendingZwj = false;
             clusterUnpairedRegional = isRegionalIndicator(codePoint);
             clusterEmojiCapable = isEmojiCapableBase(codePoint);
+            clusterModifierBase = isEmojiModifierBase(codePoint);
             return;
         }
 
@@ -3190,6 +3596,7 @@ public final class AnsiTerminalBuffer {
         clusterPendingZwj = false;
         clusterUnpairedRegional = false;
         clusterEmojiCapable = isEmojiCapableBase(codePoint);
+        clusterModifierBase = isEmojiModifierBase(codePoint);
     }
 
     private static boolean isRegionalIndicator(int cp) {
@@ -3204,6 +3611,46 @@ public final class AnsiTerminalBuffer {
         return (cp >= 0x2600 && cp <= 0x27BF)
                 || cp == 0x2B50
                 || (cp >= 0x1F1E6 && cp <= 0x1FAFF);
+    }
+
+    private static boolean isEmojiModifierBase(int cp) {
+        return cp == 0x261D
+                || cp == 0x26F9
+                || (cp >= 0x270A && cp <= 0x270D)
+                || cp == 0x1F385
+                || (cp >= 0x1F3C2 && cp <= 0x1F3C4)
+                || cp == 0x1F3C7
+                || (cp >= 0x1F3CA && cp <= 0x1F3CC)
+                || (cp >= 0x1F442 && cp <= 0x1F443)
+                || (cp >= 0x1F446 && cp <= 0x1F450)
+                || (cp >= 0x1F466 && cp <= 0x1F478)
+                || cp == 0x1F47C
+                || (cp >= 0x1F481 && cp <= 0x1F483)
+                || (cp >= 0x1F485 && cp <= 0x1F487)
+                || cp == 0x1F4AA
+                || (cp >= 0x1F574 && cp <= 0x1F575)
+                || cp == 0x1F57A
+                || cp == 0x1F590
+                || (cp >= 0x1F595 && cp <= 0x1F596)
+                || (cp >= 0x1F645 && cp <= 0x1F647)
+                || (cp >= 0x1F64B && cp <= 0x1F64F)
+                || cp == 0x1F6A3
+                || (cp >= 0x1F6B4 && cp <= 0x1F6B6)
+                || cp == 0x1F6C0
+                || cp == 0x1F6CC
+                || cp == 0x1F90C
+                || cp == 0x1F90F
+                || (cp >= 0x1F918 && cp <= 0x1F91F)
+                || cp == 0x1F926
+                || (cp >= 0x1F930 && cp <= 0x1F939)
+                || (cp >= 0x1F93C && cp <= 0x1F93E)
+                || cp == 0x1F977
+                || (cp >= 0x1F9B5 && cp <= 0x1F9B6)
+                || (cp >= 0x1F9B8 && cp <= 0x1F9B9)
+                || cp == 0x1F9BB
+                || (cp >= 0x1F9CD && cp <= 0x1F9CF)
+                || (cp >= 0x1F9D1 && cp <= 0x1F9DD)
+                || (cp >= 0x1FAF0 && cp <= 0x1FAF8);
     }
 
     private static boolean isZwjJoinableEmoji(int cp) {
@@ -3271,11 +3718,13 @@ public final class AnsiTerminalBuffer {
             int w = Math.max(1, wcwidth(cp));
             boolean unpairedRegional = isRegionalIndicator(cp);
             boolean emojiCapable = isZwjJoinableEmoji(cp);
+            boolean modifierBase = isEmojiModifierBase(cp);
             while (i < len) {
                 int nextCp = Character.codePointAt(s, i);
                 if (unpairedRegional && isRegionalIndicator(nextCp)) {
                     i += Character.charCount(nextCp);
                     unpairedRegional = false;
+                    modifierBase = false;
                     w = 2;
                     continue;
                 }
@@ -3285,18 +3734,30 @@ public final class AnsiTerminalBuffer {
                         int joined = Character.codePointAt(s, i);
                         if (isZwjJoinableEmoji(joined)) {
                             i += Character.charCount(joined);
+                            modifierBase = isEmojiModifierBase(joined);
                             w = 2;
+                            continue;
                         }
                     }
-                    continue;
+                    break;
                 }
-                if (nextCp == 0xFE0F || isSkinToneModifier(nextCp)) {
+                if (nextCp == 0xFE0F) {
                     i += Character.charCount(nextCp);
-                    if (emojiCapable || isVs16EmojiWidenable(cp) || nextCp != 0xFE0F) {
+                    if (emojiCapable || isVs16EmojiWidenable(cp)) {
                         emojiCapable = true;
                         w = 2;
                     }
                     continue;
+                }
+                if (isSkinToneModifier(nextCp)) {
+                    if (modifierBase) {
+                        i += Character.charCount(nextCp);
+                        modifierBase = false;
+                        emojiCapable = true;
+                        w = 2;
+                        continue;
+                    }
+                    break;
                 }
                 if (wcwidth(nextCp) == 0) {
                     i += Character.charCount(nextCp);
@@ -3604,6 +4065,34 @@ public final class AnsiTerminalBuffer {
             }
         }
 
+        private void writeAsciiRun(int startCol, byte[] src, int srcOff, int count, int fg, int bg, int cellFlags) {
+            if (startCol < 0 || count <= 0 || startCol + count > 16_384) {
+                return;
+            }
+            int endCol = startCol + count;
+            ensureCapacity(endCol);
+            padUntouchedUpTo(startCol);
+            healSplitWideAt(startCol);
+            healSplitWideAt(endCol - 1);
+            for (int k = 0; k < count; k++) {
+                int c = startCol + k;
+                codePoints[c] = src[srcOff + k] & 0xFF;
+                fgArgb[c] = fg;
+                bgArgb[c] = bg;
+                flags[c] = cellFlags;
+            }
+            if (combiningExtras != null) {
+                int clearEnd = Math.min(endCol, combiningExtras.length);
+                if (startCol < clearEnd) {
+                    Arrays.fill(combiningExtras, startCol, clearEnd, null);
+                }
+            }
+            if (endCol > length) {
+                length = endCol;
+            }
+            invalidateCache();
+        }
+
         private void setCell(int col, int cp, int fg, int bg, int cellFlags) {
             if (col < 0 || col > 16_384) {
                 return;
@@ -3787,6 +4276,9 @@ public final class AnsiTerminalBuffer {
             int newLength = Math.min(maxCols, baseLen + ins);
             ensureCapacity(newLength);
             padUntouchedUpTo(cursor);
+            int srcAtRightMargin = (maxCols - 1) - ins;
+            boolean truncatedWideClusterAtMargin =
+                    (srcAtRightMargin >= cursor && isWideLeadAt(srcAtRightMargin));
             int copyTail = Math.max(0, Math.min(length - cursor, maxCols - (cursor + ins)));
             if (copyTail > 0) {
                 System.arraycopy(codePoints, cursor, codePoints, cursor + ins, copyTail);
@@ -3805,7 +4297,7 @@ public final class AnsiTerminalBuffer {
                 clearExtra(cursor + i);
             }
             if (newLength == maxCols && codePoints[maxCols - 1] != WIDE_CONT_CELL
-                    && wcwidth(codePoints[maxCols - 1]) == 2) {
+                    && (truncatedWideClusterAtMargin || wcwidth(codePoints[maxCols - 1]) == 2)) {
                 codePoints[maxCols - 1] = ' ';
                 clearExtra(maxCols - 1);
             }
@@ -3916,6 +4408,304 @@ public final class AnsiTerminalBuffer {
             if (combiningExtras != null) {
                 combiningExtras = Arrays.copyOf(combiningExtras, newCap);
             }
+        }
+    }
+
+    /**
+     * Segmented 256-line immutable block ring backing {@code historyLines} so 60 Hz
+     * {@link #snapshotLines(boolean)} copies ~80 frozen block references instead of 20,000 line references.
+     */
+    private static final class HistoryBlockRing implements Iterable<StyledLine> {
+        private static final int BLOCK_SHIFT = 8;
+        private static final int BLOCK_SIZE = 1 << BLOCK_SHIFT; // 256
+        private static final int BLOCK_MASK = BLOCK_SIZE - 1;   // 0xFF
+        private static final StyledLine[][] EMPTY_BLOCKS = new StyledLine[0][];
+
+        private final ArrayDeque<StyledLine[]> fullBlocks = new ArrayDeque<>(64);
+        private StyledLine[] tailBlock = new StyledLine[BLOCK_SIZE];
+        private int fullHeadOffset = 0;
+        private int tailStart = 0;
+        private int tailEnd = 0;
+        private int size = 0;
+
+        int size() {
+            return size;
+        }
+
+        void clear() {
+            fullBlocks.clear();
+            tailBlock = new StyledLine[BLOCK_SIZE];
+            fullHeadOffset = 0;
+            tailStart = 0;
+            tailEnd = 0;
+            size = 0;
+        }
+
+        void addLast(StyledLine line) {
+            if (tailEnd == BLOCK_SIZE) {
+                if (tailStart == BLOCK_SIZE) {
+                    tailStart = 0;
+                    tailEnd = 0;
+                } else {
+                    if (fullBlocks.isEmpty()) {
+                        fullHeadOffset = tailStart;
+                    }
+                    fullBlocks.addLast(tailBlock);
+                    tailBlock = new StyledLine[BLOCK_SIZE];
+                    tailStart = 0;
+                    tailEnd = 0;
+                }
+            }
+            tailBlock[tailEnd++] = line;
+            size++;
+        }
+
+        StyledLine pollFirst() {
+            if (size == 0) {
+                return null;
+            }
+            size--;
+            if (!fullBlocks.isEmpty()) {
+                StyledLine[] headBlock = fullBlocks.peekFirst();
+                StyledLine removed = headBlock[fullHeadOffset++];
+                if (fullHeadOffset == BLOCK_SIZE) {
+                    fullBlocks.pollFirst();
+                    fullHeadOffset = 0;
+                }
+                return removed;
+            }
+            StyledLine removed = tailBlock[tailStart++];
+            if (tailStart == tailEnd) {
+                tailStart = 0;
+                tailEnd = 0;
+            }
+            return removed;
+        }
+
+        StyledLine[] toArray() {
+            if (size == 0) {
+                return new StyledLine[0];
+            }
+            StyledLine[] out = new StyledLine[size];
+            int pos = 0;
+            if (!fullBlocks.isEmpty()) {
+                boolean first = true;
+                for (StyledLine[] blk : fullBlocks) {
+                    int off = first ? fullHeadOffset : 0;
+                    first = false;
+                    int count = BLOCK_SIZE - off;
+                    System.arraycopy(blk, off, out, pos, count);
+                    pos += count;
+                }
+                if (tailEnd > 0) {
+                    System.arraycopy(tailBlock, 0, out, pos, tailEnd);
+                }
+            } else {
+                System.arraycopy(tailBlock, tailStart, out, 0, tailEnd - tailStart);
+            }
+            return out;
+        }
+
+        String findLastNonEmptyTrimmed() {
+            for (int i = tailEnd - 1; i >= tailStart; i--) {
+                String t = tailBlock[i].plainText().trim();
+                if (!t.isEmpty()) {
+                    return t;
+                }
+            }
+            if (!fullBlocks.isEmpty()) {
+                Iterator<StyledLine[]> desc = fullBlocks.descendingIterator();
+                while (desc.hasNext()) {
+                    StyledLine[] blk = desc.next();
+                    int minIdx = (blk == fullBlocks.peekFirst()) ? fullHeadOffset : 0;
+                    for (int i = BLOCK_SIZE - 1; i >= minIdx; i--) {
+                        String t = blk[i].plainText().trim();
+                        if (!t.isEmpty()) {
+                            return t;
+                        }
+                    }
+                }
+            }
+            return "";
+        }
+
+        List<StyledLine> buildCompositeSnapshot(
+                boolean inAltScreen,
+                int skipTotal,
+                ArrayList<MutableLine> screen,
+                int lastScreenRow,
+                boolean showCursor,
+                int clampedCurRow,
+                int activeCurCol
+        ) {
+            int histCount = inAltScreen ? 0 : size;
+            int screenCount = lastScreenRow + 1;
+            int keptTotal = (histCount + screenCount) - skipTotal;
+            if (keptTotal <= 0) {
+                return Collections.emptyList();
+            }
+
+            StyledLine[][] snapFrozenBlocks = EMPTY_BLOCKS;
+            int snapHeadOffset = 0;
+            int snapFrozenCount = 0;
+            StyledLine[] tailAndScreen;
+
+            if (inAltScreen || skipTotal >= histCount) {
+                int screenSkip = skipTotal - histCount;
+                int keptScreen = Math.max(0, screenCount - screenSkip);
+                tailAndScreen = new StyledLine[keptScreen];
+                int tPos = 0;
+                for (int r = screenSkip; r <= lastScreenRow; r++) {
+                    MutableLine ml = screen.get(r);
+                    long id = ml.touched ? ml.lineId : -(r + 1L);
+                    StyledLine sl = ml.toStyledLine(id);
+                    if (showCursor && r == clampedCurRow) {
+                        sl = sl.withCursorCol(activeCurCol);
+                    }
+                    tailAndScreen[tPos++] = sl;
+                }
+            } else if (fullBlocks.isEmpty()) {
+                int histKeep = histCount - skipTotal;
+                tailAndScreen = new StyledLine[histKeep + screenCount];
+                System.arraycopy(tailBlock, tailStart + skipTotal, tailAndScreen, 0, histKeep);
+                int tPos = histKeep;
+                for (int r = 0; r <= lastScreenRow; r++) {
+                    MutableLine ml = screen.get(r);
+                    long id = ml.touched ? ml.lineId : -(r + 1L);
+                    StyledLine sl = ml.toStyledLine(id);
+                    if (showCursor && r == clampedCurRow) {
+                        sl = sl.withCursorCol(activeCurCol);
+                    }
+                    tailAndScreen[tPos++] = sl;
+                }
+            } else {
+                int totalFrozen = (fullBlocks.size() << BLOCK_SHIFT) - fullHeadOffset;
+                if (skipTotal >= totalFrozen) {
+                    int tailSkip = skipTotal - totalFrozen;
+                    int tailKeep = tailEnd - tailSkip;
+                    tailAndScreen = new StyledLine[tailKeep + screenCount];
+                    if (tailKeep > 0) {
+                        System.arraycopy(tailBlock, tailSkip, tailAndScreen, 0, tailKeep);
+                    }
+                    int tPos = tailKeep;
+                    for (int r = 0; r <= lastScreenRow; r++) {
+                        MutableLine ml = screen.get(r);
+                        long id = ml.touched ? ml.lineId : -(r + 1L);
+                        StyledLine sl = ml.toStyledLine(id);
+                        if (showCursor && r == clampedCurRow) {
+                            sl = sl.withCursorCol(activeCurCol);
+                        }
+                        tailAndScreen[tPos++] = sl;
+                    }
+                } else {
+                    int effOffset = fullHeadOffset + skipTotal;
+                    int dropBlocks = effOffset >>> BLOCK_SHIFT;
+                    snapHeadOffset = effOffset & BLOCK_MASK;
+                    snapFrozenCount = totalFrozen - skipTotal;
+                    int keptBlocksCount = fullBlocks.size() - dropBlocks;
+                    snapFrozenBlocks = new StyledLine[keptBlocksCount][];
+                    int bIdx = 0;
+                    int seen = 0;
+                    for (StyledLine[] blk : fullBlocks) {
+                        if (seen++ >= dropBlocks) {
+                            snapFrozenBlocks[bIdx++] = blk;
+                        }
+                    }
+                    tailAndScreen = new StyledLine[tailEnd + screenCount];
+                    if (tailEnd > 0) {
+                        System.arraycopy(tailBlock, 0, tailAndScreen, 0, tailEnd);
+                    }
+                    int tPos = tailEnd;
+                    for (int r = 0; r <= lastScreenRow; r++) {
+                        MutableLine ml = screen.get(r);
+                        long id = ml.touched ? ml.lineId : -(r + 1L);
+                        StyledLine sl = ml.toStyledLine(id);
+                        if (showCursor && r == clampedCurRow) {
+                            sl = sl.withCursorCol(activeCurCol);
+                        }
+                        tailAndScreen[tPos++] = sl;
+                    }
+                }
+            }
+
+            return new BlockSnapshotList(
+                    snapFrozenBlocks,
+                    snapHeadOffset,
+                    snapFrozenCount,
+                    tailAndScreen,
+                    snapFrozenCount + tailAndScreen.length);
+        }
+
+        @Override
+        public Iterator<StyledLine> iterator() {
+            final StyledLine[][] blocks = fullBlocks.isEmpty() ? EMPTY_BLOCKS : fullBlocks.toArray(new StyledLine[0][]);
+            final int initHeadOff = fullHeadOffset;
+            final StyledLine[] capturedTail = tailBlock;
+            final int tStart = fullBlocks.isEmpty() ? tailStart : 0;
+            final int tEnd = tailEnd;
+            return new Iterator<>() {
+                private int blkIdx = 0;
+                private int slotIdx = initHeadOff;
+                private int tailIdx = tStart;
+
+                @Override
+                public boolean hasNext() {
+                    return blkIdx < blocks.length || tailIdx < tEnd;
+                }
+
+                @Override
+                public StyledLine next() {
+                    if (blkIdx < blocks.length) {
+                        StyledLine item = blocks[blkIdx][slotIdx++];
+                        if (slotIdx == BLOCK_SIZE) {
+                            blkIdx++;
+                            slotIdx = 0;
+                        }
+                        return item;
+                    }
+                    if (tailIdx < tEnd) {
+                        return capturedTail[tailIdx++];
+                    }
+                    throw new NoSuchElementException();
+                }
+            };
+        }
+    }
+
+    static final class BlockSnapshotList extends AbstractList<StyledLine> implements RandomAccess {
+        private final StyledLine[][] frozenBlocks;
+        private final int headOffset;
+        private final int frozenHistoryCount;
+        private final StyledLine[] tailLines;
+        private final int totalSize;
+
+        BlockSnapshotList(
+                StyledLine[][] frozenBlocks,
+                int headOffset,
+                int frozenHistoryCount,
+                StyledLine[] tailLines,
+                int totalSize
+        ) {
+            this.frozenBlocks = frozenBlocks;
+            this.headOffset = headOffset;
+            this.frozenHistoryCount = frozenHistoryCount;
+            this.tailLines = tailLines;
+            this.totalSize = totalSize;
+        }
+
+        @Override
+        public StyledLine get(int index) {
+            Objects.checkIndex(index, totalSize);
+            if (index < frozenHistoryCount) {
+                int phys = headOffset + index;
+                return frozenBlocks[phys >>> 8][phys & 0xFF];
+            }
+            return tailLines[index - frozenHistoryCount];
+        }
+
+        @Override
+        public int size() {
+            return totalSize;
         }
     }
 }

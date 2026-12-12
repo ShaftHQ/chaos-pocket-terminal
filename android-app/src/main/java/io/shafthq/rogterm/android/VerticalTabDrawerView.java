@@ -1,15 +1,21 @@
 package io.shafthq.rogterm.android;
 
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.Context;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.text.Editable;
+import android.text.InputType;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.inputmethod.EditorInfo;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -25,18 +31,21 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 /**
  * Spacious 296dp Vertical Session Tabs Drawer & Pinned Side-by-Side Rail.
  * Uses keyed in-place {@link SessionCardHolder} view diffing (zero {@code removeAllViews()} churn)
- * so active touch gestures ({@code ACTION_DOWN -> ACTION_UP}) are never cancelled by 60fps
- * background output, with minimalist 2-to-3 line session cards and overflow menus.
+ * with revision-cached CWD/preview strings so active touch gestures ({@code ACTION_DOWN -> ACTION_UP})
+ * and 250ms background polls stay allocation-minimal, plus an auto-collapsing quick filter
+ * ({@code >= 4} sessions) and instant {@code Needs Input} jump chip.
  */
 public final class VerticalTabDrawerView extends FrameLayout {
 
     public static final int RAIL_WIDTH_DP = 296;
     private static final int MIN_SCRIM_WIDTH_DP = 56;
+    private static final int QUICK_FILTER_MIN_SESSIONS = 4;
 
     private static final Pattern REDUNDANT_UUID_SUFFIX =
             Pattern.compile("(?<=\\S)-[0-9a-fA-F]{8}(?=\\b|\\s|·|$)");
@@ -76,6 +85,8 @@ public final class VerticalTabDrawerView extends FrameLayout {
         default void onRenameSessionRequested(TerminalSessionModel session) {}
 
         default void onDrawerOpened() {}
+
+        default void onDrawerOpenStateChanged(boolean overlayOpen) {}
     }
 
     private static final class SessionCardHolder {
@@ -94,7 +105,11 @@ public final class VerticalTabDrawerView extends FrameLayout {
         TerminalSessionModel boundSession;
         String lastTitle;
         String lastStateLabel;
+        String lastRawCwd;
         String lastCwd;
+        long lastBufferRevision = -1L;
+        boolean lastPreviewRunning = false;
+        int lastPreviewExitCode = Integer.MIN_VALUE;
         String lastPreview;
         boolean lastRunning;
         String lastActivityState;
@@ -139,13 +154,22 @@ public final class VerticalTabDrawerView extends FrameLayout {
     private final GradientDrawable countPillBg;
     private final TextView newTermBtnView;
     private final GradientDrawable newTermBtnBg;
+    private final TextView needsInputJumpChip;
+    private final GradientDrawable needsInputJumpBg;
+    private final LinearLayout filterBarRow;
+    private final GradientDrawable filterBarBg;
+    private final EditText filterInputView;
+    private final TextView filterClearBtn;
     private final View horizontalDivider;
     private final View rightBorderView;
 
     private ThemePalette theme = ThemePalette.DARK;
+    private Consumer<Dialog> dialogShower = Dialog::show;
     private final LinkedHashMap<String, SessionCardHolder> cardHolders = new LinkedHashMap<>();
     private TextView emptyHintView;
     private String lastCountText = "0";
+    private String filterQuery = "";
+    private boolean suppressFilterWatcher = false;
     private List<TerminalSessionModel> sessions = Collections.emptyList();
     private String lastSelectedSessionId = null;
     private Set<String> lastUnreadIds = Collections.emptySet();
@@ -192,6 +216,27 @@ public final class VerticalTabDrawerView extends FrameLayout {
                 headerTitleView,
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
+        needsInputJumpChip = new TextView(context);
+        needsInputJumpChip.setText("Needs Input");
+        needsInputJumpChip.setTextColor(theme.amber);
+        needsInputJumpChip.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        needsInputJumpChip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        needsInputJumpChip.setSingleLine(true);
+        needsInputJumpChip.setPadding(dp(8), dp(3), dp(8), dp(3));
+        needsInputJumpChip.setVisibility(View.GONE);
+        needsInputJumpBg = new GradientDrawable();
+        needsInputJumpBg.setColor(theme.amberTint);
+        needsInputJumpBg.setCornerRadius(dp(9));
+        needsInputJumpBg.setStroke(dp(1), theme.red);
+        needsInputJumpChip.setBackground(needsInputJumpBg);
+        needsInputJumpChip.setOnClickListener(v -> jumpToNextNeedsInputSession());
+        LinearLayout.LayoutParams jumpChipLp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+        jumpChipLp.setMarginEnd(dp(6));
+        headerRow.addView(needsInputJumpChip, jumpChipLp);
+
         countPillView = new TextView(context);
         countPillView.setText("0");
         countPillView.setTextColor(theme.accentCyan);
@@ -227,23 +272,106 @@ public final class VerticalTabDrawerView extends FrameLayout {
         newTermBtnBg.setCornerRadius(dp(12));
         newTermBtnBg.setStroke(dp(1), theme.accentCyan);
         newTermBtnView.setBackground(newTermBtnBg);
-        newTermBtnView.setOnClickListener(v -> {
-            callback.onQuickNewTerminal();
-            if (!pinnedMode) {
-                closeDrawer();
-            }
-        });
-        newTermBtnView.setOnLongClickListener(v -> {
-            callback.onCustomNewTerminalDialog();
-            return true;
-        });
+        newTermBtnView.setOnClickListener(
+                v -> {
+                    callback.onQuickNewTerminal();
+                    if (!pinnedMode) {
+                        closeDrawer();
+                    }
+                });
+        newTermBtnView.setOnLongClickListener(
+                v -> {
+                    callback.onCustomNewTerminalDialog();
+                    return true;
+                });
 
         LinearLayout.LayoutParams btnLp =
                 new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        dp(44));
-        btnLp.setMargins(dp(12), dp(2), dp(12), dp(12));
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
+        btnLp.setMargins(dp(12), dp(2), dp(12), dp(10));
         railPanel.addView(newTermBtnView, btnLp);
+
+        // Auto-collapsing quick filter row (visible only when >= 4 sessions exist)
+        filterBarRow = new LinearLayout(context);
+        filterBarRow.setOrientation(LinearLayout.HORIZONTAL);
+        filterBarRow.setGravity(Gravity.CENTER_VERTICAL);
+        filterBarRow.setPadding(dp(10), dp(2), dp(6), dp(2));
+        filterBarRow.setMinimumHeight(dp(38));
+        filterBarRow.setVisibility(View.GONE);
+        filterBarBg = new GradientDrawable();
+        filterBarBg.setColor(theme.bgElevated);
+        filterBarBg.setCornerRadius(dp(10));
+        filterBarBg.setStroke(dp(1), theme.border);
+        filterBarRow.setBackground(filterBarBg);
+
+        filterInputView = new EditText(context);
+        filterInputView.setHint("Filter title, command, or path…");
+        filterInputView.setHintTextColor(theme.textMuted);
+        filterInputView.setTextColor(theme.textPrimary);
+        filterInputView.setTypeface(Typeface.MONOSPACE);
+        filterInputView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        filterInputView.setSingleLine(true);
+        filterInputView.setInputType(
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        filterInputView.setImeOptions(EditorInfo.IME_ACTION_SEARCH | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        filterInputView.setBackground(null);
+        filterInputView.setPadding(dp(2), dp(6), dp(4), dp(6));
+        filterBarRow.addView(
+                filterInputView,
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        filterClearBtn = new TextView(context);
+        filterClearBtn.setText("✕");
+        filterClearBtn.setTextColor(theme.textMuted);
+        filterClearBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        filterClearBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        filterClearBtn.setGravity(Gravity.CENTER);
+        filterClearBtn.setMinimumWidth(dp(30));
+        filterClearBtn.setMinimumHeight(dp(30));
+        filterClearBtn.setContentDescription("Clear session filter");
+        filterClearBtn.setVisibility(View.GONE);
+        filterClearBtn.setOnClickListener(
+                v -> {
+                    filterInputView.setText("");
+                });
+        filterBarRow.addView(
+                filterClearBtn,
+                new LinearLayout.LayoutParams(dp(30), dp(30)));
+
+        filterInputView.addTextChangedListener(
+                new TextWatcher() {
+                    @Override
+                    public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+
+                    @Override
+                    public void onTextChanged(CharSequence s, int start, int before, int count) {}
+
+                    @Override
+                    public void afterTextChanged(Editable s) {
+                        if (suppressFilterWatcher) {
+                            return;
+                        }
+                        String nextQuery =
+                                (s == null) ? "" : s.toString().trim().toLowerCase(Locale.ROOT);
+                        filterClearBtn.setVisibility(
+                                nextQuery.isEmpty() ? View.GONE : View.VISIBLE);
+                        if (!Objects.equals(filterQuery, nextQuery)) {
+                            filterQuery = nextQuery;
+                            renderSessions(
+                                    sessions,
+                                    lastSelectedSessionId,
+                                    lastUnreadIds,
+                                    lastCustomNames);
+                        }
+                    }
+                });
+
+        LinearLayout.LayoutParams filterLp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+        filterLp.setMargins(dp(12), 0, dp(12), dp(10));
+        railPanel.addView(filterBarRow, filterLp);
 
         horizontalDivider = new View(context);
         horizontalDivider.setBackgroundColor(theme.divider);
@@ -286,6 +414,35 @@ public final class VerticalTabDrawerView extends FrameLayout {
         applyVisibilityMode(false);
     }
 
+    public void setDialogShower(Consumer<Dialog> shower) {
+        this.dialogShower = (shower != null) ? shower : Dialog::show;
+    }
+
+    private void jumpToNextNeedsInputSession() {
+        if (sessions.isEmpty()) {
+            return;
+        }
+        int startIdx = 0;
+        if (lastSelectedSessionId != null) {
+            for (int i = 0; i < sessions.size(); i++) {
+                if (lastSelectedSessionId.equals(sessions.get(i).sessionId())) {
+                    startIdx = (i + 1) % sessions.size();
+                    break;
+                }
+            }
+        }
+        for (int offset = 0; offset < sessions.size(); offset++) {
+            TerminalSessionModel candidate = sessions.get((startIdx + offset) % sessions.size());
+            if (candidate.needsInput()) {
+                callback.onSelectSession(candidate.sessionId());
+                if (!pinnedMode) {
+                    closeDrawer();
+                }
+                return;
+            }
+        }
+    }
+
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
         int measuredWidth = MeasureSpec.getSize(widthMeasureSpec);
@@ -324,6 +481,7 @@ public final class VerticalTabDrawerView extends FrameLayout {
             this.drawerOpen = true;
         }
         applyVisibilityMode(false);
+        callback.onDrawerOpenStateChanged(isOverlayDrawerOpen());
         if (pinned) {
             callback.onDrawerOpened();
         }
@@ -335,6 +493,10 @@ public final class VerticalTabDrawerView extends FrameLayout {
 
     public boolean isDrawerOpen() {
         return pinnedMode || drawerOpen;
+    }
+
+    public boolean isOverlayDrawerOpen() {
+        return !pinnedMode && drawerOpen;
     }
 
     public void toggleDrawer() {
@@ -354,6 +516,7 @@ public final class VerticalTabDrawerView extends FrameLayout {
         }
         drawerOpen = true;
         callback.onDrawerOpened();
+        callback.onDrawerOpenStateChanged(true);
         applyVisibilityMode(true);
     }
 
@@ -362,6 +525,7 @@ public final class VerticalTabDrawerView extends FrameLayout {
             return;
         }
         drawerOpen = false;
+        callback.onDrawerOpenStateChanged(false);
         applyVisibilityMode(true);
     }
 
@@ -371,12 +535,20 @@ public final class VerticalTabDrawerView extends FrameLayout {
         scrimView.setBackgroundColor(next.scrim);
         railBg.setColor(next.bgCarbon);
         headerTitleView.setTextColor(next.textMuted);
+        needsInputJumpChip.setTextColor(next.amber);
+        needsInputJumpBg.setColor(next.amberTint);
+        needsInputJumpBg.setStroke(dp(1), next.red);
         countPillView.setTextColor(next.accentCyan);
         countPillBg.setColor(next.bgElevated);
         countPillBg.setStroke(dp(1), next.border);
         newTermBtnView.setTextColor(next.jumpPillText);
         newTermBtnBg.setColor(next.jumpPillFill);
         newTermBtnBg.setStroke(dp(1), next.accentCyan);
+        filterBarBg.setColor(next.bgElevated);
+        filterBarBg.setStroke(dp(1), next.border);
+        filterInputView.setTextColor(next.textPrimary);
+        filterInputView.setHintTextColor(next.textMuted);
+        filterClearBtn.setTextColor(next.textMuted);
         horizontalDivider.setBackgroundColor(next.divider);
         rightBorderView.setBackgroundColor(next.divider);
         if (emptyHintView != null) {
@@ -427,7 +599,70 @@ public final class VerticalTabDrawerView extends FrameLayout {
         Map<String, String> safeCustomNames =
                 (customSessionNames == null) ? Collections.emptyMap() : customSessionNames;
         this.lastCustomNames = safeCustomNames;
-        String nextCount = Integer.toString(this.sessions.size());
+
+        int totalCount = this.sessions.size();
+        boolean showFilterBar = totalCount >= QUICK_FILTER_MIN_SESSIONS;
+        if (showFilterBar) {
+            if (filterBarRow.getVisibility() != View.VISIBLE) {
+                filterBarRow.setVisibility(View.VISIBLE);
+            }
+        } else {
+            if (filterBarRow.getVisibility() != View.GONE) {
+                filterBarRow.setVisibility(View.GONE);
+            }
+            if (!filterQuery.isEmpty()) {
+                filterQuery = "";
+                suppressFilterWatcher = true;
+                try {
+                    filterInputView.setText("");
+                    filterClearBtn.setVisibility(View.GONE);
+                } finally {
+                    suppressFilterWatcher = false;
+                }
+            }
+        }
+
+        int needsInputCount = 0;
+        List<TerminalSessionModel> visibleSessions;
+        if (!showFilterBar || filterQuery.isEmpty()) {
+            visibleSessions = this.sessions;
+            for (int i = 0; i < totalCount; i++) {
+                if (this.sessions.get(i).needsInput()) {
+                    needsInputCount++;
+                }
+            }
+        } else {
+            visibleSessions = new ArrayList<>(totalCount);
+            for (int i = 0; i < totalCount; i++) {
+                TerminalSessionModel s = this.sessions.get(i);
+                if (s.needsInput()) {
+                    needsInputCount++;
+                }
+                if (matchesFilterQuery(s, safeCustomNames, filterQuery)) {
+                    visibleSessions.add(s);
+                }
+            }
+        }
+
+        if (needsInputCount > 0) {
+            String chipLabel =
+                    (needsInputCount == 1)
+                            ? "⚡ Needs Input"
+                            : ("⚡ " + needsInputCount + " Input");
+            if (!Objects.equals(needsInputJumpChip.getText().toString(), chipLabel)) {
+                needsInputJumpChip.setText(chipLabel);
+            }
+            if (needsInputJumpChip.getVisibility() != View.VISIBLE) {
+                needsInputJumpChip.setVisibility(View.VISIBLE);
+            }
+        } else if (needsInputJumpChip.getVisibility() != View.GONE) {
+            needsInputJumpChip.setVisibility(View.GONE);
+        }
+
+        String nextCount =
+                (showFilterBar && !filterQuery.isEmpty())
+                        ? (visibleSessions.size() + "/" + totalCount)
+                        : Integer.toString(totalCount);
         if (!Objects.equals(this.lastCountText, nextCount)) {
             this.lastCountText = nextCount;
             countPillView.setText(nextCount);
@@ -435,7 +670,7 @@ public final class VerticalTabDrawerView extends FrameLayout {
 
         Context ctx = getContext();
 
-        if (this.sessions.isEmpty()) {
+        if (visibleSessions.isEmpty()) {
             if (!cardHolders.isEmpty()) {
                 for (SessionCardHolder holder : cardHolders.values()) {
                     cardsContainer.removeView(holder.cardOuter);
@@ -444,12 +679,16 @@ public final class VerticalTabDrawerView extends FrameLayout {
             }
             if (emptyHintView == null) {
                 emptyHintView = new TextView(ctx);
-                emptyHintView.setText("No active sessions.\nTap + New Terminal above.");
                 emptyHintView.setTextColor(theme.textMuted);
                 emptyHintView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
                 emptyHintView.setGravity(Gravity.CENTER);
                 emptyHintView.setPadding(dp(12), dp(24), dp(12), dp(24));
             }
+            String emptyText =
+                    totalCount == 0
+                            ? "No active sessions.\nTap + New Terminal above."
+                            : "No sessions match filter.";
+            emptyHintView.setText(emptyText);
             if (emptyHintView.getParent() != cardsContainer) {
                 cardsContainer.addView(emptyHintView);
             }
@@ -460,9 +699,9 @@ public final class VerticalTabDrawerView extends FrameLayout {
             cardsContainer.removeView(emptyHintView);
         }
 
-        Set<String> liveIds = new HashSet<>(this.sessions.size() * 2);
-        for (int i = 0; i < this.sessions.size(); i++) {
-            liveIds.add(this.sessions.get(i).sessionId());
+        Set<String> liveIds = new HashSet<>(visibleSessions.size() * 2);
+        for (int i = 0; i < visibleSessions.size(); i++) {
+            liveIds.add(visibleSessions.get(i).sessionId());
         }
 
         Iterator<Map.Entry<String, SessionCardHolder>> it = cardHolders.entrySet().iterator();
@@ -474,8 +713,8 @@ public final class VerticalTabDrawerView extends FrameLayout {
             }
         }
 
-        for (int i = 0; i < this.sessions.size(); i++) {
-            TerminalSessionModel session = this.sessions.get(i);
+        for (int i = 0; i < visibleSessions.size(); i++) {
+            TerminalSessionModel session = visibleSessions.get(i);
             String sid = session.sessionId();
             boolean selected = selectedSessionId != null && selectedSessionId.equals(sid);
             boolean unread = !selected && safeUnread.contains(sid);
@@ -493,6 +732,29 @@ public final class VerticalTabDrawerView extends FrameLayout {
             }
             bindSessionCardHolder(holder, session, selected, unread, safeCustomNames);
         }
+    }
+
+    private static boolean matchesFilterQuery(
+            TerminalSessionModel session,
+            Map<String, String> customNames,
+            String lowerQuery) {
+        if (lowerQuery == null || lowerQuery.isEmpty()) {
+            return true;
+        }
+        String custom = (customNames != null) ? customNames.get(session.sessionId()) : null;
+        if (custom != null && custom.toLowerCase(Locale.ROOT).contains(lowerQuery)) {
+            return true;
+        }
+        String disp = session.displayTitle();
+        if (disp != null && disp.toLowerCase(Locale.ROOT).contains(lowerQuery)) {
+            return true;
+        }
+        String cmd = session.activeCommand();
+        if (cmd != null && cmd.toLowerCase(Locale.ROOT).contains(lowerQuery)) {
+            return true;
+        }
+        String cwd = session.cwd();
+        return cwd != null && cwd.toLowerCase(Locale.ROOT).contains(lowerQuery);
     }
 
     static String stripRedundantUuidSuffix(String rawTitle) {
@@ -607,18 +869,20 @@ public final class VerticalTabDrawerView extends FrameLayout {
                         ? android.R.style.Theme_DeviceDefault_Light_Dialog_Alert
                         : android.R.style.Theme_DeviceDefault_Dialog_Alert;
         CharSequence[] items = new CharSequence[] {"Rename Session", "Close Session"};
-        new AlertDialog.Builder(getContext(), dialogTheme)
-                .setTitle(dialogTitle)
-                .setItems(
-                        items,
-                        (dialog, which) -> {
-                            if (which == 0) {
-                                callback.onRenameSessionRequested(session);
-                            } else if (which == 1) {
-                                callback.onStopSessionRequested(session);
-                            }
-                        })
-                .show();
+        AlertDialog dialog =
+                new AlertDialog.Builder(getContext(), dialogTheme)
+                        .setTitle(dialogTitle)
+                        .setItems(
+                                items,
+                                (d, which) -> {
+                                    if (which == 0) {
+                                        callback.onRenameSessionRequested(session);
+                                    } else if (which == 1) {
+                                        callback.onStopSessionRequested(session);
+                                    }
+                                })
+                        .create();
+        dialogShower.accept(dialog);
     }
 
     private SessionCardHolder createSessionCardHolder(Context ctx, final String sessionId) {
@@ -746,38 +1010,42 @@ public final class VerticalTabDrawerView extends FrameLayout {
         cardLp.bottomMargin = dp(8);
         cardOuter.setLayoutParams(cardLp);
 
-        final SessionCardHolder holder = new SessionCardHolder(
-                sessionId,
-                cardOuter,
-                cardBg,
-                accentBg,
-                dotBg,
-                badgeBg,
-                titleView,
-                stateBadge,
-                cwdView,
-                previewView,
-                moreBtn);
+        final SessionCardHolder holder =
+                new SessionCardHolder(
+                        sessionId,
+                        cardOuter,
+                        cardBg,
+                        accentBg,
+                        dotBg,
+                        badgeBg,
+                        titleView,
+                        stateBadge,
+                        cwdView,
+                        previewView,
+                        moreBtn);
 
-        moreBtn.setOnClickListener(v -> {
-            if (holder.boundSession != null) {
-                showSessionActionsDialog(holder.boundSession);
-            }
-        });
-        cardOuter.setOnClickListener(v -> {
-            callback.onSelectSession(sessionId);
-            if (!pinnedMode) {
-                closeDrawer();
-            }
-        });
-        cardOuter.setOnLongClickListener(v -> {
-            if (holder.boundSession != null) {
-                v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
-                showSessionActionsDialog(holder.boundSession);
-                return true;
-            }
-            return false;
-        });
+        moreBtn.setOnClickListener(
+                v -> {
+                    if (holder.boundSession != null) {
+                        showSessionActionsDialog(holder.boundSession);
+                    }
+                });
+        cardOuter.setOnClickListener(
+                v -> {
+                    callback.onSelectSession(sessionId);
+                    if (!pinnedMode) {
+                        closeDrawer();
+                    }
+                });
+        cardOuter.setOnLongClickListener(
+                v -> {
+                    if (holder.boundSession != null) {
+                        v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+                        showSessionActionsDialog(holder.boundSession);
+                        return true;
+                    }
+                    return false;
+                });
         return holder;
     }
 
@@ -829,8 +1097,33 @@ public final class VerticalTabDrawerView extends FrameLayout {
             badgeStrokeColor = theme.divider;
             badgeFillColor = theme.bgElevated;
         }
-        String cwd = compactPath(session.cwd());
-        String preview = sanitizePreviewLine(session.previewLine());
+
+        String rawCwd = session.cwd();
+        String cwd;
+        if (holder.initialized
+                && holder.lastCwd != null
+                && Objects.equals(holder.lastRawCwd, rawCwd)) {
+            cwd = holder.lastCwd;
+        } else {
+            cwd = compactPath(rawCwd);
+            holder.lastRawCwd = rawCwd;
+        }
+
+        long bufRevision = session.buffer().outputRevision();
+        int exitCode = session.exitCode();
+        String preview;
+        if (holder.initialized
+                && holder.lastPreview != null
+                && holder.lastBufferRevision == bufRevision
+                && holder.lastPreviewRunning == running
+                && holder.lastPreviewExitCode == exitCode) {
+            preview = holder.lastPreview;
+        } else {
+            preview = sanitizePreviewLine(session.previewLine());
+            holder.lastBufferRevision = bufRevision;
+            holder.lastPreviewRunning = running;
+            holder.lastPreviewExitCode = exitCode;
+        }
 
         boolean stateVisualChanged =
                 !holder.initialized

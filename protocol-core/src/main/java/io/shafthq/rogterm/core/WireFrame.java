@@ -11,7 +11,7 @@ import java.util.Objects;
 import java.util.Set;
 
 /**
- * Immutable wire protocol envelope and session summary DTOs for ROG-to-Android mTLS multiplexing.
+ * Immutable wire protocol envelope and session summary DTOs for workstation-to-mobile mTLS multiplexing.
  */
 public final class WireFrame {
 
@@ -64,6 +64,16 @@ public final class WireFrame {
         this.timestampMs = timestampMs;
         if (fields == null || fields.isEmpty()) {
             this.fields = Collections.emptyMap();
+        } else if (fields.size() == 1) {
+            Map.Entry<String, String> single = fields.entrySet().iterator().next();
+            if (single.getKey() == null) {
+                throw new IllegalArgumentException("WireFrame fields must not contain null keys");
+            }
+            if (single.getValue() == null) {
+                throw new IllegalArgumentException(
+                        "WireFrame fields must not contain null value for key '" + single.getKey() + "'");
+            }
+            this.fields = Collections.singletonMap(single.getKey(), single.getValue());
         } else {
             Map<String, String> copy = new LinkedHashMap<>(fields.size());
             for (Map.Entry<String, String> entry : fields.entrySet()) {
@@ -91,6 +101,24 @@ public final class WireFrame {
             }
             this.sessions = Collections.unmodifiableList(copy);
         }
+    }
+
+    WireFrame(
+            String type,
+            long seq,
+            long timestampMs,
+            Map<String, String> trustedUnmodifiableFields,
+            List<SessionSummary> trustedUnmodifiableSessions,
+            boolean trustedInternal
+    ) {
+        if (type == null || type.trim().isEmpty()) {
+            throw new IllegalArgumentException("WireFrame type must not be null or blank");
+        }
+        this.type = type;
+        this.seq = seq;
+        this.timestampMs = timestampMs;
+        this.fields = trustedInternal ? trustedUnmodifiableFields : Collections.emptyMap();
+        this.sessions = trustedInternal ? trustedUnmodifiableSessions : Collections.emptyList();
     }
 
     public String type() { return type; }
@@ -161,6 +189,15 @@ public final class WireFrame {
         public String lastLine() { return lastLine; }
         public long startedAtMs() { return startedAtMs; }
 
+        public io.shafthq.rogterm.core.SessionSummary toCoreSessionSummary() {
+            return io.shafthq.rogterm.core.SessionSummary.fromWireSessionSummary(this);
+        }
+
+        public static SessionSummary fromCoreSessionSummary(io.shafthq.rogterm.core.SessionSummary core) {
+            Objects.requireNonNull(core, "core SessionSummary must not be null");
+            return core.toWireSessionSummary();
+        }
+
         @Override
         public boolean equals(Object o) {
             if (this == o) return true;
@@ -182,6 +219,18 @@ public final class WireFrame {
 
     public static WireFrame ofFields(String type, long seq, long timestampMs, Map<String, String> fields) {
         return new WireFrame(type, seq, timestampMs, fields, Collections.emptyList());
+    }
+
+    static WireFrame ofSingleTrustedField(String type, long seq, long timestampMs, String key, String value) {
+        return new WireFrame(
+                type,
+                seq,
+                timestampMs,
+                Collections.singletonMap(
+                        Objects.requireNonNull(key, "field key"),
+                        Objects.requireNonNull(value, "field value")),
+                Collections.emptyList(),
+                true);
     }
 
     public static WireFrame ofSessions(String type, long seq, long timestampMs, List<SessionSummary> sessions) {

@@ -4,12 +4,14 @@ import android.os.SystemClock;
 import io.shafthq.rogterm.core.AnsiTerminalBuffer;
 import io.shafthq.rogterm.core.BottomLockStateMachine;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Thread-safe session metadata and ANSI scrollback buffer model for a remote ROG terminal tab.
+ * Thread-safe session metadata, byte-offset {@code outputWatermark}, and ANSI scrollback buffer
+ * model for a remote Chaos Pocket Terminal tab.
  */
 public final class TerminalSessionModel {
 
@@ -24,6 +26,17 @@ public final class TerminalSessionModel {
     public static final String STATE_NEEDS_INPUT = "NEEDS_INPUT";
     public static final String STATE_TASK_FINISHED = "TASK_FINISHED";
 
+    private static volatile int configuredScrollbackLines = MAX_SCROLLBACK_LINES;
+
+    public static void setConfiguredScrollbackLines(int maxLines) {
+        configuredScrollbackLines =
+                TerminalSessionDiskCache.sanitizeScrollbackLines(maxLines);
+    }
+
+    public static int configuredScrollbackLines() {
+        return configuredScrollbackLines;
+    }
+
     private final String sessionId;
     private final AnsiTerminalBuffer buffer;
     private volatile String title;
@@ -33,6 +46,8 @@ public final class TerminalSessionModel {
     private volatile boolean running;
     private volatile int exitCode;
     private volatile boolean partialReplay;
+    private volatile boolean customTitleLocked = false;
+    private volatile long outputWatermark = 0L;
     private volatile String activityState = STATE_IDLE;
     private volatile String activeCommand = "";
     private volatile int serverCols;
@@ -92,20 +107,28 @@ public final class TerminalSessionModel {
             int initialCols,
             int initialRows) {
         this.sessionId = sessionId;
-        this.title = (title == null || title.trim().isEmpty()) ? "rog-shell" : title.trim();
+        this.title =
+                (title == null || title.trim().isEmpty()) ? "chaos-shell" : title.trim();
         this.backend = (backend == null || backend.trim().isEmpty()) ? "PTY" : backend.trim();
         this.cwd = (cwd == null || cwd.trim().isEmpty()) ? "~" : cwd.trim();
         this.shell = (shell == null || shell.trim().isEmpty()) ? "/bin/bash" : shell.trim();
         this.running = running;
         this.exitCode = exitCode;
         this.partialReplay = partialReplay;
-        int safeCols = initialCols > 0 ? initialCols : DEFAULT_COLS;
-        int safeRows = initialRows > 0 ? initialRows : DEFAULT_ROWS;
+        int safeCols =
+                initialCols > 0
+                        ? ViewportMetricsCalculator.clampCols(initialCols)
+                        : DEFAULT_COLS;
+        int safeRows =
+                initialRows > 0
+                        ? ViewportMetricsCalculator.clampRows(initialRows)
+                        : DEFAULT_ROWS;
         this.serverCols = safeCols;
         this.serverRows = safeRows;
         this.desktopBaselineCols = safeCols;
         this.desktopBaselineRows = safeRows;
-        this.buffer = new AnsiTerminalBuffer(safeCols, safeRows, MAX_SCROLLBACK_LINES);
+        this.buffer =
+                new AnsiTerminalBuffer(safeCols, safeRows, configuredScrollbackLines);
     }
 
     public String sessionId() {
@@ -130,6 +153,33 @@ public final class TerminalSessionModel {
 
     public BottomLockStateMachine bottomLock() {
         return bottomLock;
+    }
+
+    public long outputWatermark() {
+        return outputWatermark;
+    }
+
+    public synchronized void updateOutputWatermark(long nextWatermark) {
+        if (nextWatermark >= 0L) {
+            this.outputWatermark = nextWatermark;
+        }
+    }
+
+    public boolean isCustomTitleLocked() {
+        return customTitleLocked;
+    }
+
+    public void setCustomTitleLocked(boolean locked) {
+        this.customTitleLocked = locked;
+    }
+
+    public void setCustomTitleLocal(String newTitle) {
+        if (newTitle != null && !newTitle.trim().isEmpty()) {
+            this.title = newTitle.trim();
+            this.customTitleLocked = true;
+        } else {
+            this.customTitleLocked = false;
+        }
     }
 
     public synchronized int consumeNewlyCommittedPrimaryLines() {
@@ -160,6 +210,9 @@ public final class TerminalSessionModel {
      */
     public String displayTitle() {
         String base = this.title;
+        if (this.customTitleLocked) {
+            return base;
+        }
         String osc = buffer.latestTitle();
         if (osc == null) {
             return base;
@@ -301,6 +354,11 @@ public final class TerminalSessionModel {
         }
     }
 
+    /**
+     * Updates session metadata from server {@code SESSION_LIST} / {@code SESSION_UPDATED}.
+     * Non-sticky {@code partialReplay} assignment allows full attach or watermark catch-up to clear
+     * the partial banner once complete.
+     */
     public void updateMetadata(
             String title,
             String backend,
@@ -323,20 +381,22 @@ public final class TerminalSessionModel {
         }
         this.running = running;
         this.exitCode = exitCode;
-        this.partialReplay = this.partialReplay || partialReplay;
+        this.partialReplay = partialReplay;
     }
 
     public synchronized void updateServerGeometry(int cols, int rows) {
         if (cols > 0) {
-            this.serverCols = cols;
+            int safeCols = ViewportMetricsCalculator.clampCols(cols);
+            this.serverCols = safeCols;
             if (!this.mobilePtySynced) {
-                this.desktopBaselineCols = cols;
+                this.desktopBaselineCols = safeCols;
             }
         }
         if (rows > 0) {
-            this.serverRows = rows;
+            int safeRows = ViewportMetricsCalculator.clampRows(rows);
+            this.serverRows = safeRows;
             if (!this.mobilePtySynced) {
-                this.desktopBaselineRows = rows;
+                this.desktopBaselineRows = safeRows;
             }
         }
         int targetCols = this.serverCols;
@@ -386,6 +446,17 @@ public final class TerminalSessionModel {
         return serverRows;
     }
 
+    /**
+     * Cleans up transient attach/replay flags on socket disconnect so an interrupted
+     * {@code SESSION_ATTACH} never leaves {@code pendingExplicitAttachReset} permanently armed.
+     */
+    public synchronized void onTransportDisconnected() {
+        this.pendingExplicitAttachReset = false;
+        this.activeReplayStreamOpen = false;
+        this.preResetForNextReplayStream = false;
+        this.replayInProgress = false;
+    }
+
     public synchronized boolean prepareForReplayGeneration(long generation) {
         if (this.lastReplayGeneration == generation) {
             this.replayInProgress = true;
@@ -412,6 +483,7 @@ public final class TerminalSessionModel {
         this.activeReplayStreamOpen = false;
         this.preResetForNextReplayStream = false;
         this.replayInProgress = false;
+        this.pendingExplicitAttachReset = false;
     }
 
     public synchronized void armExplicitAttachReplay() {
@@ -430,10 +502,10 @@ public final class TerminalSessionModel {
     public synchronized boolean beginOrContinueReplay(
             long generation, int cols, int rows, boolean partial) {
         if (cols > 0) {
-            this.serverCols = cols;
+            this.serverCols = ViewportMetricsCalculator.clampCols(cols);
         }
         if (rows > 0) {
-            this.serverRows = rows;
+            this.serverRows = ViewportMetricsCalculator.clampRows(rows);
         }
         boolean genChanged = (generation > 0L && this.lastReplayGeneration != generation);
         boolean needsFreshReset =
@@ -473,10 +545,11 @@ public final class TerminalSessionModel {
         this.replayInProgress = false;
         this.activeReplayStreamOpen = false;
         this.preResetForNextReplayStream = false;
+        this.cachedOfflineSnapshot = false;
         if (generation > 0L) {
             this.lastReplayGeneration = generation;
         }
-        this.partialReplay = partial;
+        this.partialReplay = wasReplaying ? partial : (this.partialReplay || partial);
         this.lastObservedCommittedLines = this.buffer.committedPrimaryLinesCounter();
         return wasReplaying;
     }
@@ -504,12 +577,16 @@ public final class TerminalSessionModel {
         if (isReplayInProgress() || targetCols <= 0 || targetRows <= 0) {
             return false;
         }
-        if (this.buffer.cols() != targetCols || this.buffer.rows() != targetRows) {
-            this.buffer.resize(targetCols, targetRows);
-            this.cacheInvalidationPending.set(true);
-            return true;
+        int safeCols = ViewportMetricsCalculator.clampCols(targetCols);
+        int safeRows = ViewportMetricsCalculator.clampRows(targetRows);
+        synchronized (this.buffer) {
+            if (this.buffer.cols() != safeCols || this.buffer.rows() != safeRows) {
+                this.buffer.resize(safeCols, safeRows);
+                this.cacheInvalidationPending.set(true);
+                return true;
+            }
+            return false;
         }
-        return false;
     }
 
     public boolean resizeBufferImmediateAndScheduleCold(
@@ -522,16 +599,20 @@ public final class TerminalSessionModel {
             if (isReplayInProgress() || targetCols <= 0 || targetRows <= 0) {
                 return false;
             }
-            if (this.buffer.cols() == targetCols && this.buffer.rows() == targetRows) {
-                return false;
-            }
-            if (coldReflowScheduler == null) {
-                this.buffer.resize(targetCols, targetRows);
+            int safeCols = ViewportMetricsCalculator.clampCols(targetCols);
+            int safeRows = ViewportMetricsCalculator.clampRows(targetRows);
+            synchronized (this.buffer) {
+                if (this.buffer.cols() == safeCols && this.buffer.rows() == safeRows) {
+                    return false;
+                }
+                if (coldReflowScheduler == null) {
+                    this.buffer.resize(safeCols, safeRows);
+                    this.cacheInvalidationPending.set(true);
+                    return true;
+                }
+                job = this.buffer.resizeImmediateHotTail(safeCols, safeRows);
                 this.cacheInvalidationPending.set(true);
-                return true;
             }
-            job = this.buffer.resizeImmediateHotTail(targetCols, targetRows);
-            this.cacheInvalidationPending.set(true);
         }
         if (job != null) {
             final int oldColdCount = job.coldPrefix().size();
@@ -572,7 +653,9 @@ public final class TerminalSessionModel {
                 replayComplete,
                 viewportCols,
                 viewportRows,
-                !isDesktopSharedSession() || mobilePtySynced);
+                !isDesktopSharedSession() || mobilePtySynced,
+                null,
+                null);
     }
 
     public void applySessionOutputFrame(
@@ -585,9 +668,66 @@ public final class TerminalSessionModel {
             int viewportCols,
             int viewportRows,
             boolean allowLocalViewportResize) {
+        applySessionOutputFrame(
+                gen,
+                rawChunk,
+                ansiText,
+                isReplay,
+                partialReplayFlag,
+                replayComplete,
+                viewportCols,
+                viewportRows,
+                allowLocalViewportResize,
+                null,
+                null);
+    }
+
+    public void applySessionOutputFrame(
+            long gen,
+            byte[] rawChunk,
+            String ansiText,
+            boolean isReplay,
+            boolean partialReplayFlag,
+            boolean replayComplete,
+            int viewportCols,
+            int viewportRows,
+            boolean allowLocalViewportResize,
+            Long startOffset,
+            Long endOffset) {
         this.cachedOfflineSnapshot = false;
+
+        byte[] effectiveRaw = rawChunk;
+        if (!isReplay
+                && startOffset != null
+                && endOffset != null
+                && effectiveRaw != null
+                && effectiveRaw.length > 0) {
+            long curWatermark = this.outputWatermark;
+            if (curWatermark > 0L && endOffset <= curWatermark) {
+                // Duplicate delta chunk already applied prior to reconnect; skip cleanly.
+                if (replayComplete) {
+                    onWatermarkedReplayComplete(
+                            gen,
+                            partialReplayFlag,
+                            endOffset,
+                            viewportCols,
+                            viewportRows,
+                            allowLocalViewportResize);
+                }
+                return;
+            }
+            if (curWatermark > startOffset && curWatermark < endOffset) {
+                long skipBytes = curWatermark - startOffset;
+                if (skipBytes > 0L && skipBytes < effectiveRaw.length) {
+                    effectiveRaw =
+                            Arrays.copyOfRange(
+                                    effectiveRaw, (int) skipBytes, effectiveRaw.length);
+                }
+            }
+        }
+
         boolean hasPayload =
-                (rawChunk != null && rawChunk.length > 0)
+                (effectiveRaw != null && effectiveRaw.length > 0)
                         || (ansiText != null && !ansiText.isEmpty());
         if (isReplay && (!replayComplete || hasPayload || isPendingExplicitAttachReset())) {
             beginOrContinueReplay(gen, this.serverCols, this.serverRows, partialReplayFlag);
@@ -595,15 +735,25 @@ public final class TerminalSessionModel {
             synchronized (this) {
                 this.activeReplayStreamOpen = false;
                 this.preResetForNextReplayStream = false;
+                if (gen > 0L && this.lastReplayGeneration != gen) {
+                    this.lastReplayGeneration = gen;
+                }
             }
         }
-        if (rawChunk != null && rawChunk.length > 0) {
-            appendRawTailBytes(rawChunk, 0, rawChunk.length);
-            this.buffer.feedBytes(rawChunk);
+        if (effectiveRaw != null && effectiveRaw.length > 0) {
+            appendRawTailBytes(effectiveRaw, 0, effectiveRaw.length);
+            this.buffer.feedBytes(effectiveRaw);
         } else if (ansiText != null && !ansiText.isEmpty()) {
             byte[] utf8 = ansiText.getBytes(StandardCharsets.UTF_8);
             appendRawTailBytes(utf8, 0, utf8.length);
             this.buffer.appendAnsi(ansiText);
+        }
+        if (endOffset != null && endOffset >= 0L) {
+            if (isReplay) {
+                updateOutputWatermark(endOffset);
+            } else {
+                updateOutputWatermark(Math.max(this.outputWatermark, endOffset));
+            }
         }
         if (isReplay) {
             synchronized (this) {
@@ -611,10 +761,13 @@ public final class TerminalSessionModel {
             }
         }
         if (replayComplete) {
-            boolean wasReplaying = finishReplay(gen, partialReplayFlag);
-            if (wasReplaying && allowLocalViewportResize && viewportCols > 0 && viewportRows > 0) {
-                resizeBufferIfIdle(viewportCols, viewportRows);
-            }
+            onWatermarkedReplayComplete(
+                    gen,
+                    partialReplayFlag,
+                    endOffset,
+                    viewportCols,
+                    viewportRows,
+                    allowLocalViewportResize);
         } else if (!isReplay && !isPendingExplicitAttachReset() && isReplayInProgress()) {
             boolean wasReplaying;
             synchronized (this) {
@@ -624,9 +777,44 @@ public final class TerminalSessionModel {
                     this.lastObservedCommittedLines = this.buffer.committedPrimaryLinesCounter();
                 }
             }
-            if (wasReplaying && allowLocalViewportResize && viewportCols > 0 && viewportRows > 0) {
+            if (wasReplaying
+                    && allowLocalViewportResize
+                    && viewportCols > 0
+                    && viewportRows > 0) {
                 resizeBufferIfIdle(viewportCols, viewportRows);
             }
+        }
+    }
+
+    public void onWatermarkedReplayComplete(
+            long gen,
+            boolean partialReplayFlag,
+            Long endOffset,
+            int viewportCols,
+            int viewportRows,
+            boolean allowLocalViewportResize) {
+        synchronized (this) {
+            boolean replayAlreadyOpened =
+                    isReplayInProgress() || this.activeReplayStreamOpen;
+            if (!replayAlreadyOpened
+                    && endOffset != null
+                    && endOffset >= 0L
+                    && endOffset < this.outputWatermark) {
+                clearRawTail();
+                this.buffer.resetForReplay(this.serverCols, this.serverRows);
+                this.lastObservedCommittedLines = -1L;
+                this.cacheInvalidationPending.set(true);
+            }
+            if (endOffset != null && endOffset >= 0L) {
+                updateOutputWatermark(endOffset);
+            }
+        }
+        boolean wasReplaying = finishReplay(gen, partialReplayFlag);
+        if ((wasReplaying || allowLocalViewportResize)
+                && allowLocalViewportResize
+                && viewportCols > 0
+                && viewportRows > 0) {
+            resizeBufferIfIdle(viewportCols, viewportRows);
         }
     }
 
@@ -664,9 +852,10 @@ public final class TerminalSessionModel {
             if (activeSessionId == null || activeSessionId.isEmpty() || cols <= 0 || rows <= 0) {
                 return false;
             }
-            boolean sendWireResize = userInitiatedInteraction
-                    || activeSessionId.equals(mobileSizedSessionId)
-                    || !isDesktopSharedSession;
+            boolean sendWireResize =
+                    userInitiatedInteraction
+                            || activeSessionId.equals(mobileSizedSessionId)
+                            || !isDesktopSharedSession;
             return sendWireResize
                     && (!activeSessionId.equals(lastSyncedSessionId)
                             || cols != lastSyncedCols

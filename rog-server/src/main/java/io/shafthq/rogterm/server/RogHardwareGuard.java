@@ -8,40 +8,87 @@ import java.net.NetworkInterface;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.OpenOption;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Enumeration;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.TimeUnit;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Hardware lock guard ensuring {@code rog-server} executes exclusively on the owner's
- * sealed host workstation.
+ * sealed host workstation across Linux, Windows 11 (registry + CIM, zero {@code wmic}), and
+ * macOS ({@code Darwin} {@code ioreg} + {@code ifconfig}) with atomic {@code 0600}
+ * {@code NOFOLLOW_LINKS} {@code host-dock-seal.hmac} persistence (RETRO-CARBON-12).
  */
 public final class RogHardwareGuard {
 
-    private static final List<String> IGNORED_IFACE_PREFIXES = List.of(
-            "docker", "veth", "br-", "virbr", "tun", "tap", "tailscale");
+    /**
+     * Canonical 18 virtual/tunnel interface prefixes synchronized 1-to-1 with
+     * {@code scripts/rog_phone_fingerprint.py}.
+     */
+    public static final List<String> IGNORED_IFACE_PREFIXES = List.of(
+            "lo",
+            "docker",
+            "veth",
+            "br-",
+            "virbr",
+            "vmnet",
+            "vboxnet",
+            "tun",
+            "tap",
+            "wg",
+            "tailscale",
+            "zt",
+            "podman",
+            "cni",
+            "utun",
+            "awdl",
+            "llw",
+            "bridge");
+
+    private static final Set<OpenOption> OPEN_READ_NOFOLLOW =
+            Set.of(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS);
+    private static final Pattern IOREG_KV_PATTERN =
+            Pattern.compile("\"([^\"]+)\"\\s*=\\s*<?\"([^\"]+)\"?>?");
+    private static final Pattern IFCONFIG_HEADER_PATTERN =
+            Pattern.compile("^([a-zA-Z0-9._-]+):\\s+flags=");
+    private static final Pattern IFCONFIG_ETHER_PATTERN =
+            Pattern.compile("^\\s*ether\\s+([0-9a-fA-F:]{11,17})\\b");
 
     private final BuildLockConfig config;
     private final HardwareProbe probe;
+    private final Path explicitHostDockSealPath;
 
     public RogHardwareGuard(BuildLockConfig config) {
-        this(config, new SystemHardwareProbe());
+        this(config, new SystemHardwareProbe(), null);
     }
 
     public RogHardwareGuard(BuildLockConfig config, HardwareProbe probe) {
+        this(config, probe, null);
+    }
+
+    RogHardwareGuard(BuildLockConfig config, HardwareProbe probe, Path explicitHostDockSealPath) {
         this.config = Objects.requireNonNull(config, "config must not be null");
         this.probe = Objects.requireNonNull(probe, "probe must not be null");
+        this.explicitHostDockSealPath = explicitHostDockSealPath;
     }
 
     /**
      * Snapshot of local host hardware identity signals used for startup lock verification
-     * and {@code --probe} diagnostics.
+     * and redacted {@code --probe} diagnostics.
      */
     public record NicEntry(String interfaceName, String normalizedMac) {
         public NicEntry {
@@ -77,24 +124,53 @@ public final class RogHardwareGuard {
         }
 
         public String formatDiagnostics(String sampleSaltHex) {
+            return formatDiagnostics(sampleSaltHex, LockHashEngine.PBKDF2_ITERATIONS);
+        }
+
+        public String formatDiagnostics(String sampleSaltHex, int pbkdf2Iterations) {
+            int effIterations = Math.max(
+                    LockHashEngine.PBKDF2_MIN_ITERATIONS,
+                    Math.min(LockHashEngine.PBKDF2_MAX_ITERATIONS, pbkdf2Iterations));
             StringBuilder sb = new StringBuilder(512);
-            sb.append("=== ROG-TERM Hardware Fingerprint Probe ===\n");
+            sb.append("=== Chaos Pocket Terminal Redacted Hardware Probe ===\n");
             sb.append("OS               : ").append(osName).append('\n');
-            sb.append("Machine ID       : ").append(machineId.isEmpty() ? "<unavailable>" : machineId).append('\n');
-            sb.append("DMI Product Name : ").append(productName.isEmpty() ? "<unavailable>" : productName).append('\n');
-            sb.append("DMI Board Name   : ").append(boardName.isEmpty() ? "<unavailable>" : boardName).append('\n');
+            sb.append("Machine ID       : ")
+                    .append(machineId.isEmpty() ? "<unavailable>" : ("sha256:" + sha256Prefix12(machineId) + " [redacted]"))
+                    .append('\n');
+            sb.append("Product Anchor   : ")
+                    .append(productName.isEmpty() ? "<unavailable>" : ("sha256:" + sha256Prefix12(productName) + " [redacted]"))
+                    .append('\n');
+            sb.append("Board Anchor     : ")
+                    .append(boardName.isEmpty() ? "<unavailable>" : ("sha256:" + sha256Prefix12(boardName) + " [redacted]"))
+                    .append('\n');
             sb.append("Physical NICs    : ").append(physicalNics.size()).append('\n');
             for (NicEntry nic : physicalNics) {
-                sb.append("  - ").append(nic.interfaceName()).append(" -> ").append(nic.normalizedMac()).append('\n');
+                sb.append("  - ").append(nic.interfaceName())
+                        .append(" -> mac-sha256:")
+                        .append(sha256Prefix12(nic.normalizedMac()))
+                        .append(" [redacted]\n");
             }
             if (sampleSaltHex != null && !sampleSaltHex.isBlank() && !candidateLockPreimages.isEmpty()) {
-                sb.append("Candidate Lock Hashes (PBKDF2-HMAC-SHA256, 210,000 iter):\n");
-                for (String preimage : candidateLockPreimages) {
-                    String digest = LockHashEngine.computeSaltedHashHex(sampleSaltHex, preimage);
-                    sb.append("  - [").append(preimage).append("] => ").append(digest).append('\n');
+                sb.append("Candidate Lock Hashes (PBKDF2-HMAC-SHA256, ").append(effIterations).append(" iter):\n");
+                for (int i = 0; i < candidateLockPreimages.size(); i++) {
+                    String nicLabel = (i < physicalNics.size())
+                            ? physicalNics.get(i).interfaceName()
+                            : ("nic-" + i);
+                    String digest = LockHashEngine.computeSaltedHashHex(
+                            sampleSaltHex, candidateLockPreimages.get(i), effIterations);
+                    sb.append("  - iface=").append(nicLabel).append(" => ").append(digest).append('\n');
                 }
             }
             return sb.toString();
+        }
+    }
+
+    private static String sha256Prefix12(String text) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8));
+            return LockHashEngine.encodeHexLower(digest).substring(0, 12);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
         }
     }
 
@@ -110,10 +186,6 @@ public final class RogHardwareGuard {
         String readBoardName();
     }
 
-    /**
-     * Collects the local machine's hardware fingerprint report for {@code --probe} diagnostics
-     * and startup verification.
-     */
     public FingerprintReport collectLocalFingerprintReport() {
         String os = probe.osName();
         String machineId = safeTrim(probe.readMachineId());
@@ -131,15 +203,8 @@ public final class RogHardwareGuard {
         return new FingerprintReport(os, machineId, productName, boardName, nics, preimages);
     }
 
-    /**
-     * Enforces the workstation hardware lock at daemon startup.
-     * Throws {@link SecurityException} immediately if no physical NIC tuple matches
-     * {@link BuildLockConfig#rogHardwareLockHash()}.
-     */
     public void verifyOrAbort() {
         if (!config.lockedBuild() && config.devLoopbackMode()) {
-            // Automated loopback test mode still verifies strict hardware lock if physical NICs match,
-            // and permits synthetic VM sandboxes without physical DMI/NIC sysfs ONLY in unlocked test builds.
             FingerprintReport report = collectLocalFingerprintReport();
             if (matchesAnyCandidateConstantTime(report)) {
                 return;
@@ -149,10 +214,6 @@ public final class RogHardwareGuard {
         verifyStrictOrAbort();
     }
 
-    /**
-     * Unconditionally verifies local hardware identity against {@code rogHardwareLockHash}
-     * regardless of {@code devLoopbackMode}.
-     */
     public FingerprintReport verifyStrictOrAbort() {
         FingerprintReport report = collectLocalFingerprintReport();
         if (report.machineId().isEmpty()) {
@@ -177,23 +238,30 @@ public final class RogHardwareGuard {
 
     private boolean matchesAnyCandidateConstantTime(FingerprintReport report) {
         boolean matched = false;
+        int iterations = config.pbkdf2Iterations();
         for (String candidatePreimage : report.candidateLockPreimages()) {
             boolean singleMatch = LockHashEngine.matchesConstantTimeMasked(
                     config.installationSaltHex(),
                     candidatePreimage,
                     config.rogHardwareLockHash(),
-                    config.rogHardwareLockMaskHex());
+                    config.rogHardwareLockMaskHex(),
+                    iterations);
             matched |= singleMatch;
         }
         return matched;
     }
 
     private Path resolveHostDockSealPath() {
+        if (explicitHostDockSealPath != null) {
+            return explicitHostDockSealPath.toAbsolutePath().normalize();
+        }
         String home = System.getProperty("user.home", "");
         if (home == null || home.isBlank()) {
             return null;
         }
-        return Path.of(home, ".config", "rog-pocket-term", "host-dock-seal.hmac");
+        return Path.of(home, ".config", "rog-pocket-term", "host-dock-seal.hmac")
+                .toAbsolutePath()
+                .normalize();
     }
 
     private String computeDockAnchorHmac(FingerprintReport report) {
@@ -207,13 +275,11 @@ public final class RogHardwareGuard {
         }
         try {
             Path sealPath = resolveHostDockSealPath();
-            if (sealPath == null) return;
-            Files.createDirectories(sealPath.getParent());
-            Files.writeString(sealPath, computeDockAnchorHmac(report) + "\n", StandardCharsets.UTF_8);
-            try {
-                Files.setPosixFilePermissions(sealPath, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
-            } catch (UnsupportedOperationException ignored) {
+            if (sealPath == null) {
+                return;
             }
+            ServerRetrospectiveStore.writeAtomicOwnerOnlyText(
+                    sealPath, computeDockAnchorHmac(report) + "\n");
         } catch (Exception ignored) {
         }
     }
@@ -224,14 +290,18 @@ public final class RogHardwareGuard {
         }
         try {
             Path sealPath = resolveHostDockSealPath();
-            if (sealPath == null || !Files.isRegularFile(sealPath)) {
+            if (sealPath == null) {
                 return false;
             }
-            String storedHmac = Files.readString(sealPath, StandardCharsets.UTF_8).trim();
-            if (storedHmac.length() != 64) {
-                return false;
+            BuildLockConfig.verifyStrictOwnerOnlyFile(sealPath);
+            try (InputStream in = Files.newInputStream(sealPath, OPEN_READ_NOFOLLOW.toArray(new OpenOption[0]))) {
+                byte[] raw = in.readNBytes(256);
+                String storedHmac = new String(raw, StandardCharsets.UTF_8).trim();
+                if (storedHmac.length() != 64) {
+                    return false;
+                }
+                return LockHashEngine.constantTimeEqualsHex(storedHmac, computeDockAnchorHmac(report));
             }
-            return LockHashEngine.constantTimeEqualsHex(storedHmac, computeDockAnchorHmac(report));
         } catch (Exception e) {
             return false;
         }
@@ -246,6 +316,12 @@ public final class RogHardwareGuard {
             return true;
         }
         for (String prefix : IGNORED_IFACE_PREFIXES) {
+            if ("lo".equals(prefix)) {
+                if ("lo".equals(lower) || (lower.length() > 2 && lower.startsWith("lo") && Character.isDigit(lower.charAt(2)))) {
+                    return true;
+                }
+                continue;
+            }
             if (lower.startsWith(prefix)) {
                 return true;
             }
@@ -258,7 +334,8 @@ public final class RogHardwareGuard {
     }
 
     /**
-     * Production OS hardware probe reading Linux sysfs/DMI with graceful Windows fallbacks.
+     * Production OS hardware probe reading Linux sysfs/DMI, Windows 11 BIOS registry + PowerShell
+     * CIM fallback (zero deprecated {@code wmic}), and macOS {@code Darwin} {@code ioreg} + {@code ifconfig}.
      */
     public static final class SystemHardwareProbe implements HardwareProbe {
 
@@ -297,7 +374,7 @@ public final class RogHardwareGuard {
 
         @Override
         public List<NicEntry> readPhysicalNics() {
-            List<NicEntry> entries = new ArrayList<>();
+            Map<String, NicEntry> byName = new LinkedHashMap<>();
             if (Files.isDirectory(sysClassNetDir)) {
                 try (DirectoryStream<Path> stream = Files.newDirectoryStream(sysClassNetDir)) {
                     for (Path ifacePath : stream) {
@@ -311,20 +388,29 @@ public final class RogHardwareGuard {
                             try {
                                 String norm = MacNormalizer.normalize(rawMac);
                                 if (!MacNormalizer.isZeroOrBroadcast(norm)) {
-                                    entries.add(new NicEntry(ifaceName, norm));
+                                    byName.put(ifaceName, new NicEntry(ifaceName, norm));
                                 }
                             } catch (IllegalArgumentException ignored) {
-                                // Skip non-Ethernet tunnel/pseudo interfaces without 48-bit MACs.
                             }
                         }
                     }
                 } catch (IOException ignored) {
-                    // Fall through to JDK NetworkInterface fallback if sysfs enumeration fails.
                 }
             }
-            if (entries.isEmpty()) {
-                entries.addAll(readFallbackJavaNetworkInterfaces());
+            if (byName.isEmpty() && isDarwin()) {
+                String ifconfigOut = BoundedProcessRunner
+                        .runForSuccessStdout(List.of("ifconfig"), 1_500L)
+                        .orElse("");
+                for (NicEntry nic : parseMacOsIfconfigNics(ifconfigOut)) {
+                    byName.putIfAbsent(nic.interfaceName(), nic);
+                }
             }
+            if (byName.isEmpty()) {
+                for (NicEntry nic : readFallbackJavaNetworkInterfaces()) {
+                    byName.putIfAbsent(nic.interfaceName(), nic);
+                }
+            }
+            List<NicEntry> entries = new ArrayList<>(byName.values());
             entries.sort(Comparator.comparing(NicEntry::interfaceName));
             return Collections.unmodifiableList(entries);
         }
@@ -333,14 +419,21 @@ public final class RogHardwareGuard {
         public String readMachineId() {
             String primary = readFirstLineIfReadable(etcMachineIdPath);
             if (!primary.isEmpty()) {
-                return primary;
+                return primary.toLowerCase(Locale.ROOT);
             }
             String fallbackDbus = readFirstLineIfReadable(dbusMachineIdPath);
             if (!fallbackDbus.isEmpty()) {
-                return fallbackDbus;
+                return fallbackDbus.toLowerCase(Locale.ROOT);
             }
             if (isWindows()) {
-                return readWindowsMachineGuid();
+                String guid = queryWindowsRegistryValue(
+                        "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "MachineGuid");
+                return guid.toLowerCase(Locale.ROOT);
+            }
+            if (isDarwin()) {
+                String ioreg = queryDarwinIoregExpertDevice();
+                String uuid = parseDarwinIoregField(ioreg, "IOPlatformUUID");
+                return uuid.toLowerCase(Locale.ROOT);
             }
             return "";
         }
@@ -352,7 +445,23 @@ public final class RogHardwareGuard {
                 return linuxProduct;
             }
             if (isWindows()) {
-                return runWindowsSingleValueQuery(List.of("wmic", "csproduct", "get", "name"), "name");
+                String fromReg = queryWindowsRegistryValue(
+                        "HKLM\\HARDWARE\\DESCRIPTION\\System\\BIOS", "SystemProductName");
+                if (!fromReg.isEmpty()) {
+                    return fromReg;
+                }
+                return queryPowerShellSingleLine("(Get-CimInstance Win32_ComputerSystemProduct).Name");
+            }
+            if (isDarwin()) {
+                String ioreg = queryDarwinIoregExpertDevice();
+                String model = parseDarwinIoregField(ioreg, "model");
+                if (!model.isEmpty()) {
+                    return model;
+                }
+                return BoundedProcessRunner
+                        .runForSuccessStdout(List.of("sysctl", "-n", "hw.model"), 1_500L)
+                        .map(String::trim)
+                        .orElse("");
             }
             return "";
         }
@@ -364,13 +473,31 @@ public final class RogHardwareGuard {
                 return linuxBoard;
             }
             if (isWindows()) {
-                return runWindowsSingleValueQuery(List.of("wmic", "baseboard", "get", "product"), "product");
+                String fromReg = queryWindowsRegistryValue(
+                        "HKLM\\HARDWARE\\DESCRIPTION\\System\\BIOS", "BaseBoardProduct");
+                if (!fromReg.isEmpty()) {
+                    return fromReg;
+                }
+                return queryPowerShellSingleLine("(Get-CimInstance Win32_BaseBoard).Product");
+            }
+            if (isDarwin()) {
+                String ioreg = queryDarwinIoregExpertDevice();
+                String boardId = parseDarwinIoregField(ioreg, "board-id");
+                if (!boardId.isEmpty()) {
+                    return boardId;
+                }
+                return parseDarwinIoregField(ioreg, "model");
             }
             return "";
         }
 
         private boolean isWindows() {
             return osName().toLowerCase(Locale.ROOT).contains("win");
+        }
+
+        private boolean isDarwin() {
+            String low = osName().toLowerCase(Locale.ROOT);
+            return low.contains("mac") || low.contains("darwin");
         }
 
         private static String readFirstLineIfReadable(Path path) {
@@ -386,7 +513,6 @@ public final class RogHardwareGuard {
                     }
                 }
             } catch (IOException ignored) {
-                // Unreadable DMI/machine-id path; return empty for caller fallback.
             }
             return "";
         }
@@ -413,62 +539,112 @@ public final class RogHardwareGuard {
                     }
                 }
             } catch (IOException ignored) {
-                // Return collected entries so far.
             }
             return result;
         }
 
-        private static String readWindowsMachineGuid() {
-            String output = execCommandCapture(
-                    List.of("reg", "query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid"),
-                    1500);
-            for (String line : output.split("\\R")) {
-                String trimmed = line.trim();
-                if (trimmed.toLowerCase(Locale.ROOT).startsWith("machineguid")) {
-                    String[] parts = trimmed.split("\\s+");
-                    if (parts.length >= 3) {
-                        return parts[parts.length - 1].trim();
-                    }
-                }
-            }
-            return "";
+        private static String queryWindowsRegistryValue(String keyPath, String valueName) {
+            String out = BoundedProcessRunner
+                    .runForSuccessStdout(List.of("reg", "query", keyPath, "/v", valueName), 1_500L)
+                    .orElse("");
+            return parseWindowsRegQueryValue(out, valueName);
         }
 
-        private static String runWindowsSingleValueQuery(List<String> argv, String headerTokenLower) {
-            String output = execCommandCapture(argv, 1500);
-            for (String line : output.split("\\R")) {
+        private static String queryPowerShellSingleLine(String psExpression) {
+            String out = BoundedProcessRunner
+                    .runForSuccessStdout(
+                            List.of("powershell", "-NoProfile", "-NonInteractive", "-Command", psExpression),
+                            3_000L)
+                    .orElse("");
+            for (String line : out.split("\\R")) {
                 String trimmed = line.trim();
-                if (!trimmed.isEmpty() && !trimmed.toLowerCase(Locale.ROOT).equals(headerTokenLower)) {
+                if (!trimmed.isEmpty()) {
                     return trimmed;
                 }
             }
             return "";
         }
 
-        private static String execCommandCapture(List<String> argv, long timeoutMillis) {
-            ProcessBuilder pb = new ProcessBuilder(argv);
-            pb.redirectErrorStream(true);
-            try {
-                Process proc = pb.start();
-                byte[] outBytes;
-                try (InputStream in = proc.getInputStream()) {
-                    boolean exited = proc.waitFor(timeoutMillis, TimeUnit.MILLISECONDS);
-                    if (!exited) {
-                        proc.destroyForcibly();
-                        return "";
-                    }
-                    outBytes = in.readAllBytes();
-                }
-                if (proc.exitValue() != 0) {
-                    return "";
-                }
-                return new String(outBytes, StandardCharsets.UTF_8);
-            } catch (IOException | InterruptedException e) {
-                if (e instanceof InterruptedException) {
-                    Thread.currentThread().interrupt();
-                }
-                return "";
+        private static String queryDarwinIoregExpertDevice() {
+            return BoundedProcessRunner
+                    .runForSuccessStdout(List.of("ioreg", "-rd1", "-c", "IOPlatformExpertDevice"), 2_000L)
+                    .orElse("");
+        }
+    }
+
+    static String parseWindowsRegQueryValue(String regOutput, String valueName) {
+        if (regOutput == null || regOutput.isBlank() || valueName == null || valueName.isBlank()) {
+            return "";
+        }
+        String targetLow = valueName.trim().toLowerCase(Locale.ROOT);
+        for (String line : regOutput.split("\\R")) {
+            String trimmed = line.trim();
+            if (trimmed.isEmpty()) {
+                continue;
+            }
+            String low = trimmed.toLowerCase(Locale.ROOT);
+            if (!low.startsWith(targetLow)) {
+                continue;
+            }
+            int regTypeIdx = low.indexOf("reg_");
+            if (regTypeIdx <= 0) {
+                continue;
+            }
+            int afterTypeSpace = regTypeIdx;
+            while (afterTypeSpace < trimmed.length() && !Character.isWhitespace(trimmed.charAt(afterTypeSpace))) {
+                afterTypeSpace++;
+            }
+            String val = trimmed.substring(afterTypeSpace).trim();
+            if (!val.isEmpty()) {
+                return val;
             }
         }
+        return "";
+    }
+
+    static String parseDarwinIoregField(String ioregOutput, String fieldName) {
+        if (ioregOutput == null || ioregOutput.isBlank() || fieldName == null || fieldName.isBlank()) {
+            return "";
+        }
+        Matcher m = IOREG_KV_PATTERN.matcher(ioregOutput);
+        while (m.find()) {
+            if (fieldName.equals(m.group(1))) {
+                String val = m.group(2).trim();
+                if (!val.isEmpty()) {
+                    return val;
+                }
+            }
+        }
+        return "";
+    }
+
+    static List<NicEntry> parseMacOsIfconfigNics(String ifconfigOutput) {
+        if (ifconfigOutput == null || ifconfigOutput.isBlank()) {
+            return Collections.emptyList();
+        }
+        List<NicEntry> result = new ArrayList<>();
+        String currentIface = null;
+        for (String line : ifconfigOutput.split("\\R")) {
+            Matcher hdr = IFCONFIG_HEADER_PATTERN.matcher(line);
+            if (hdr.find()) {
+                currentIface = hdr.group(1);
+                continue;
+            }
+            if (currentIface == null || isIgnoredInterfaceName(currentIface)) {
+                continue;
+            }
+            Matcher eth = IFCONFIG_ETHER_PATTERN.matcher(line);
+            if (eth.find()) {
+                try {
+                    String norm = MacNormalizer.normalize(eth.group(1));
+                    if (!MacNormalizer.isZeroOrBroadcast(norm)) {
+                        result.add(new NicEntry(currentIface, norm));
+                    }
+                } catch (IllegalArgumentException ignored) {
+                }
+            }
+        }
+        result.sort(Comparator.comparing(NicEntry::interfaceName));
+        return result;
     }
 }

@@ -23,7 +23,9 @@ import java.util.regex.Pattern;
 /**
  * Bounded, zero-subprocess Linux {@code /proc} process-tree inspector resolving AI CLI agent
  * entrypoints ({@code agy}, {@code claude}, {@code codex}), manual {@code ?1049h} editors/pagers,
- * MCP/LSP persistent sidecars, and 15-second 0-jiffy idle child graduation.
+ * MCP/LSP persistent sidecars, multi-threaded {@code /proc/<pid>/task/<tid>/children} forks,
+ * PID-reuse-safe {@code (pid, startTimeTicks)} CPU tracking (RETRO-CARBON-09), and 15-second
+ * 0-jiffy idle child graduation.
  */
 public final class LinuxProcTreeInspector {
 
@@ -93,14 +95,15 @@ public final class LinuxProcTreeInspector {
             boolean manualAltTui,
             boolean persistentSidecar) {}
 
-    private record RawProcStat(
+    record RawProcStat(
             long pid,
             String comm,
             char state,
             long ppid,
             long pgrp,
             long tpgid,
-            long cpuJiffies) {}
+            long cpuJiffies,
+            long startTimeTicks) {}
 
     private static final class ProcNode {
         final RawProcStat stat;
@@ -117,11 +120,13 @@ public final class LinuxProcTreeInspector {
     }
 
     private static final class ChildCpuState {
+        final long startTimeTicks;
         long lastJiffies;
         long zeroDeltaSinceMs;
         boolean graduatedIdle;
 
-        ChildCpuState(long jiffies, long nowMillis) {
+        ChildCpuState(long startTimeTicks, long jiffies, long nowMillis) {
+            this.startTimeTicks = startTimeTicks;
             this.lastJiffies = jiffies;
             this.zeroDeltaSinceMs = nowMillis;
             this.graduatedIdle = false;
@@ -140,6 +145,10 @@ public final class LinuxProcTreeInspector {
         this.procRoot = Objects.requireNonNull(procRoot, "procRoot must not be null");
     }
 
+    public Path procRoot() {
+        return procRoot;
+    }
+
     public void forgetSession(String sessionId) {
         if (sessionId != null) {
             sessionChildCpuByPid.remove(sessionId);
@@ -150,24 +159,9 @@ public final class LinuxProcTreeInspector {
         if (bridgePid <= 0L || !Files.isDirectory(procRoot)) {
             return 0L;
         }
-        Path childrenFile = procRoot
-                .resolve(Long.toString(bridgePid))
-                .resolve("task")
-                .resolve(Long.toString(bridgePid))
-                .resolve("children");
-        if (Files.isReadable(childrenFile)) {
-            try {
-                String text = Files.readString(childrenFile, StandardCharsets.UTF_8).trim();
-                if (!text.isEmpty()) {
-                    for (String tok : text.split("\\s+")) {
-                        long cpid = parsePositiveLong(tok);
-                        if (cpid > 0L) {
-                            return cpid;
-                        }
-                    }
-                }
-            } catch (IOException ignored) {
-            }
+        List<Long> taskChildren = readDirectChildrenFromAllTasks(bridgePid);
+        if (taskChildren != null && !taskChildren.isEmpty()) {
+            return taskChildren.get(0);
         }
         try (DirectoryStream<Path> dirs = Files.newDirectoryStream(procRoot)) {
             for (Path entry : dirs) {
@@ -267,8 +261,9 @@ public final class LinuxProcTreeInspector {
                 boolean isActivelyExecutingState = node.stat.state == 'R' || node.stat.state == 'D';
                 liveTrackedPids.add(pid);
                 ChildCpuState tracker = cpuMap.get(pid);
-                if (tracker == null) {
-                    tracker = new ChildCpuState(node.stat.cpuJiffies, nowMillis);
+                // RETRO-CARBON-09: Key ChildCpuState on (pid, startTimeTicks) to defeat PID reuse false-idle
+                if (tracker == null || tracker.startTimeTicks != node.stat.startTimeTicks) {
+                    tracker = new ChildCpuState(node.stat.startTimeTicks, node.stat.cpuJiffies, nowMillis);
                     cpuMap.put(pid, tracker);
                 } else if (isSpawnedSubagent || isActivelyExecutingState) {
                     tracker.lastJiffies = Math.max(tracker.lastJiffies, node.stat.cpuJiffies);
@@ -330,8 +325,6 @@ public final class LinuxProcTreeInspector {
             return new ClassifiedCommand(AgentKind.NONE, base0Low, true, false);
         }
 
-        // 1. Evaluate direct agent binary match BEFORE sidecar checks so flags like `--mcp-config`
-        //    or prompts mentioning "mcp"/"lsp" never blind agent detection.
         AgentMatch directMatch = matchAgentToken(arg0, base0Low);
         if (directMatch != null) {
             return new ClassifiedCommand(directMatch.kind, directMatch.label, false, false);
@@ -546,18 +539,68 @@ public final class LinuxProcTreeInspector {
     }
 
     private List<ProcNode> collectSubtree(RawProcStat rootStat) {
-        Path rootChildren = procRoot
-                .resolve(Long.toString(rootStat.pid))
-                .resolve("task")
-                .resolve(Long.toString(rootStat.pid))
-                .resolve("children");
-        if (Files.isReadable(rootChildren)) {
+        Path rootTaskDir = procRoot.resolve(Long.toString(rootStat.pid)).resolve("task");
+        if (Files.isDirectory(rootTaskDir)) {
             List<ProcNode> fast = collectSubtreeViaTaskChildren(rootStat);
             if (fast != null) {
                 return fast;
             }
         }
         return collectSubtreeViaProcScan(rootStat);
+    }
+
+    /**
+     * Unions child PIDs across every {@code /proc/<pid>/task/<tid>/children} thread entry
+     * (RETRO-CARBON-09) so tools spawned by worker threads in Node.js, Go, Tokio, JVM, or Python
+     * runtimes are never missed. Returns {@code null} if {@code task} is absent or an existing
+     * thread's {@code children} file is unreadable (e.g. setuid boundary) so the caller falls back
+     * to a full {@code /proc} PPID scan.
+     */
+    private List<Long> readDirectChildrenFromAllTasks(long pid) {
+        Path procDir = procRoot.resolve(Long.toString(pid));
+        Path taskRoot = procDir.resolve("task");
+        if (!Files.isDirectory(taskRoot)) {
+            return Files.exists(procDir) ? null : Collections.emptyList();
+        }
+        List<Long> children = new ArrayList<>(4);
+        boolean sawTask = false;
+        try (DirectoryStream<Path> tidStream = Files.newDirectoryStream(taskRoot)) {
+            for (Path tidDir : tidStream) {
+                long tid = parsePositiveLong(tidDir.getFileName().toString());
+                if (tid <= 0L) {
+                    continue;
+                }
+                sawTask = true;
+                Path chPath = tidDir.resolve("children");
+                if (!Files.isReadable(chPath)) {
+                    if (Files.exists(tidDir)) {
+                        return null;
+                    }
+                    continue;
+                }
+                try {
+                    String raw = Files.readString(chPath, StandardCharsets.UTF_8).trim();
+                    if (!raw.isEmpty()) {
+                        for (String tok : raw.split("\\s+")) {
+                            long cpid = parsePositiveLong(tok);
+                            if (cpid > 0L && !children.contains(cpid)) {
+                                children.add(cpid);
+                            }
+                        }
+                    }
+                } catch (IOException e) {
+                    if (Files.exists(tidDir)) {
+                        return null;
+                    }
+                }
+            }
+        } catch (IOException e) {
+            return Files.exists(procDir) ? null : Collections.emptyList();
+        }
+        if (!sawTask && Files.exists(procDir)) {
+            return null;
+        }
+        return children;
     }
 
     private List<ProcNode> collectSubtreeViaTaskChildren(RawProcStat rootStat) {
@@ -576,33 +619,16 @@ public final class LinuxProcTreeInspector {
             if (depth >= MAX_TREE_DEPTH) {
                 continue;
             }
-            Path procDir = procRoot.resolve(Long.toString(st.pid));
-            Path chPath = procDir
-                    .resolve("task")
-                    .resolve(Long.toString(st.pid))
-                    .resolve("children");
-            if (!Files.isReadable(chPath)) {
-                if (Files.exists(procDir)) {
-                    return null;
-                }
-                continue;
+            List<Long> childPids = readDirectChildrenFromAllTasks(st.pid);
+            if (childPids == null) {
+                return null;
             }
-            try {
-                String raw = Files.readString(chPath, StandardCharsets.UTF_8).trim();
-                if (!raw.isEmpty()) {
-                    for (String tok : raw.split("\\s+")) {
-                        long cpid = parsePositiveLong(tok);
-                        if (cpid > 0L && visited.add(cpid)) {
-                            RawProcStat childStat = readStat(cpid);
-                            if (childStat != null) {
-                                queue.addLast(Map.entry(childStat, depth + 1));
-                            }
-                        }
+            for (Long cpid : childPids) {
+                if (cpid > 0L && visited.add(cpid)) {
+                    RawProcStat childStat = readStat(cpid);
+                    if (childStat != null) {
+                        queue.addLast(Map.entry(childStat, depth + 1));
                     }
-                }
-            } catch (IOException e) {
-                if (Files.exists(procDir)) {
-                    return null;
                 }
             }
         }
@@ -690,27 +716,36 @@ public final class LinuxProcTreeInspector {
         }
         try {
             String line = Files.readString(statPath, StandardCharsets.UTF_8).trim();
-            int openParen = line.indexOf('(');
-            int closeParen = line.lastIndexOf(')');
-            if (openParen < 0 || closeParen <= openParen || closeParen + 2 >= line.length()) {
-                return null;
-            }
-            String comm = line.substring(openParen + 1, closeParen);
-            String after = line.substring(closeParen + 1).trim();
-            String[] f = after.split("\\s+");
-            if (f.length < 13) {
-                return null;
-            }
-            char state = f[0].isEmpty() ? 'S' : f[0].charAt(0);
-            long ppid = parseSignedLong(f[1], 0L);
-            long pgrp = parseSignedLong(f[2], 0L);
-            long tpgid = parseSignedLong(f[5], -1L);
-            long utime = parseSignedLong(f[11], 0L);
-            long stime = parseSignedLong(f[12], 0L);
-            return new RawProcStat(pid, comm, state, ppid, pgrp, tpgid, Math.max(0L, utime + stime));
+            return parseProcStatContent(pid, line);
         } catch (IOException e) {
             return null;
         }
+    }
+
+    static RawProcStat parseProcStatContent(long pid, String line) {
+        if (line == null || line.isEmpty()) {
+            return null;
+        }
+        int openParen = line.indexOf('(');
+        int closeParen = line.lastIndexOf(')');
+        if (openParen < 0 || closeParen <= openParen || closeParen + 2 >= line.length()) {
+            return null;
+        }
+        String comm = line.substring(openParen + 1, closeParen);
+        String after = line.substring(closeParen + 1).trim();
+        String[] f = after.split("\\s+");
+        if (f.length < 13) {
+            return null;
+        }
+        char state = f[0].isEmpty() ? 'S' : f[0].charAt(0);
+        long ppid = parseSignedLong(f[1], 0L);
+        long pgrp = parseSignedLong(f[2], 0L);
+        long tpgid = parseSignedLong(f[5], -1L);
+        long utime = parseSignedLong(f[11], 0L);
+        long stime = parseSignedLong(f[12], 0L);
+        // Field 22 of /proc/<pid>/stat is index 19 after "(comm)"
+        long startTimeTicks = (f.length > 19) ? parseSignedLong(f[19], 0L) : 0L;
+        return new RawProcStat(pid, comm, state, ppid, pgrp, tpgid, Math.max(0L, utime + stime), startTimeTicks);
     }
 
     private List<String> readCmdline(long pid, String fallbackComm) {
@@ -765,7 +800,7 @@ public final class LinuxProcTreeInspector {
         return name;
     }
 
-    private static long parsePositiveLong(String s) {
+    static long parsePositiveLong(String s) {
         if (s == null || s.isEmpty()) {
             return -1L;
         }
@@ -775,7 +810,11 @@ public final class LinuxProcTreeInspector {
             if (c < '0' || c > '9') {
                 return -1L;
             }
-            acc = acc * 10L + (c - '0');
+            int digit = c - '0';
+            if (acc > (Long.MAX_VALUE - digit) / 10L) {
+                return -1L;
+            }
+            acc = acc * 10L + digit;
         }
         return acc;
     }

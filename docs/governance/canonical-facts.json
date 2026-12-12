@@ -1,0 +1,41 @@
+{
+  "schema_version": "1.0",
+  "release_version": "3.5.0",
+  "android_package": "io.shafthq.rogterm.android",
+  "android_version_code": 12,
+  "java_release": 17,
+  "android_min_sdk": 29,
+  "android_target_sdk": 35,
+  "pbkdf2_default_iterations": 210000,
+  "pbkdf2_min_iterations": 210000,
+  "pbkdf2_max_iterations": 2000000,
+  "scrollback_buffer_bytes": 2097152,
+  "initial_tail_replay_bytes": 262144,
+  "oidc_clock_skew_seconds": 30,
+  "jwks_unknown_kid_cooldown_seconds": 30,
+  "oauth_scopes": "openid email profile",
+  "terminal_min_cols": 20,
+  "terminal_max_cols": 240,
+  "terminal_min_rows": 5,
+  "terminal_max_rows": 200,
+  "forbidden_git_globs": [
+    ".rogterm-secrets/**",
+    "**/*.p12",
+    "**/*.pfx",
+    "**/*.jks",
+    "**/*.keystore",
+    "**/rogterm-lock.properties",
+    "lock-bundle*.json",
+    "pairing.yaml",
+    "devices.json"
+  ],
+  "security_component_map": {
+    "GATE_0_HOST": "RogHardwareGuard",
+    "GATE_1_LAN": "KernelArpMacGate",
+    "GATE_2_MTLS": "PinnedMtlsFactory",
+    "GATE_2_E2EE": "PinnedEcdhE2eeChannel",
+    "GATE_3_SERVER_OIDC": "GoogleOidcVerifier",
+    "GATE_3_CLIENT_VAULT": "PhoneDeviceGuard",
+    "PTY_MULTIPLEXER": "PtySessionManager"
+  }
+}

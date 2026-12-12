@@ -8,6 +8,10 @@ import io.shafthq.rogterm.core.EncryptedRendezvousBeacon;
 import io.shafthq.rogterm.core.LockHashEngine;
 import io.shafthq.rogterm.core.PinnedEcdhE2eeChannel;
 import io.shafthq.rogterm.core.PinnedMtlsFactory;
+import io.shafthq.rogterm.core.SessionSummary;
+import io.shafthq.rogterm.core.StrictJson;
+import io.shafthq.rogterm.core.WsEnvelope;
+import io.shafthq.rogterm.core.WsEnvelopeCodec;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
@@ -26,10 +30,12 @@ import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -37,21 +43,25 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
-import org.json.JSONArray;
-import org.json.JSONException;
-import org.json.JSONObject;
 
 /**
- * Pure-Java RFC 6455 WebSocket client over SPKI-pinned TLS 1.3 mTLS ({@link PinnedMtlsFactory}).
- * Performs mutual AUTH_HELLO / AUTH_OK ROG MAC proof verification, manages session multiplexer
- * messages, auto-reconnects with exponential backoff, detects silent 5G half-open blackholes within
- * 45s, deduplicates reconnect scrollback replays per generation, and coalesces UI updates at 16ms.
+ * Pure-Java RFC 6455 WebSocket client over SPKI-pinned TLS 1.3 mTLS ({@link PinnedMtlsFactory})
+ * and zero-trust E2EE relay tunnels ({@link PinnedEcdhE2eeChannel}).
+ *
+ * <p>Implements dual LAN vs discovered {@code wss://} endpoint failover, cellular fast-path
+ * LAN-probe bypass, {@link WsEnvelopeCodec} framing with {@code resumeWatermarks} +
+ * {@code lastAlertSeq} delta catch-up, {@code SESSION_RENAME}, {@code SERVER_HEALTH_REQUEST},
+ * generation-locked session reconciliation, chained close-frame socket teardown, and an 8 KiB
+ * zero-allocation masked write buffer.
  */
 public final class MtlsWsClient implements AutoCloseable {
 
@@ -59,14 +69,15 @@ public final class MtlsWsClient implements AutoCloseable {
     private static final String WS_PATH = "/rogterm/ws";
     private static final int CONNECT_TIMEOUT_MS = 10_000;
     public static final int FOREGROUND_PING_INTERVAL_SECONDS = 25;
-    public static final int FOREGROUND_READ_TIMEOUT_MS = 45_000; // 45s read timeout backed by 25s PING/PONG
+    public static final int FOREGROUND_READ_TIMEOUT_MS = 45_000;
     public static final int QUIET_WATCH_PING_INTERVAL_SECONDS = 45;
-    public static final int QUIET_WATCH_READ_TIMEOUT_MS = 95_000; // 95s read timeout backed by 45s PING/PONG
+    public static final int QUIET_WATCH_READ_TIMEOUT_MS = 95_000;
     private static final int SOCKET_READ_TIMEOUT_MS = FOREGROUND_READ_TIMEOUT_MS;
     private static final int MAX_FRAME_PAYLOAD_BYTES = 4 * 1024 * 1024;
     public static final int MAX_SESSION_INPUT_CHUNK_UTF8_BYTES = 4_096;
     private static final long SESSION_INPUT_CHUNK_PACE_NANOS = 2_000_000L;
     private static final long FRAME_COALESCE_MS = 16L;
+    private static final int MASK_SCRATCH_BUFFER_BYTES = 8_192;
 
     private static final int OPCODE_CONTINUATION = 0x0;
     private static final int OPCODE_TEXT = 0x1;
@@ -93,6 +104,14 @@ public final class MtlsWsClient implements AutoCloseable {
         default void onSessionAlert(SessionAlertEvent alert) {}
 
         default void onUserSentInput(String sessionId) {}
+
+        default void onServerClockSample(long serverTimestampMs, long clientWallNowMs) {}
+
+        default void onServerHealth(
+                long serverTimestampMs, WsEnvelope.ServerHealthSnapshot health) {}
+
+        default void onServerCustomTitleSynced(
+                String sessionId, String customTitle, boolean customTitleLocked) {}
     }
 
     public record SessionAlertEvent(
@@ -115,6 +134,8 @@ public final class MtlsWsClient implements AutoCloseable {
 
     private final Map<String, TerminalSessionModel> sessionsById =
             Collections.synchronizedMap(new LinkedHashMap<>());
+    private final Set<String> pendingOfflineCatchupIds =
+            Collections.synchronizedSet(new HashSet<>());
 
     private final AtomicBoolean desiredConnected = new AtomicBoolean(false);
     private final AtomicBoolean authenticated = new AtomicBoolean(false);
@@ -146,18 +167,30 @@ public final class MtlsWsClient implements AutoCloseable {
         final Socket socket;
         final OutputStream out;
         final PinnedEcdhE2eeChannel e2ee;
+        final boolean e2eeRelay;
+        final String connectedEndpointLabel;
 
-        ActiveTransport(long generation, Socket socket, OutputStream out, PinnedEcdhE2eeChannel e2ee) {
+        ActiveTransport(
+                long generation,
+                Socket socket,
+                OutputStream out,
+                PinnedEcdhE2eeChannel e2ee,
+                boolean e2eeRelay,
+                String connectedEndpointLabel) {
             this.generation = generation;
             this.socket = socket;
             this.out = out;
             this.e2ee = e2ee;
+            this.e2eeRelay = e2eeRelay;
+            this.connectedEndpointLabel =
+                    connectedEndpointLabel == null ? "" : connectedEndpointLabel;
         }
     }
 
     private final Object socketWriteLock = new Object();
-    private final java.util.concurrent.atomic.AtomicLong connectionGeneration =
-            new java.util.concurrent.atomic.AtomicLong(0L);
+    private final byte[] maskScratchBuffer = new byte[MASK_SCRATCH_BUFFER_BYTES];
+    private final byte[] maskKeyScratch = new byte[4];
+    private final AtomicLong connectionGeneration = new AtomicLong(0L);
     private volatile ActiveTransport activeTransport;
     private volatile Socket activeSocket;
     private volatile long lastInboundFrameNanos = System.nanoTime();
@@ -166,6 +199,10 @@ public final class MtlsWsClient implements AutoCloseable {
     private volatile int viewportRows = 24;
     private volatile long lastOutboundPingElapsedMs = -1L;
     private volatile long lastPingRttMs = -1L;
+    private volatile int configuredForegroundPingSec = FOREGROUND_PING_INTERVAL_SECONDS;
+    private volatile BooleanSupplier cellularOnlyNetworkProbe = () -> false;
+    private volatile LongSupplier lastAlertSeqSupplier = () -> 0L;
+
     private static final Predicate<TerminalSessionModel> DEFAULT_AUTO_VIEWPORT_RESIZE_PREDICATE =
             s -> !s.isDesktopSharedSession() || s.isMobilePtySynced();
 
@@ -173,18 +210,18 @@ public final class MtlsWsClient implements AutoCloseable {
     private volatile boolean quietWatchMode = false;
     private volatile boolean alertsMuted = false;
     private volatile List<String> watchedSessionIds = Collections.emptyList();
-    private final java.util.concurrent.atomic.AtomicLong watchRequestSeq =
-            new java.util.concurrent.atomic.AtomicLong(0L);
+    private final AtomicLong requestSeq = new AtomicLong(0L);
     private volatile Predicate<TerminalSessionModel> allowAutoViewportResize =
             DEFAULT_AUTO_VIEWPORT_RESIZE_PREDICATE;
 
-    private final Runnable coalescedUiDispatch = new Runnable() {
-        @Override
-        public void run() {
-            uiFrameScheduled.set(false);
-            listener.onTerminalFrameBatch();
-        }
-    };
+    private final Runnable coalescedUiDispatch =
+            new Runnable() {
+                @Override
+                public void run() {
+                    uiFrameScheduled.set(false);
+                    listener.onTerminalFrameBatch();
+                }
+            };
 
     public MtlsWsClient(
             AndroidLockConfig config,
@@ -197,6 +234,42 @@ public final class MtlsWsClient implements AutoCloseable {
         this.listener = listener;
     }
 
+    public void setCellularOnlyNetworkProbe(BooleanSupplier probe) {
+        this.cellularOnlyNetworkProbe = (probe != null) ? probe : () -> false;
+    }
+
+    public void setLastAlertSeqSupplier(LongSupplier supplier) {
+        this.lastAlertSeqSupplier = (supplier != null) ? supplier : () -> 0L;
+    }
+
+    public void setForegroundPingIntervalSeconds(int seconds) {
+        int clamped = Math.max(15, Math.min(60, seconds));
+        boolean changed = (this.configuredForegroundPingSec != clamped);
+        this.configuredForegroundPingSec = clamped;
+        if (changed && authenticated.get() && !quietWatchMode) {
+            synchronized (this) {
+                if (authenticated.get() && !quietWatchMode) {
+                    startKeepalivePing(connectionGeneration.get(), clamped);
+                }
+            }
+        }
+    }
+
+    public int foregroundPingIntervalSeconds() {
+        return configuredForegroundPingSec;
+    }
+
+    public String activeTransportSummary() {
+        ActiveTransport tp = this.activeTransport;
+        if (!authenticated.get() || tp == null) {
+            return handshakeInFlight ? "Handshaking TLS 1.3…" : "Offline";
+        }
+        String mode = tp.e2eeRelay ? "Internet E2EE Relay" : "Direct LAN mTLS 1.3";
+        return tp.connectedEndpointLabel.isEmpty()
+                ? mode
+                : (mode + " (" + tp.connectedEndpointLabel + ")");
+    }
+
     public synchronized void connect() {
         desiredConnected.set(true);
         cancelScheduledReconnect();
@@ -206,11 +279,10 @@ public final class MtlsWsClient implements AutoCloseable {
         }
         if (authenticated.get() && cur != null && cur.socket != null && !cur.socket.isClosed()) {
             long idleNanos = System.nanoTime() - lastInboundFrameNanos;
-            long staleThresholdNanos = TimeUnit.MILLISECONDS.toNanos(FOREGROUND_READ_TIMEOUT_MS);
+            long staleThresholdNanos = TimeUnit.MILLISECONDS.toNanos(effectiveReadTimeoutMs());
             if (idleNanos <= staleThresholdNanos) {
                 return;
             }
-            // Socket went silent past foreground read timeout (e.g. Doze/network switch); reconnect cleanly.
         }
         startConnectionAttempt();
     }
@@ -224,13 +296,24 @@ public final class MtlsWsClient implements AutoCloseable {
 
     public synchronized void disconnect() {
         connectionGeneration.incrementAndGet();
+        pendingOfflineCatchupIds.clear();
         handshakeInFlight = false;
         desiredConnected.set(false);
         authenticated.set(false);
         cancelScheduledReconnect();
         cancelKeepalive();
-        sendCloseFrameAsync();
-        closeActiveSocketQuietly();
+        markAllSessionsDisconnected();
+        sendCloseFrameAndCloseSocketChained();
+    }
+
+    private void markAllSessionsDisconnected() {
+        synchronized (sessionsById) {
+            for (TerminalSessionModel model : sessionsById.values()) {
+                if (model != null) {
+                    model.onTransportDisconnected();
+                }
+            }
+        }
     }
 
     synchronized boolean isHandshakeInFlight() {
@@ -289,11 +372,14 @@ public final class MtlsWsClient implements AutoCloseable {
     }
 
     public int effectiveReadTimeoutMs() {
-        return quietWatchMode ? QUIET_WATCH_READ_TIMEOUT_MS : FOREGROUND_READ_TIMEOUT_MS;
+        if (quietWatchMode) {
+            return QUIET_WATCH_READ_TIMEOUT_MS;
+        }
+        return Math.max(FOREGROUND_READ_TIMEOUT_MS, (configuredForegroundPingSec * 2 + 10) * 1000);
     }
 
     public long effectivePingIntervalSeconds() {
-        return quietWatchMode ? QUIET_WATCH_PING_INTERVAL_SECONDS : FOREGROUND_PING_INTERVAL_SECONDS;
+        return quietWatchMode ? QUIET_WATCH_PING_INTERVAL_SECONDS : configuredForegroundPingSec;
     }
 
     public void setQuietWatchMode(boolean quiet, List<String> requestedWatchedSessionIds) {
@@ -358,22 +444,11 @@ public final class MtlsWsClient implements AutoCloseable {
         return Collections.unmodifiableList(out);
     }
 
-    private JSONObject buildWatchModeSetEnvelope(boolean quiet, List<String> watchedIds) {
-        JSONObject msg = new JSONObject();
-        try {
-            msg.put("type", "WATCH_MODE_SET");
-            msg.put("requestId", "watch-" + watchRequestSeq.incrementAndGet());
-            msg.put("quiet", quiet);
-            JSONArray arr = new JSONArray();
-            if (watchedIds != null) {
-                for (String id : watchedIds) {
-                    arr.put(id);
-                }
-            }
-            msg.put("watchedSessionIds", arr);
-        } catch (JSONException ignored) {
-        }
-        return msg;
+    private WsEnvelope buildWatchModeSetEnvelope(boolean quiet, List<String> watchedIds) {
+        return WsEnvelope.watchModeSet(
+                "watch-" + requestSeq.incrementAndGet(),
+                quiet,
+                watchedIds != null ? watchedIds : Collections.emptyList());
     }
 
     private void sendWatchModeSetAsync(boolean quiet, List<String> watchedIds) {
@@ -381,19 +456,17 @@ public final class MtlsWsClient implements AutoCloseable {
         if (!authenticated.get() || tp == null) {
             return;
         }
-        enqueueJsonFrameIfConnected(buildWatchModeSetEnvelope(quiet, watchedIds));
+        enqueueEnvelopeIfConnected(buildWatchModeSetEnvelope(quiet, watchedIds));
     }
 
-    public void setAllowAutoViewportResize(
-            Predicate<TerminalSessionModel> allowResizePredicate) {
+    public void setAllowAutoViewportResize(Predicate<TerminalSessionModel> allowResizePredicate) {
         this.allowAutoViewportResize =
                 (allowResizePredicate != null)
                         ? allowResizePredicate
                         : DEFAULT_AUTO_VIEWPORT_RESIZE_PREDICATE;
     }
 
-    public void clearAllowAutoViewportResize(
-            Predicate<TerminalSessionModel> expectedGuard) {
+    public void clearAllowAutoViewportResize(Predicate<TerminalSessionModel> expectedGuard) {
         if (expectedGuard == null || this.allowAutoViewportResize == expectedGuard) {
             this.allowAutoViewportResize = DEFAULT_AUTO_VIEWPORT_RESIZE_PREDICATE;
         }
@@ -409,8 +482,7 @@ public final class MtlsWsClient implements AutoCloseable {
         }
     }
 
-    public void restoreCachedSessions(
-            List<TerminalSessionDiskCache.CachedSessionEntry> entries) {
+    public void restoreCachedSessions(List<TerminalSessionDiskCache.CachedSessionEntry> entries) {
         if (entries == null || entries.isEmpty() || authenticated.get()) {
             return;
         }
@@ -426,6 +498,9 @@ public final class MtlsWsClient implements AutoCloseable {
                 }
                 int cols = TerminalSessionDiskCache.sanitizeCols(entry.serverCols());
                 int rows = TerminalSessionDiskCache.sanitizeRows(entry.serverRows());
+                byte[] tail = entry.rawAnsiTail();
+                boolean partialDiskRestore =
+                        isPartialDiskSnapshot(entry.outputWatermark(), tail);
                 TerminalSessionModel model =
                         new TerminalSessionModel(
                                 entry.sessionId(),
@@ -435,12 +510,12 @@ public final class MtlsWsClient implements AutoCloseable {
                                 entry.shell(),
                                 entry.running(),
                                 entry.exitCode(),
-                                true,
+                                partialDiskRestore,
                                 cols,
                                 rows);
                 model.setCachedOfflineSnapshot(true);
                 model.setMobilePtySynced(false);
-                byte[] tail = entry.rawAnsiTail();
+                model.updateOutputWatermark(entry.outputWatermark());
                 if (tail != null && tail.length > 0) {
                     model.seedCachedRawAnsiTail(tail);
                 }
@@ -471,21 +546,44 @@ public final class MtlsWsClient implements AutoCloseable {
         if (sessionId == null) {
             return;
         }
-        TerminalSessionModel existing = sessionsById.get(sessionId);
-        if (existing != null && !existing.running()) {
-            sessionsById.remove(sessionId);
+        boolean removed = false;
+        synchronized (sessionsById) {
+            TerminalSessionModel existing = sessionsById.get(sessionId);
+            if (existing != null && !existing.running()) {
+                sessionsById.remove(sessionId);
+                removed = true;
+            }
+        }
+        if (removed) {
             notifySessionsUpdated(null);
         }
     }
 
     public void requestSessionList() {
-        try {
-            JSONObject msg = new JSONObject();
-            msg.put("type", "SESSION_LIST");
-            enqueueJsonFrame(msg);
-        } catch (JSONException ignored) {
-            // Static keys only.
+        enqueueEnvelope(
+                WsEnvelope.builder(WsEnvelope.TYPE_SESSION_LIST)
+                        .requestId("list-" + requestSeq.incrementAndGet())
+                        .build());
+    }
+
+    public void requestServerHealth() {
+        enqueueEnvelopeIfConnected(
+                WsEnvelope.serverHealthRequest("health-" + requestSeq.incrementAndGet()));
+    }
+
+    public void sendSessionRename(String sessionId, String customTitle) {
+        if (sessionId == null || sessionId.trim().isEmpty()) {
+            return;
         }
+        String cleanSid = sessionId.trim();
+        String safeTitle = customTitle == null ? "" : customTitle.trim();
+        TerminalSessionModel local = sessionsById.get(cleanSid);
+        if (local != null) {
+            local.setCustomTitleLocal(safeTitle);
+        }
+        enqueueEnvelopeIfConnected(
+                WsEnvelope.sessionRename(
+                        "rename-" + requestSeq.incrementAndGet(), cleanSid, safeTitle));
     }
 
     public void startSession(
@@ -494,36 +592,34 @@ public final class MtlsWsClient implements AutoCloseable {
     }
 
     public void startSession(
-            String title, String cwd, String shell, String backend, boolean headed, int cols, int rows) {
-        try {
-            JSONObject msg = new JSONObject();
-            msg.put("type", "SESSION_START");
-            msg.put("title", title == null ? "" : title);
-            msg.put("cwd", cwd == null ? "" : cwd);
-            msg.put("shell", shell == null ? "" : shell);
-            msg.put("backend", backend == null ? (headed ? "tmux" : "PTY") : backend);
-            msg.put("headed", headed);
-            msg.put("cols", Math.max(20, cols));
-            msg.put("rows", Math.max(5, rows));
-            enqueueJsonFrame(msg);
-        } catch (JSONException e) {
-            postProtocolError("Failed to encode SESSION_START");
-        }
+            String title,
+            String cwd,
+            String shell,
+            String backend,
+            boolean headed,
+            int cols,
+            int rows) {
+        WsEnvelope env =
+                WsEnvelope.builder(WsEnvelope.TYPE_SESSION_START)
+                        .requestId("start-" + requestSeq.incrementAndGet())
+                        .title(title == null ? "" : title)
+                        .cwd(cwd == null ? "" : cwd)
+                        .shell(shell == null ? "" : shell)
+                        .backend(backend == null ? (headed ? "tmux" : "PTY") : backend)
+                        .headed(headed)
+                        .cols(ViewportMetricsCalculator.clampCols(cols))
+                        .rows(ViewportMetricsCalculator.clampRows(rows))
+                        .build();
+        enqueueEnvelope(env);
     }
 
     public void stopSession(String sessionId, boolean forceKill) {
         if (sessionId == null || sessionId.isEmpty()) {
             return;
         }
-        try {
-            JSONObject msg = new JSONObject();
-            msg.put("type", "SESSION_STOP");
-            msg.put("sessionId", sessionId);
-            msg.put("force", forceKill);
-            enqueueJsonFrame(msg);
-        } catch (JSONException e) {
-            postProtocolError("Failed to encode SESSION_STOP");
-        }
+        enqueueEnvelope(
+                WsEnvelope.sessionStop(
+                        "stop-" + requestSeq.incrementAndGet(), sessionId, forceKill));
     }
 
     /**
@@ -534,8 +630,7 @@ public final class MtlsWsClient implements AutoCloseable {
         if (data == null || data.isEmpty()) {
             return Collections.emptyList();
         }
-        return splitUtf8CodepointSafeChunks(
-                data.getBytes(StandardCharsets.UTF_8), maxChunkBytes);
+        return splitUtf8CodepointSafeChunks(data.getBytes(StandardCharsets.UTF_8), maxChunkBytes);
     }
 
     public static List<byte[]> splitUtf8Chunks(byte[] utf8, int maxChunkBytes) {
@@ -566,13 +661,10 @@ public final class MtlsWsClient implements AutoCloseable {
         return chunks;
     }
 
-    private static String buildSessionInputJson(String sessionId, byte[] utf8Chunk)
-            throws JSONException {
-        JSONObject msg = new JSONObject();
-        msg.put("type", "SESSION_INPUT");
-        msg.put("sessionId", sessionId);
-        msg.put("dataBase64", Base64.encodeToString(utf8Chunk, Base64.NO_WRAP));
-        return msg.toString();
+    private String buildSessionInputJson(String sessionId, byte[] utf8Chunk) {
+        return WsEnvelopeCodec.encode(
+                WsEnvelope.sessionInput(
+                        "in-" + requestSeq.incrementAndGet(), sessionId, utf8Chunk));
     }
 
     public void sendInput(String sessionId, String data) {
@@ -581,7 +673,7 @@ public final class MtlsWsClient implements AutoCloseable {
         }
         final ActiveTransport tp = this.activeTransport;
         if (!authenticated.get() || tp == null) {
-            postProtocolError("Not connected to ROG mTLS endpoint");
+            postProtocolError("Not connected to workstation mTLS endpoint");
             return;
         }
         final byte[] utf8 = data.getBytes(StandardCharsets.UTF_8);
@@ -590,13 +682,7 @@ public final class MtlsWsClient implements AutoCloseable {
         }
         notifyUserSentInput(sessionId);
         if (utf8.length <= MAX_SESSION_INPUT_CHUNK_UTF8_BYTES) {
-            final String plainJson;
-            try {
-                plainJson = buildSessionInputJson(sessionId, utf8);
-            } catch (JSONException e) {
-                postProtocolError("Failed to encode SESSION_INPUT");
-                return;
-            }
+            final String plainJson = buildSessionInputJson(sessionId, utf8);
             safeExecute(
                     writeExecutor,
                     () -> {
@@ -619,13 +705,8 @@ public final class MtlsWsClient implements AutoCloseable {
         final List<byte[]> chunks =
                 splitUtf8CodepointSafeChunks(utf8, MAX_SESSION_INPUT_CHUNK_UTF8_BYTES);
         final List<String> jsonFrames = new ArrayList<>(chunks.size());
-        try {
-            for (int i = 0, n = chunks.size(); i < n; i++) {
-                jsonFrames.add(buildSessionInputJson(sessionId, chunks.get(i)));
-            }
-        } catch (JSONException e) {
-            postProtocolError("Failed to encode chunked SESSION_INPUT");
-            return;
+        for (int i = 0, n = chunks.size(); i < n; i++) {
+            jsonFrames.add(buildSessionInputJson(sessionId, chunks.get(i)));
         }
 
         safeExecute(
@@ -662,10 +743,10 @@ public final class MtlsWsClient implements AutoCloseable {
 
     public void updateViewportDimensions(int cols, int rows) {
         if (cols > 0) {
-            this.viewportCols = Math.max(20, cols);
+            this.viewportCols = ViewportMetricsCalculator.clampCols(cols);
         }
         if (rows > 0) {
-            this.viewportRows = Math.max(5, rows);
+            this.viewportRows = ViewportMetricsCalculator.clampRows(rows);
         }
     }
 
@@ -674,19 +755,20 @@ public final class MtlsWsClient implements AutoCloseable {
             return;
         }
         TerminalSessionModel local = sessionsById.get(sessionId);
+        Long resumeWatermark = null;
         if (local != null) {
             if (local.hasRequestedFullHistory()) {
                 return;
             }
-            local.armExplicitAttachReplay();
+            if (!local.partialReplay() && local.outputWatermark() > 0L) {
+                resumeWatermark = local.outputWatermark();
+            } else {
+                local.armExplicitAttachReplay();
+            }
         }
-        try {
-            JSONObject msg = new JSONObject();
-            msg.put("type", "SESSION_ATTACH");
-            msg.put("sessionId", sessionId);
-            enqueueJsonFrame(msg);
-        } catch (JSONException ignored) {
-        }
+        enqueueEnvelope(
+                WsEnvelope.sessionAttachWithWatermark(
+                        "attach-" + requestSeq.incrementAndGet(), sessionId, resumeWatermark));
     }
 
     public void releaseSessionSizeConstraint(String sessionId) {
@@ -702,22 +784,18 @@ public final class MtlsWsClient implements AutoCloseable {
         if (!authenticated.get()) {
             return;
         }
-        try {
-            JSONObject msg = new JSONObject();
-            msg.put("type", "SESSION_DETACH");
-            msg.put("sessionId", sessionId);
-            enqueueJsonFrame(msg);
-        } catch (JSONException ignored) {
-        }
+        enqueueEnvelopeIfConnected(
+                WsEnvelope.sessionDetach("detach-" + requestSeq.incrementAndGet(), sessionId));
     }
 
-    public void resizeSessionAsync(final String sessionId, final int cols, final int rows, final boolean sendToServer) {
+    public void resizeSessionAsync(
+            final String sessionId, final int cols, final int rows, final boolean sendToServer) {
         updateViewportDimensions(cols, rows);
         if (sessionId == null || sessionId.isEmpty()) {
             return;
         }
-        final int safeC = Math.max(20, cols);
-        final int safeR = Math.max(5, rows);
+        final int safeC = ViewportMetricsCalculator.clampCols(cols);
+        final int safeR = ViewportMetricsCalculator.clampRows(rows);
         final TerminalSessionModel local = sessionsById.get(sessionId);
         if (local != null && !local.isReplayInProgress()) {
             if (local.resizeBufferImmediateAndScheduleCold(
@@ -731,15 +809,9 @@ public final class MtlsWsClient implements AutoCloseable {
         if (!sendToServer || !authenticated.get()) {
             return;
         }
-        try {
-            JSONObject msg = new JSONObject();
-            msg.put("type", "SESSION_RESIZE");
-            msg.put("sessionId", sessionId);
-            msg.put("cols", safeC);
-            msg.put("rows", safeR);
-            enqueueJsonFrame(msg);
-        } catch (JSONException ignored) {
-        }
+        enqueueEnvelopeIfConnected(
+                WsEnvelope.sessionResize(
+                        "resize-" + requestSeq.incrementAndGet(), sessionId, safeC, safeR));
     }
 
     public void resizeSession(String sessionId, int cols, int rows) {
@@ -769,7 +841,6 @@ public final class MtlsWsClient implements AutoCloseable {
                         try {
                             task.run();
                         } catch (Throwable ignored) {
-                            // Prevent unexpected worker runtime fault from killing process.
                         }
                     });
             return true;
@@ -787,7 +858,6 @@ public final class MtlsWsClient implements AutoCloseable {
             try {
                 next.run();
             } catch (Throwable ignored) {
-                // Guard background cold reflow thread against transient buffer/runtime exceptions.
             }
         }
     }
@@ -802,15 +872,9 @@ public final class MtlsWsClient implements AutoCloseable {
         if (sessionId == null || sessionId.isEmpty() || signalName == null) {
             return;
         }
-        try {
-            JSONObject msg = new JSONObject();
-            msg.put("type", "SESSION_SIGNAL");
-            msg.put("sessionId", sessionId);
-            msg.put("signal", signalName);
-            enqueueJsonFrame(msg);
-        } catch (JSONException e) {
-            postProtocolError("Failed to encode SESSION_SIGNAL");
-        }
+        enqueueEnvelope(
+                WsEnvelope.sessionSignal(
+                        "sig-" + requestSeq.incrementAndGet(), sessionId, signalName));
     }
 
     private synchronized void startConnectionAttempt() {
@@ -821,6 +885,7 @@ public final class MtlsWsClient implements AutoCloseable {
         this.handshakeInFlight = true;
         authenticated.set(false);
         cancelKeepalive();
+        markAllSessionsDisconnected();
         closeActiveSocketQuietly();
         if (ioReaderExecutor != null) {
             ioReaderExecutor.shutdownNow();
@@ -831,25 +896,36 @@ public final class MtlsWsClient implements AutoCloseable {
         }
     }
 
-    private static SSLSocket openSniTlsSocket(String host, int port, int timeoutMs) throws IOException {
+    private static SSLSocket openSniTlsSocket(String host, int port, int timeoutMs)
+            throws IOException {
         Socket plainTcp = new Socket();
-        plainTcp.setTcpNoDelay(true);
-        plainTcp.setKeepAlive(true);
-        plainTcp.connect(new InetSocketAddress(host, port), timeoutMs);
-        SSLSocket tlsSock = (SSLSocket) ((SSLSocketFactory) SSLSocketFactory.getDefault())
-                .createSocket(plainTcp, host, port, true);
-        javax.net.ssl.SSLParameters sslParams = tlsSock.getSSLParameters();
-        sslParams.setEndpointIdentificationAlgorithm("HTTPS");
-        tlsSock.setSSLParameters(sslParams);
-        tlsSock.setKeepAlive(true);
-        tlsSock.setTcpNoDelay(true);
-        tlsSock.setSoTimeout(Math.max(timeoutMs, CONNECT_TIMEOUT_MS));
-        tlsSock.startHandshake();
-        tlsSock.setSoTimeout(SOCKET_READ_TIMEOUT_MS);
-        return tlsSock;
+        try {
+            plainTcp.setTcpNoDelay(true);
+            plainTcp.setKeepAlive(true);
+            plainTcp.connect(new InetSocketAddress(host, port), timeoutMs);
+            SSLSocket tlsSock =
+                    (SSLSocket)
+                            ((SSLSocketFactory) SSLSocketFactory.getDefault())
+                                    .createSocket(plainTcp, host, port, true);
+            javax.net.ssl.SSLParameters sslParams = tlsSock.getSSLParameters();
+            sslParams.setEndpointIdentificationAlgorithm("HTTPS");
+            tlsSock.setSSLParameters(sslParams);
+            tlsSock.setKeepAlive(true);
+            tlsSock.setTcpNoDelay(true);
+            tlsSock.setSoTimeout(Math.max(timeoutMs, CONNECT_TIMEOUT_MS));
+            tlsSock.startHandshake();
+            tlsSock.setSoTimeout(SOCKET_READ_TIMEOUT_MS);
+            return tlsSock;
+        } catch (Throwable t) {
+            closeSocketQuietlyLocal(plainTcp);
+            if (t instanceof IOException io) {
+                throw io;
+            }
+            throw new IOException("SNI TLS handshake failed", t);
+        }
     }
 
-    private String tryDiscoverLatestRogWssBeacon() {
+    private String tryDiscoverLatestWssBeacon() {
         String srvSpki = config.pinnedRogSpkiSha256Hex();
         String cliSpki = config.clientSpkiSha256Hex();
         String salt = config.installationSaltHex();
@@ -869,8 +945,20 @@ public final class MtlsWsClient implements AutoCloseable {
         }
     }
 
+    private boolean isCellularOnlyNetwork() {
+        try {
+            return cellularOnlyNetworkProbe != null && cellularOnlyNetworkProbe.getAsBoolean();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private boolean isFastLanReachable(String lanHost, int lanPort) {
-        if (lanHost == null || lanHost.isEmpty() || lanHost.startsWith("ws://") || lanHost.startsWith("wss://")) {
+        if (lanHost == null
+                || lanHost.isEmpty()
+                || lanHost.startsWith("ws://")
+                || lanHost.startsWith("wss://")
+                || "auto".equalsIgnoreCase(lanHost)) {
             return false;
         }
         try (Socket probe = new Socket()) {
@@ -878,6 +966,40 @@ public final class MtlsWsClient implements AutoCloseable {
             return true;
         } catch (IOException ignored) {
             return false;
+        }
+    }
+
+    private static final class ParsedWssTarget {
+        final String host;
+        final int port;
+        final String path;
+
+        ParsedWssTarget(String host, int port, String path) {
+            this.host = host;
+            this.port = port;
+            this.path = path;
+        }
+    }
+
+    private static ParsedWssTarget parseWssTarget(String rawEndpoint) {
+        String norm = PhoneDeviceGuard.normalizeInternetWssEndpoint(rawEndpoint);
+        if (norm.isEmpty()) {
+            return null;
+        }
+        try {
+            URI uri = URI.create(norm);
+            String h = uri.getHost();
+            if (h == null || h.trim().isEmpty()) {
+                return null;
+            }
+            int p = uri.getPort() > 0 ? uri.getPort() : 443;
+            String path =
+                    (uri.getRawPath() != null && !uri.getRawPath().isEmpty())
+                            ? uri.getRawPath()
+                            : WS_PATH;
+            return new ParsedWssTarget(h.trim(), p, path);
+        } catch (IllegalArgumentException ignored) {
+            return null;
         }
     }
 
@@ -903,45 +1025,38 @@ public final class MtlsWsClient implements AutoCloseable {
             }
             return;
         }
-        String configuredEndpoint = deviceGuard.loadRogHost().trim();
-        int configuredPort = deviceGuard.loadRogPort();
-        if (configuredEndpoint.startsWith("//")) {
-            configuredEndpoint = "wss:" + configuredEndpoint;
-        }
-        boolean configuredIsWss = configuredEndpoint.startsWith("wss://") || configuredEndpoint.startsWith("https://");
-        boolean isDefaultLanEndpoint = configuredEndpoint.isEmpty()
-                || "auto".equalsIgnoreCase(configuredEndpoint)
-                || configuredEndpoint.equals(config.defaultRogHost());
 
-        if (!configuredIsWss && isDefaultLanEndpoint && !isFastLanReachable(config.defaultRogHost(), config.defaultRogPort())) {
-            String discoveredWss = tryDiscoverLatestRogWssBeacon();
+        // RETRO-CARBON-14: Dual saved LAN vs Internet WSS endpoints + cellular fast-path bypass.
+        final String savedLanHost = deviceGuard.loadLanHost().trim();
+        final int savedLanPort = deviceGuard.loadLanPort();
+        String savedWssEndpoint = deviceGuard.loadInternetWssEndpoint().trim();
+        final boolean cellularOnly = isCellularOnlyNetwork();
+
+        boolean lanReachable = !cellularOnly && isFastLanReachable(savedLanHost, savedLanPort);
+        ParsedWssTarget wssTarget = parseWssTarget(savedWssEndpoint);
+
+        if (!lanReachable && wssTarget == null) {
+            String discoveredWss = tryDiscoverLatestWssBeacon();
             if (discoveredWss != null && !discoveredWss.isEmpty()) {
-                configuredEndpoint = discoveredWss;
-                configuredIsWss = true;
-                deviceGuard.saveConnectionEndpoint(discoveredWss, configuredPort);
+                // Save discovered beacon strictly into Internet WSS slot; NEVER overwrite saved LAN IP!
+                deviceGuard.saveInternetWssEndpoint(discoveredWss);
+                savedWssEndpoint = discoveredWss;
+                wssTarget = parseWssTarget(savedWssEndpoint);
             }
         }
 
-        String wssHost = "";
-        int wssPort = 443;
-        String wssPath = WS_PATH;
-        if (configuredIsWss) {
-            String normUri = configuredEndpoint.startsWith("https://")
-                    ? "wss://" + configuredEndpoint.substring("https://".length())
-                    : configuredEndpoint;
-            URI uri = URI.create(normUri);
-            wssHost = uri.getHost();
-            wssPort = uri.getPort() > 0 ? uri.getPort() : 443;
-            wssPath = (uri.getRawPath() != null && !uri.getRawPath().isEmpty()) ? uri.getRawPath() : WS_PATH;
-        }
+        boolean useWssRelay = !lanReachable && (wssTarget != null);
+        boolean canFallbackToWss = lanReachable && (wssTarget != null);
 
-        boolean tryLanFastPath = configuredIsWss && isFastLanReachable(config.defaultRogHost(), config.defaultRogPort());
-        boolean useWssRelay = configuredIsWss && !tryLanFastPath;
-        String effectiveHost = useWssRelay ? wssHost : (tryLanFastPath ? config.defaultRogHost() : configuredEndpoint);
-        int effectivePort = useWssRelay ? wssPort : (tryLanFastPath ? config.defaultRogPort() : configuredPort);
-        String wsPath = useWssRelay ? wssPath : WS_PATH;
+        String effectiveHost =
+                useWssRelay
+                        ? wssTarget.host
+                        : (savedLanHost.isEmpty() ? config.defaultRogHost() : savedLanHost);
+        int effectivePort = useWssRelay ? wssTarget.port : savedLanPort;
+        String wsPath = useWssRelay ? wssTarget.path : WS_PATH;
 
-        final String initialDisplayHost = useWssRelay ? (effectiveHost + " [Internet E2EE]") : effectiveHost;
+        final String initialDisplayHost =
+                useWssRelay ? (effectiveHost + " [Internet E2EE]") : effectiveHost;
         final int initialDisplayPort = effectivePort;
         mainHandler.post(() -> listener.onHandshaking(initialDisplayHost, initialDisplayPort));
 
@@ -971,37 +1086,57 @@ public final class MtlsWsClient implements AutoCloseable {
 
             if (!useWssRelay) {
                 try {
-                    SSLContext sslContext = (clientKs != null)
-                            ? PinnedMtlsFactory.createPinnedSslContext(clientKs, password, config.pinnedRogSpkiSha256Hex())
-                            : PinnedMtlsFactory.createPinnedSslContext((InputStream) null, password, config.pinnedRogSpkiSha256Hex());
-                    int lanTimeout = tryLanFastPath ? 2_500 : CONNECT_TIMEOUT_MS;
-                    socket = PinnedMtlsFactory.connectPinnedTls13Socket(
-                            sslContext, effectiveHost, effectivePort, lanTimeout, SOCKET_READ_TIMEOUT_MS);
+                    if (cellularOnly && wssTarget == null) {
+                        throw new IOException(
+                                "Cellular network active and no Internet WSS tunnel configured");
+                    }
+                    SSLContext sslContext =
+                            (clientKs != null)
+                                    ? PinnedMtlsFactory.createPinnedSslContext(
+                                            clientKs, password, config.pinnedRogSpkiSha256Hex())
+                                    : PinnedMtlsFactory.createPinnedSslContext(
+                                            (InputStream) null,
+                                            password,
+                                            config.pinnedRogSpkiSha256Hex());
+                    int lanTimeout = canFallbackToWss ? 2_500 : CONNECT_TIMEOUT_MS;
+                    socket =
+                            PinnedMtlsFactory.connectPinnedTls13Socket(
+                                    sslContext,
+                                    effectiveHost,
+                                    effectivePort,
+                                    lanTimeout,
+                                    SOCKET_READ_TIMEOUT_MS);
                 } catch (IOException | GeneralSecurityException lanEx) {
-                    if (!tryLanFastPath) {
+                    if (wssTarget == null) {
+                        String discoveredWss = tryDiscoverLatestWssBeacon();
+                        if (discoveredWss != null && !discoveredWss.isEmpty()) {
+                            deviceGuard.saveInternetWssEndpoint(discoveredWss);
+                            wssTarget = parseWssTarget(discoveredWss);
+                        }
+                    }
+                    if (wssTarget == null) {
                         throw lanEx;
                     }
                     useWssRelay = true;
-                    effectiveHost = wssHost;
-                    effectivePort = wssPort;
-                    wsPath = wssPath;
+                    effectiveHost = wssTarget.host;
+                    effectivePort = wssTarget.port;
+                    wsPath = wssTarget.path;
                     final String fallbackDisplay = effectiveHost + " [Internet E2EE]";
                     final int fallbackPort = effectivePort;
                     if (isCurrentGeneration(gen)) {
-                        mainHandler.post(() -> listener.onHandshaking(fallbackDisplay, fallbackPort));
+                        mainHandler.post(
+                                () -> listener.onHandshaking(fallbackDisplay, fallbackPort));
                     }
                 }
             }
-
-            final String displayHost = useWssRelay ? (effectiveHost + " [Internet E2EE]") : effectiveHost;
-            final int displayPort = effectivePort;
 
             InputStream in;
             OutputStream out;
             if (useWssRelay) {
                 if (clientKs == null) {
                     if (isCurrentGeneration(gen)) {
-                        abortWithSecurityAlert("Client PKCS#12 identity required for Internet E2EE connection.");
+                        abortWithSecurityAlert(
+                                "Client PKCS#12 identity required for Internet E2EE connection.");
                     }
                     return;
                 }
@@ -1021,27 +1156,24 @@ public final class MtlsWsClient implements AutoCloseable {
                     if (!isCurrentGeneration(gen)) {
                         return;
                     }
-                    String refreshedWss = tryDiscoverLatestRogWssBeacon();
-                    if (refreshedWss == null || refreshedWss.isEmpty()) {
+                    String refreshedWss = tryDiscoverLatestWssBeacon();
+                    ParsedWssTarget freshTarget = parseWssTarget(refreshedWss);
+                    if (freshTarget == null
+                            || freshTarget.host.equalsIgnoreCase(effectiveHost)) {
                         throw staleTunnelEx;
                     }
-                    URI freshUri = URI.create(refreshedWss);
-                    String freshHost = freshUri.getHost();
-                    int freshPort = freshUri.getPort() > 0 ? freshUri.getPort() : 443;
-                    String freshPath = (freshUri.getRawPath() != null && !freshUri.getRawPath().isEmpty())
-                            ? freshUri.getRawPath()
-                            : WS_PATH;
-                    if (freshHost == null || freshHost.equalsIgnoreCase(effectiveHost)) {
-                        throw staleTunnelEx;
-                    }
-                    deviceGuard.saveConnectionEndpoint(refreshedWss, configuredPort);
-                    effectiveHost = freshHost;
-                    effectivePort = freshPort;
-                    wsPath = freshPath;
+                    // Save updated tunnel URL exclusively to Internet WSS slot!
+                    deviceGuard.saveInternetWssEndpoint(refreshedWss);
+                    effectiveHost = freshTarget.host;
+                    effectivePort = freshTarget.port;
+                    wsPath = freshTarget.path;
                     final String refreshedDisplay = effectiveHost + " [Auto-Discovered E2EE]";
                     final int refreshedDispPort = effectivePort;
                     if (isCurrentGeneration(gen)) {
-                        mainHandler.post(() -> listener.onHandshaking(refreshedDisplay, refreshedDispPort));
+                        mainHandler.post(
+                                () ->
+                                        listener.onHandshaking(
+                                                refreshedDisplay, refreshedDispPort));
                     }
 
                     socket = openSniTlsSocket(effectiveHost, effectivePort, CONNECT_TIMEOUT_MS);
@@ -1065,20 +1197,29 @@ public final class MtlsWsClient implements AutoCloseable {
                 performWebSocketUpgrade(effectiveHost, effectivePort, wsPath, in, out);
             }
 
+            final String displayHost =
+                    useWssRelay ? (effectiveHost + " [Internet E2EE]") : effectiveHost;
+            final int displayPort = effectivePort;
+
             if (useWssRelay) {
                 PinnedEcdhE2eeChannel.IdentityMaterial clientId =
                         PinnedEcdhE2eeChannel.IdentityMaterial.fromKeyStore(clientKs, password);
-                String hkdfContext = config.installationSaltHex() + "|" + config.expectedRogMacProofHash();
+                String hkdfContext =
+                        config.installationSaltHex() + "|" + config.expectedRogMacProofHash();
                 PinnedEcdhE2eeChannel.ClientHandshakeState hsState =
                         PinnedEcdhE2eeChannel.initiateClientHandshake(
                                 clientId, config.pinnedRogSpkiSha256Hex(), hkdfContext);
-                writeMaskedFrameSync(out, OPCODE_TEXT, hsState.initFrameJson().getBytes(StandardCharsets.UTF_8));
+                writeMaskedFrameSync(
+                        out,
+                        OPCODE_TEXT,
+                        hsState.initFrameJson().getBytes(StandardCharsets.UTF_8));
                 WsFrame e2eeReply = readNextCompleteMessage(in, out);
                 if (e2eeReply == null || e2eeReply.opcode != OPCODE_TEXT) {
                     throw new IOException("Internet tunnel closed before E2EE_REPLY");
                 }
-                localE2ee = hsState.completeWithServerReply(
-                        new String(e2eeReply.payload, StandardCharsets.UTF_8));
+                localE2ee =
+                        hsState.completeWithServerReply(
+                                new String(e2eeReply.payload, StandardCharsets.UTF_8));
             }
 
             performMutualAuthHandshake(gen, authSession, in, out, localE2ee);
@@ -1095,30 +1236,37 @@ public final class MtlsWsClient implements AutoCloseable {
                     return;
                 }
                 socket.setSoTimeout(effectiveReadTimeoutMs());
-                this.activeTransport = new ActiveTransport(gen, socket, out, localE2ee);
+                this.activeTransport =
+                        new ActiveTransport(
+                                gen,
+                                socket,
+                                out,
+                                localE2ee,
+                                useWssRelay,
+                                effectiveHost + ":" + effectivePort);
                 this.activeSocket = socket;
                 this.handshakeInFlight = false;
                 authenticated.set(true);
                 reconnectAttempt = 0;
                 autoAlertsMuted = this.alertsMuted;
                 autoSendQuietWatch = this.quietWatchMode && !autoAlertsMuted;
-                autoWatchedIds = autoAlertsMuted ? Collections.emptyList() : this.watchedSessionIds;
+                autoWatchedIds =
+                        autoAlertsMuted ? Collections.emptyList() : this.watchedSessionIds;
                 startKeepalivePing(gen, autoSendQuietWatch ? effectivePingIntervalSeconds() : 1L);
             }
 
             if (autoSendQuietWatch) {
-                // Re-establish quiet watch immediately after AUTH_OK on Wi-Fi <-> 5G background handoff
                 String quietJson =
-                        buildWatchModeSetEnvelope(true, autoWatchedIds).toString();
+                        WsEnvelopeCodec.encode(buildWatchModeSetEnvelope(true, autoWatchedIds));
                 if (localE2ee != null) {
                     quietJson = localE2ee.sealUtf8Frame(quietJson);
                 }
                 writeMaskedFrameSync(
                         out, OPCODE_TEXT, quietJson.getBytes(StandardCharsets.UTF_8));
             } else if (autoAlertsMuted) {
-                // Notifications are toggled OFF: explicitly send watchedSessionIds=[] so server mutes alerts
                 String muteJson =
-                        buildWatchModeSetEnvelope(false, Collections.emptyList()).toString();
+                        WsEnvelopeCodec.encode(
+                                buildWatchModeSetEnvelope(false, Collections.emptyList()));
                 if (localE2ee != null) {
                     muteJson = localE2ee.sealUtf8Frame(muteJson);
                 }
@@ -1130,14 +1278,23 @@ public final class MtlsWsClient implements AutoCloseable {
             mainHandler.post(() -> listener.onConnected(displayHost, displayPort, current));
 
             readLoop(gen, in, out, localE2ee);
+        } catch (GooglePkceAuthManager.OAuthPermanentException oauthRevoked) {
+            if (isCurrentGeneration(gen)) {
+                abortWithSecurityAlert(oauthRevoked.getMessage());
+            }
+            return;
         } catch (SecurityAlertException sec) {
             if (isCurrentGeneration(gen)) {
                 abortWithSecurityAlert(sec.getMessage());
             }
             return;
         } catch (GeneralSecurityException secEx) {
-            String msg = secEx.getMessage() != null ? secEx.getMessage() : secEx.getClass().getSimpleName();
-            boolean fatalPinMismatch = msg.contains("SPKI") || msg.contains("signature verification failed");
+            String msg =
+                    secEx.getMessage() != null
+                            ? secEx.getMessage()
+                            : secEx.getClass().getSimpleName();
+            boolean fatalPinMismatch =
+                    msg.contains("SPKI") || msg.contains("signature verification failed");
             if (fatalPinMismatch) {
                 if (isCurrentGeneration(gen)) {
                     abortWithSecurityAlert("mTLS 1.3 / SPKI pin rejected peer: " + msg);
@@ -1145,6 +1302,7 @@ public final class MtlsWsClient implements AutoCloseable {
             } else if (isCurrentGeneration(gen)) {
                 authenticated.set(false);
                 cancelKeepalive();
+                markAllSessionsDisconnected();
                 closeActiveSocketQuietly();
                 scheduleExponentialReconnect("E2EE handshake interrupted (" + msg + ")");
             }
@@ -1153,15 +1311,19 @@ public final class MtlsWsClient implements AutoCloseable {
             if (isCurrentGeneration(gen)) {
                 authenticated.set(false);
                 cancelKeepalive();
+                markAllSessionsDisconnected();
                 closeActiveSocketQuietly();
                 scheduleExponentialReconnect(
-                        ioEx.getMessage() != null ? ioEx.getMessage() : ioEx.getClass().getSimpleName());
+                        ioEx.getMessage() != null
+                                ? ioEx.getMessage()
+                                : ioEx.getClass().getSimpleName());
             }
             return;
         } catch (Throwable unexpected) {
             if (isCurrentGeneration(gen)) {
                 authenticated.set(false);
                 cancelKeepalive();
+                markAllSessionsDisconnected();
                 closeActiveSocketQuietly();
                 String msg =
                         unexpected.getMessage() != null
@@ -1177,17 +1339,19 @@ public final class MtlsWsClient implements AutoCloseable {
                     this.handshakeInFlight = false;
                     authenticated.set(false);
                     cancelKeepalive();
+                    markAllSessionsDisconnected();
                 }
             }
         }
 
         if (isCurrentGeneration(gen)) {
-            scheduleExponentialReconnect("ROG WebSocket closed by remote peer");
+            scheduleExponentialReconnect("Workstation WebSocket closed by remote peer");
         }
     }
 
     private void performWebSocketUpgrade(
-            String host, int port, String path, InputStream in, OutputStream out) throws IOException {
+            String host, int port, String path, InputStream in, OutputStream out)
+            throws IOException {
         byte[] keyBytes = new byte[16];
         secureRandom.nextBytes(keyBytes);
         String wsKey = Base64.encodeToString(keyBytes, Base64.NO_WRAP);
@@ -1221,7 +1385,12 @@ public final class MtlsWsClient implements AutoCloseable {
 
         String acceptHeader = null;
         String line;
+        int totalHeaderBytes = statusLine.length();
         while ((line = readHttpHeaderLine(in)) != null && !line.isEmpty()) {
+            totalHeaderBytes += line.length();
+            if (totalHeaderBytes > 32_768) {
+                throw new IOException("HTTP upgrade headers exceed 32 KiB safety cap");
+            }
             int colon = line.indexOf(':');
             if (colon > 0) {
                 String name = line.substring(0, colon).trim().toLowerCase(Locale.ROOT);
@@ -1237,8 +1406,25 @@ public final class MtlsWsClient implements AutoCloseable {
                 || !MessageDigest.isEqual(
                         acceptHeader.getBytes(StandardCharsets.US_ASCII),
                         expectedAccept.getBytes(StandardCharsets.US_ASCII))) {
-            throw new SecurityAlertException("Invalid Sec-WebSocket-Accept header during handshake");
+            throw new SecurityAlertException(
+                    "Invalid Sec-WebSocket-Accept header during handshake");
         }
+    }
+
+    private Map<String, Long> snapshotResumeWatermarks() {
+        Map<String, Long> watermarks = new LinkedHashMap<>();
+        synchronized (sessionsById) {
+            for (Map.Entry<String, TerminalSessionModel> entry : sessionsById.entrySet()) {
+                TerminalSessionModel model = entry.getValue();
+                if (model != null && entry.getKey() != null && !entry.getKey().isEmpty()) {
+                    long wm = model.outputWatermark();
+                    if (wm > 0L) {
+                        watermarks.put(entry.getKey(), wm);
+                    }
+                }
+            }
+        }
+        return watermarks;
     }
 
     private void performMutualAuthHandshake(
@@ -1272,22 +1458,29 @@ public final class MtlsWsClient implements AutoCloseable {
                 LockHashEngine.hmacSha256Hex(
                         LockHashEngine.decodeHex(config.installationSaltHex()), transcript);
 
-        try {
-            JSONObject hello = new JSONObject();
-            hello.put("type", "AUTH_HELLO");
-            hello.put("idToken", authSession.idToken());
-            hello.put("clientAndroidIdHash", clientAndroidIdHash);
-            hello.put("clientDeviceSealHash", clientDeviceSealHash);
-            hello.put("timestampMs", timestampMs);
-            hello.put("nonceHex", clientNonceHex);
-            hello.put("transcriptHmacHex", transcriptHmacHex);
+        Map<String, Long> resumeWatermarks = snapshotResumeWatermarks();
+        long highestSeq =
+                lastAlertSeqSupplier != null ? lastAlertSeqSupplier.getAsLong() : 0L;
+        Long lastAlertSeq = highestSeq > 0L ? highestSeq : null;
 
-            String outHello = hello.toString();
+        try {
+            WsEnvelope hello =
+                    WsEnvelope.authHelloWithResume(
+                            "auth-" + requestSeq.incrementAndGet(),
+                            authSession.idToken(),
+                            clientAndroidIdHash,
+                            clientDeviceSealHash,
+                            timestampMs,
+                            clientNonceHex,
+                            transcriptHmacHex,
+                            resumeWatermarks,
+                            lastAlertSeq);
+            String outHello = WsEnvelopeCodec.encode(hello);
             if (localE2ee != null) {
                 outHello = localE2ee.sealUtf8Frame(outHello);
             }
             writeMaskedFrameSync(out, OPCODE_TEXT, outHello.getBytes(StandardCharsets.UTF_8));
-        } catch (JSONException | GeneralSecurityException e) {
+        } catch (GeneralSecurityException | RuntimeException e) {
             throw new IOException("Failed to build/seal AUTH_HELLO payload", e);
         }
 
@@ -1301,23 +1494,33 @@ public final class MtlsWsClient implements AutoCloseable {
             if (localE2ee != null) {
                 rawRespText = localE2ee.openUtf8Frame(rawRespText);
             }
-            JSONObject resp = new JSONObject(rawRespText);
-            String type = resp.optString("type", "");
-            if ("AUTH_ERR".equals(type) || "AUTH_ERROR".equals(type) || "ERROR".equals(type)) {
-                throw new SecurityAlertException(
-                        "ROG rejected AUTH_HELLO: " + resp.optString("message", "unauthorized"));
+            long clientNowWallMs = System.currentTimeMillis();
+            WsEnvelope resp = WsEnvelopeCodec.decode(rawRespText);
+            String type = resp.type();
+            if (WsEnvelope.TYPE_AUTH_ERR.equals(type)
+                    || WsEnvelope.TYPE_AUTH_ERROR.equals(type)
+                    || WsEnvelope.TYPE_ERROR.equals(type)) {
+                String code = resp.code() != null ? resp.code() : "";
+                String msg = resp.message() != null ? resp.message() : "unauthorized";
+                if ("AUTH_BUSY".equalsIgnoreCase(code) || "AUTH_REPLAY".equalsIgnoreCase(code)) {
+                    throw new IOException("Transient handshake busy/skew (" + code + "): " + msg);
+                }
+                throw new SecurityAlertException("Workstation rejected AUTH_HELLO: " + msg);
             }
-            if (!"AUTH_OK".equals(type)) {
+            if (!WsEnvelope.TYPE_AUTH_OK.equals(type)) {
                 throw new SecurityAlertException("Expected AUTH_OK frame, received: " + type);
             }
 
-            String serverNonceHex = resp.optString("serverNonceHex", "");
-            String rogMacProofHmacHex = resp.optString("rogMacProofHmacHex", "");
+            String serverNonceHex =
+                    resp.serverNonceHex() != null ? resp.serverNonceHex() : "";
+            String rogMacProofHmacHex =
+                    resp.rogMacProofHmacHex() != null ? resp.rogMacProofHmacHex() : "";
             String expectedRogMacKeyHex = config.expectedRogMacProofHash();
 
             if (!expectedRogMacKeyHex.isEmpty()) {
                 if (serverNonceHex.isEmpty() || rogMacProofHmacHex.isEmpty()) {
-                    throw new SecurityAlertException("Missing ROG MAC proof HMAC in AUTH_OK");
+                    throw new SecurityAlertException(
+                            "Missing workstation MAC proof HMAC in AUTH_OK");
                 }
                 String macProofTranscript =
                         "AUTH_OK|"
@@ -1331,14 +1534,24 @@ public final class MtlsWsClient implements AutoCloseable {
                                 LockHashEngine.decodeHex(expectedRogMacKeyHex), macProofTranscript);
                 if (!LockHashEngine.constantTimeEqualsHex(expectedProof, rogMacProofHmacHex)) {
                     throw new SecurityAlertException(
-                            "ROG workstation MAC proof verification failed! Terminating mTLS tunnel.");
+                            "Workstation MAC proof verification failed! Terminating mTLS tunnel.");
                 }
             }
-            JSONArray initialArr = resp.optJSONArray("sessions");
-            if (initialArr != null) {
-                reconcileSessionList(initialArr, gen, true);
+
+            Long srvTs =
+                    resp.serverTimestampMs() != null
+                            ? resp.serverTimestampMs()
+                            : resp.timestampMs();
+            if (srvTs != null && srvTs > 0L) {
+                final long sampleSrvTs = srvTs;
+                mainHandler.post(
+                        () -> listener.onServerClockSample(sampleSrvTs, clientNowWallMs));
             }
-        } catch (JSONException | GeneralSecurityException e) {
+
+            reconcileSessionList(resp.sessions(), gen, true, null, resumeWatermarks);
+        } catch (SecurityAlertException sec) {
+            throw sec;
+        } catch (GeneralSecurityException | IllegalArgumentException e) {
             throw new IOException("AUTH_OK E2EE/JSON stream interrupted: " + e.getMessage(), e);
         }
     }
@@ -1347,7 +1560,8 @@ public final class MtlsWsClient implements AutoCloseable {
             final long gen,
             final InputStream in,
             final OutputStream out,
-            final PinnedEcdhE2eeChannel localE2ee) throws IOException {
+            final PinnedEcdhE2eeChannel localE2ee)
+            throws IOException {
         while (isCurrentGeneration(gen)) {
             WsFrame message = readNextCompleteMessage(in, out);
             if (message == null || !isCurrentGeneration(gen)) {
@@ -1359,7 +1573,8 @@ public final class MtlsWsClient implements AutoCloseable {
                     try {
                         text = localE2ee.openUtf8Frame(text);
                     } catch (GeneralSecurityException secEx) {
-                        throw new IOException("E2EE tunnel stream reset — renegotiating session", secEx);
+                        throw new IOException(
+                                "E2EE tunnel stream reset — renegotiating session", secEx);
                     }
                 }
                 handleApplicationJson(gen, text);
@@ -1368,43 +1583,47 @@ public final class MtlsWsClient implements AutoCloseable {
     }
 
     private void handleApplicationJson(long gen, String jsonText) {
+        if (!isCurrentGeneration(gen)) {
+            return;
+        }
         try {
-            JSONObject msg = new JSONObject(jsonText);
-            String type = msg.optString("type", "");
+            WsEnvelope msg = WsEnvelopeCodec.decode(jsonText);
+            String type = msg.type();
             switch (type) {
-                case "SESSION_LIST": {
-                    JSONArray arr = msg.optJSONArray("sessions");
-                    String createdId = msg.optString("createdSessionId", "");
-                    reconcileSessionList(arr, gen, false);
+                case WsEnvelope.TYPE_SESSION_LIST: {
+                    String createdId =
+                            msg.createdSessionId() != null ? msg.createdSessionId() : "";
+                    reconcileSessionList(
+                            msg.sessions(), gen, false, msg.requestId(), Collections.emptyMap());
                     notifySessionsUpdated(createdId.isEmpty() ? null : createdId);
                     scheduleCoalescedTerminalFrame();
                     break;
                 }
-                case "SESSION_STARTED":
-                case "SESSION_UPDATED": {
-                    JSONObject sessionObj =
-                            msg.has("session") ? msg.optJSONObject("session") : msg;
-                    if (sessionObj != null) {
-                        TerminalSessionModel model = upsertSessionFromJson(sessionObj);
-                        String createdId =
-                                "SESSION_STARTED".equals(type) && model != null
-                                        ? model.sessionId()
-                                        : null;
+                case WsEnvelope.TYPE_SESSION_STARTED:
+                case WsEnvelope.TYPE_SESSION_UPDATED: {
+                    TerminalSessionModel model = upsertSessionFromEnvelopeOrRaw(msg, jsonText);
+                    String createdId =
+                            WsEnvelope.TYPE_SESSION_STARTED.equals(type) && model != null
+                                    ? model.sessionId()
+                                    : null;
+                    if (model != null) {
                         notifySessionsUpdated(createdId);
                         scheduleCoalescedTerminalFrame();
                     }
                     break;
                 }
-                case "SESSION_OUTPUT": {
-                    String sessionId = msg.optString("sessionId", "");
-                    String dataB64 = msg.optString("dataBase64", "");
-                    String data = msg.optString("data", "");
-                    boolean isReplay = msg.optBoolean("isReplay", false);
-                    boolean partialReplay = msg.optBoolean("partialReplay", false);
-                    boolean replayComplete = msg.optBoolean("replayComplete", false);
+                case WsEnvelope.TYPE_SESSION_OUTPUT: {
+                    String sessionId = msg.sessionId() != null ? msg.sessionId() : "";
+                    boolean isReplay = Boolean.TRUE.equals(msg.isReplay());
+                    boolean partialReplay = msg.isPartialReplay();
+                    boolean replayComplete = Boolean.TRUE.equals(msg.replayComplete());
                     TerminalSessionModel session = sessionsById.get(sessionId);
                     if (session != null) {
-                        byte[] rawChunk = !dataB64.isEmpty() ? Base64.decode(dataB64, Base64.DEFAULT) : null;
+                        byte[] rawChunk =
+                                (msg.dataBase64() != null && !msg.dataBase64().isEmpty())
+                                        ? msg.decodeDataBytes()
+                                        : null;
+                        String data = msg.data() != null ? msg.data() : "";
                         Predicate<TerminalSessionModel> resizePred = this.allowAutoViewportResize;
                         boolean allowResize = (resizePred != null) && resizePred.test(session);
                         session.applySessionOutputFrame(
@@ -1416,57 +1635,102 @@ public final class MtlsWsClient implements AutoCloseable {
                                 replayComplete,
                                 viewportCols,
                                 viewportRows,
+                                allowResize,
+                                msg.startOffset(),
+                                msg.endOffset());
+                        scheduleCoalescedTerminalFrame();
+                    }
+                    break;
+                }
+                case WsEnvelope.TYPE_SESSION_REPLAY_COMPLETE: {
+                    String sessionId = msg.sessionId() != null ? msg.sessionId() : "";
+                    TerminalSessionModel session = sessionsById.get(sessionId);
+                    if (session != null) {
+                        Predicate<TerminalSessionModel> resizePred = this.allowAutoViewportResize;
+                        boolean allowResize = (resizePred != null) && resizePred.test(session);
+                        session.onWatermarkedReplayComplete(
+                                gen,
+                                msg.isPartialReplay(),
+                                msg.endOffset(),
+                                viewportCols,
+                                viewportRows,
                                 allowResize);
                         scheduleCoalescedTerminalFrame();
                     }
                     break;
                 }
-                case "SESSION_ACTIVITY_STATE": {
-                    String sessionId = msg.optString("sessionId", "").trim();
+                case WsEnvelope.TYPE_SESSION_ACTIVITY_STATE: {
+                    String sessionId =
+                            msg.sessionId() != null ? msg.sessionId().trim() : "";
                     TerminalSessionModel session = sessionsById.get(sessionId);
                     if (session != null) {
-                        if (msg.has("activityState")) {
-                            session.setActivityState(
-                                    msg.optString("activityState", TerminalSessionModel.STATE_IDLE));
+                        if (msg.activityState() != null) {
+                            session.setActivityState(msg.activityState());
                         }
-                        if (msg.has("activeCommand")) {
-                            session.setActiveCommand(msg.optString("activeCommand", ""));
+                        if (msg.activeCommand() != null) {
+                            session.setActiveCommand(msg.activeCommand());
                         }
                         notifySessionsUpdated(null);
                     }
                     break;
                 }
-                case "SESSION_ALERT": {
-                    String sessionId = msg.optString("sessionId", "").trim();
+                case WsEnvelope.TYPE_SESSION_RENAME: {
+                    String sessionId =
+                            msg.sessionId() != null ? msg.sessionId().trim() : "";
+                    String newTitle = msg.title() != null ? msg.title().trim() : "";
+                    TerminalSessionModel session = sessionsById.get(sessionId);
+                    if (session != null) {
+                        session.setCustomTitleLocal(newTitle);
+                        mainHandler.post(
+                                () ->
+                                        listener.onServerCustomTitleSynced(
+                                                sessionId, newTitle, !newTitle.isEmpty()));
+                        notifySessionsUpdated(null);
+                    }
+                    break;
+                }
+                case WsEnvelope.TYPE_SESSION_ALERT: {
+                    String sessionId =
+                            msg.sessionId() != null ? msg.sessionId().trim() : "";
                     if (sessionId.isEmpty()) {
                         break;
                     }
                     TerminalSessionModel session = sessionsById.get(sessionId);
-                    String fallbackTitle = (session != null) ? session.displayTitle() : sessionId;
-                    String rawTitle = msg.optString("title", fallbackTitle);
+                    String fallbackTitle =
+                            (session != null) ? session.displayTitle() : sessionId;
+                    String rawTitle = msg.title();
                     String cleanTitle =
                             (rawTitle == null || rawTitle.trim().isEmpty())
                                     ? fallbackTitle
                                     : rawTitle.trim();
-                    String alertKind = msg.optString("alertKind", "TASK_FINISHED").trim();
-                    String message = msg.optString("message", "");
-                    long timestampMs = msg.optLong("timestampMs", System.currentTimeMillis());
-                    long alertSeq = parseAlertSeqLong(msg.opt("alertSeq"));
+                    String alertKind =
+                            msg.alertKind() != null && !msg.alertKind().trim().isEmpty()
+                                    ? msg.alertKind().trim()
+                                    : WsEnvelope.ALERT_TASK_FINISHED;
+                    String alertMsg = msg.message() != null ? msg.message() : "";
+                    long timestampMs =
+                            msg.timestampMs() != null
+                                    ? msg.timestampMs()
+                                    : System.currentTimeMillis();
+                    long alertSeq = msg.alertSeq() != null ? msg.alertSeq() : 0L;
                     String defaultState =
-                            "NEEDS_INPUT".equals(alertKind)
+                            WsEnvelope.ALERT_NEEDS_INPUT.equals(alertKind)
                                     ? TerminalSessionModel.STATE_NEEDS_INPUT
-                                    : ("SESSION_EXITED".equals(alertKind)
+                                    : (WsEnvelope.ALERT_SESSION_EXITED.equals(alertKind)
                                             ? TerminalSessionModel.STATE_IDLE
                                             : TerminalSessionModel.STATE_TASK_FINISHED);
-                    String activityState = msg.optString("activityState", defaultState);
+                    String activityState =
+                            msg.activityState() != null ? msg.activityState() : defaultState;
                     String activeCommand =
-                            msg.has("activeCommand")
-                                    ? msg.optString("activeCommand", "")
+                            msg.activeCommand() != null
+                                    ? msg.activeCommand()
                                     : (session != null ? session.activeCommand() : "");
                     int exitCode =
-                            msg.optInt("exitCode", session != null ? session.exitCode() : 0);
+                            msg.exitCode() != null
+                                    ? msg.exitCode()
+                                    : (session != null ? session.exitCode() : 0);
                     if (session != null) {
-                        if ("SESSION_EXITED".equals(alertKind)) {
+                        if (WsEnvelope.ALERT_SESSION_EXITED.equals(alertKind)) {
                             session.markExited(exitCode);
                         } else {
                             session.setActivityState(activityState);
@@ -1478,11 +1742,11 @@ public final class MtlsWsClient implements AutoCloseable {
                                     sessionId,
                                     cleanTitle,
                                     alertKind,
-                                    message != null ? message : "",
+                                    alertMsg,
                                     timestampMs,
                                     alertSeq,
                                     activityState,
-                                    activeCommand != null ? activeCommand : "",
+                                    activeCommand,
                                     exitCode);
                     mainHandler.post(() -> listener.onSessionAlert(alertEvent));
                     if (session != null) {
@@ -1490,9 +1754,10 @@ public final class MtlsWsClient implements AutoCloseable {
                     }
                     break;
                 }
-                case "SESSION_EXITED": {
-                    String sessionId = msg.optString("sessionId", "");
-                    int exitCode = msg.optInt("exitCode", 0);
+                case WsEnvelope.TYPE_SESSION_EXITED: {
+                    String sessionId = msg.sessionId() != null ? msg.sessionId() : "";
+                    int exitCode = msg.exitCode() != null ? msg.exitCode() : 0;
+                    pendingOfflineCatchupIds.remove(sessionId);
                     TerminalSessionModel session = sessionsById.get(sessionId);
                     if (session != null) {
                         session.markExited(exitCode);
@@ -1506,125 +1771,321 @@ public final class MtlsWsClient implements AutoCloseable {
                     }
                     break;
                 }
-                case "ERROR": {
-                    String errMsg = msg.optString("message", "ROG protocol error");
+                case WsEnvelope.TYPE_PING: {
+                    enqueueEnvelopeIfConnected(WsEnvelope.pong(msg.requestId()));
+                    break;
+                }
+                case WsEnvelope.TYPE_PONG: {
+                    long clientNowWallMs = System.currentTimeMillis();
+                    long sentElapsed = this.lastOutboundPingElapsedMs;
+                    if (sentElapsed > 0L) {
+                        this.lastPingRttMs =
+                                Math.max(0L, SystemClock.elapsedRealtime() - sentElapsed);
+                        scheduleCoalescedTerminalFrame();
+                    }
+                    Long srvTs =
+                            msg.serverTimestampMs() != null
+                                    ? msg.serverTimestampMs()
+                                    : msg.timestampMs();
+                    if (srvTs != null && srvTs > 0L) {
+                        final long sampleSrvTs = srvTs;
+                        mainHandler.post(
+                                () ->
+                                        listener.onServerClockSample(
+                                                sampleSrvTs, clientNowWallMs));
+                    }
+                    break;
+                }
+                case WsEnvelope.TYPE_SERVER_HEALTH: {
+                    WsEnvelope.ServerHealthSnapshot health = msg.serverHealth();
+                    long srvTs =
+                            msg.serverTimestampMs() != null
+                                    ? msg.serverTimestampMs()
+                                    : System.currentTimeMillis();
+                    if (health != null) {
+                        mainHandler.post(() -> listener.onServerHealth(srvTs, health));
+                    }
+                    break;
+                }
+                case WsEnvelope.TYPE_ERROR: {
+                    String errMsg =
+                            msg.message() != null
+                                    ? msg.message()
+                                    : "Workstation protocol error";
                     postProtocolError(errMsg);
                     break;
                 }
                 default:
                     break;
             }
-        } catch (JSONException e) {
-            postProtocolError("Malformed frame from ROG server");
+        } catch (IllegalArgumentException e) {
+            postProtocolError("Malformed frame from workstation server");
         }
     }
 
-    private void reconcileSessionList(JSONArray arr, long gen, boolean isInitialAuthOk) {
-        if (arr == null) {
+    static boolean isPartialDiskSnapshot(long outputWatermark, byte[] rawAnsiTail) {
+        int tailLen = (rawAnsiTail != null) ? rawAnsiTail.length : 0;
+        return outputWatermark <= 0L || outputWatermark > tailLen;
+    }
+
+    private void reconcileSessionList(
+            List<SessionSummary> summaries,
+            long gen,
+            boolean isInitialAuthOk,
+            String listRequestId,
+            Map<String, Long> sentResumeWatermarks) {
+        if (summaries == null) {
             return;
         }
-        Map<String, TerminalSessionModel> existingSnapshot;
         synchronized (sessionsById) {
-            existingSnapshot = new LinkedHashMap<>(sessionsById);
+            if (gen > 0L && gen != connectionGeneration.get()) {
+                return;
+            }
+            reconcileSessionMapWithPendingCatchup(
+                    sessionsById,
+                    pendingOfflineCatchupIds,
+                    summaries,
+                    gen,
+                    this.quietWatchMode,
+                    isInitialAuthOk,
+                    listRequestId,
+                    sentResumeWatermarks,
+                    (id, syncedTitle, locked) ->
+                            mainHandler.post(
+                                    () -> listener.onServerCustomTitleSynced(id, syncedTitle, locked)));
+        }
+    }
+
+    @FunctionalInterface
+    interface CustomTitleSyncHook {
+        void onCustomTitleSynced(String sessionId, String syncedTitle, boolean locked);
+    }
+
+    static void reconcileSessionMapWithPendingCatchup(
+            Map<String, TerminalSessionModel> sessionsById,
+            Set<String> pendingOfflineCatchupIds,
+            List<SessionSummary> summaries,
+            long gen,
+            boolean quietWatchMode,
+            boolean isInitialAuthOk,
+            String listRequestId,
+            Map<String, Long> sentResumeWatermarks) {
+        reconcileSessionMapWithPendingCatchup(
+                sessionsById,
+                pendingOfflineCatchupIds,
+                summaries,
+                gen,
+                quietWatchMode,
+                isInitialAuthOk,
+                listRequestId,
+                sentResumeWatermarks,
+                null);
+    }
+
+    static void reconcileSessionMapWithPendingCatchup(
+            Map<String, TerminalSessionModel> sessionsById,
+            Set<String> pendingOfflineCatchupIds,
+            List<SessionSummary> summaries,
+            long gen,
+            boolean quietWatchMode,
+            boolean isInitialAuthOk,
+            String listRequestId,
+            Map<String, Long> sentResumeWatermarks,
+            CustomTitleSyncHook titleSyncHook) {
+        if (summaries == null) {
+            return;
+        }
+        if (isInitialAuthOk) {
+            pendingOfflineCatchupIds.clear();
+        } else if (listRequestId != null && !listRequestId.trim().isEmpty()) {
+            // Barriered post-catch-up initial SESSION_LIST (or explicit refresh) arrived; any ID
+            // still pending was already expired on the server and will not emit SESSION_EXITED.
+            pendingOfflineCatchupIds.clear();
         }
         Map<String, TerminalSessionModel> nextMap = new LinkedHashMap<>();
-        for (int i = 0; i < arr.length(); i++) {
-            JSONObject item = arr.optJSONObject(i);
-            if (item == null) {
+        for (int i = 0; i < summaries.size(); i++) {
+            SessionSummary s = summaries.get(i);
+            if (s == null || s.sessionId() == null || s.sessionId().isEmpty()) {
                 continue;
             }
-            String id = item.optString("sessionId", "");
-            if (id.isEmpty()) {
-                continue;
-            }
-            TerminalSessionModel model = existingSnapshot.get(id);
-            model = applyJsonToModel(model, item);
+            String id = s.sessionId();
+            pendingOfflineCatchupIds.remove(id);
+            TerminalSessionModel existing = sessionsById.get(id);
+            boolean hadResumeWatermark =
+                    sentResumeWatermarks != null && sentResumeWatermarks.containsKey(id);
+            TerminalSessionModel updated = applySummaryToModelStatic(existing, s, titleSyncHook);
             if (isInitialAuthOk
                     && gen > 0L
-                    && !this.quietWatchMode
-                    && model.lastReplayGeneration() != gen) {
-                model.prepareForReplayGeneration(gen);
+                    && !quietWatchMode
+                    && !hadResumeWatermark
+                    && updated.lastReplayGeneration() != gen) {
+                updated.prepareForReplayGeneration(gen);
             }
-            nextMap.put(id, model);
+            nextMap.put(id, updated);
         }
-        synchronized (sessionsById) {
-            sessionsById.clear();
-            sessionsById.putAll(nextMap);
+        if (isInitialAuthOk && sentResumeWatermarks != null) {
+            for (String resumedId : sentResumeWatermarks.keySet()) {
+                if (!nextMap.containsKey(resumedId)) {
+                    TerminalSessionModel prev = sessionsById.get(resumedId);
+                    if (prev != null) {
+                        prev.setCachedOfflineSnapshot(false);
+                        nextMap.put(resumedId, prev);
+                        pendingOfflineCatchupIds.add(resumedId);
+                    }
+                }
+            }
+        } else if (!pendingOfflineCatchupIds.isEmpty()) {
+            for (String pendingId : new ArrayList<>(pendingOfflineCatchupIds)) {
+                if (!nextMap.containsKey(pendingId)) {
+                    TerminalSessionModel prev = sessionsById.get(pendingId);
+                    if (prev != null) {
+                        nextMap.put(pendingId, prev);
+                    } else {
+                        pendingOfflineCatchupIds.remove(pendingId);
+                    }
+                }
+            }
         }
+        sessionsById.clear();
+        sessionsById.putAll(nextMap);
     }
 
-    private TerminalSessionModel upsertSessionFromJson(JSONObject item) {
-        String id = item.optString("sessionId", "");
-        if (id.isEmpty()) {
+    private TerminalSessionModel upsertSessionFromEnvelopeOrRaw(
+            WsEnvelope env, String rawJsonText) {
+        Map<String, Object> root = StrictJson.parseObject(rawJsonText);
+        Map<?, ?> nested = StrictJson.optMap(root, "session");
+        Map<?, ?> targetMap = (nested != null) ? nested : root;
+        String id = StrictJson.optString(targetMap, "sessionId");
+        if (id == null || id.trim().isEmpty()) {
+            id = env.sessionId();
+        }
+        if (id == null || id.trim().isEmpty()) {
             return null;
         }
+        String cleanId = id.trim();
+        String title = StrictJson.optString(targetMap, "title");
+        String backend = StrictJson.optString(targetMap, "backend");
+        String cwd = StrictJson.optString(targetMap, "cwd");
+        String shell = StrictJson.optString(targetMap, "shell");
+        Boolean runningBox = StrictJson.optBool(targetMap, "running");
+        if (runningBox == null) {
+            runningBox = StrictJson.optBool(targetMap, "alive");
+        }
+        boolean running = (runningBox == null) || runningBox;
+        int exitCode = StrictJson.optIntOrDefault(targetMap, "exitCode", 0);
+        boolean partial = Boolean.TRUE.equals(StrictJson.optBool(targetMap, "partialReplay"));
+        String replay = StrictJson.optString(targetMap, "replay");
+        boolean customLocked =
+                Boolean.TRUE.equals(StrictJson.optBool(targetMap, "customTitleLocked"));
+
         synchronized (sessionsById) {
-            TerminalSessionModel existing = sessionsById.get(id);
-            TerminalSessionModel updated = applyJsonToModel(existing, item);
-            sessionsById.put(id, updated);
-            return updated;
+            TerminalSessionModel existing = sessionsById.get(cleanId);
+            int fallbackCols = (existing != null) ? existing.serverCols() : 80;
+            int fallbackRows = (existing != null) ? existing.serverRows() : 24;
+            int cols = StrictJson.optIntOrDefault(targetMap, "cols", fallbackCols);
+            int rows = StrictJson.optIntOrDefault(targetMap, "rows", fallbackRows);
+
+            TerminalSessionModel target = existing;
+            if (target == null) {
+                target =
+                        new TerminalSessionModel(
+                                cleanId,
+                                title != null ? title : "chaos-shell",
+                                backend != null ? backend : "PTY",
+                                cwd != null ? cwd : "~",
+                                shell != null ? shell : "/bin/bash",
+                                running,
+                                exitCode,
+                                partial,
+                                cols,
+                                rows);
+            } else {
+                target.setCachedOfflineSnapshot(false);
+                target.updateMetadata(title, backend, cwd, shell, running, exitCode, partial);
+                target.updateServerGeometry(cols, rows);
+            }
+            boolean wasCustomLocked = target.isCustomTitleLocked();
+            target.setCustomTitleLocked(customLocked);
+            if (customLocked && title != null && !title.trim().isEmpty()) {
+                final String syncedTitle = title.trim();
+                mainHandler.post(
+                        () -> listener.onServerCustomTitleSynced(cleanId, syncedTitle, true));
+            } else if (wasCustomLocked && !customLocked) {
+                mainHandler.post(
+                        () -> listener.onServerCustomTitleSynced(cleanId, "", false));
+            }
+            String actState = StrictJson.optString(targetMap, "activityState");
+            if (actState != null) {
+                target.setActivityState(running ? actState : TerminalSessionModel.STATE_IDLE);
+            } else if (!running) {
+                target.setActivityState(TerminalSessionModel.STATE_IDLE);
+            }
+            String actCmd = StrictJson.optString(targetMap, "activeCommand");
+            if (actCmd != null) {
+                target.setActiveCommand(running ? actCmd : "");
+            } else if (!running) {
+                target.setActiveCommand("");
+            }
+            if (replay != null && !replay.isEmpty()) {
+                // Only seed inline summary replay if no streaming replay is active (prevents double-reset!).
+                if (!target.isReplayInProgress() && target.outputWatermark() == 0L) {
+                    target.buffer().resetForReplay(cols, rows);
+                    target.buffer().appendAnsi(replay);
+                }
+            }
+            sessionsById.put(cleanId, target);
+            return target;
         }
     }
 
-    private TerminalSessionModel applyJsonToModel(
-            TerminalSessionModel existing, JSONObject item) {
-        String id = item.optString("sessionId", "");
-        String title = item.optString("title", "rog-shell");
-        String backend = item.optString("backend", "PTY");
-        String cwd = item.optString("cwd", "~");
-        String shell = item.optString("shell", "/bin/bash");
-        boolean running = item.has("running") ? item.optBoolean("running", true) : item.optBoolean("alive", true);
-        int exitCode = item.optInt("exitCode", 0);
-        boolean partial = item.optBoolean("partialReplay", false);
-        String replay = item.optString("replay", "");
-        int fallbackCols = (existing != null) ? existing.serverCols() : 80;
-        int fallbackRows = (existing != null) ? existing.serverRows() : 24;
-        int initialCols = item.optInt("cols", fallbackCols);
-        int initialRows = item.optInt("rows", fallbackRows);
+    private TerminalSessionModel applySummaryToModel(
+            TerminalSessionModel existing, SessionSummary s) {
+        return applySummaryToModelStatic(
+                existing,
+                s,
+                (id, syncedTitle, locked) ->
+                        mainHandler.post(
+                                () -> listener.onServerCustomTitleSynced(id, syncedTitle, locked)));
+    }
+
+    private static TerminalSessionModel applySummaryToModelStatic(
+            TerminalSessionModel existing, SessionSummary s, CustomTitleSyncHook titleSyncHook) {
+        String id = s.sessionId();
+        String title =
+                (s.title() == null || s.title().trim().isEmpty()) ? "chaos-shell" : s.title();
+        String backend =
+                (s.backend() == null || s.backend().trim().isEmpty()) ? "PTY" : s.backend();
+        String cwd = (s.cwd() == null || s.cwd().trim().isEmpty()) ? "~" : s.cwd();
+        String shell = (existing != null) ? existing.shell() : "/bin/bash";
+        boolean running = s.alive();
+        int exitCode = s.exitCode();
+        int cols = s.cols() > 0 ? s.cols() : ((existing != null) ? existing.serverCols() : 80);
+        int rows = s.rows() > 0 ? s.rows() : ((existing != null) ? existing.serverRows() : 24);
 
         TerminalSessionModel target = existing;
         if (target == null) {
             target =
                     new TerminalSessionModel(
-                            id, title, backend, cwd, shell, running, exitCode, partial,
-                            initialCols, initialRows);
+                            id, title, backend, cwd, shell, running, exitCode, false, cols, rows);
             target.setCachedOfflineSnapshot(false);
         } else {
             target.setCachedOfflineSnapshot(false);
-            target.updateMetadata(title, backend, cwd, shell, running, exitCode, partial);
-            target.updateServerGeometry(initialCols, initialRows);
+            target.updateMetadata(
+                    title, backend, cwd, shell, running, exitCode, target.partialReplay());
+            target.updateServerGeometry(cols, rows);
         }
-        String fallbackState =
-                (existing != null) ? existing.activityState() : TerminalSessionModel.STATE_IDLE;
-        String activityState =
-                item.has("activityState")
-                        ? item.optString("activityState", TerminalSessionModel.STATE_IDLE)
-                        : fallbackState;
-        String fallbackCmd = (existing != null) ? existing.activeCommand() : "";
-        String activeCommand =
-                item.has("activeCommand") ? item.optString("activeCommand", "") : fallbackCmd;
-        target.setActivityState(running ? activityState : TerminalSessionModel.STATE_IDLE);
-        target.setActiveCommand(running ? activeCommand : "");
-
-        if (!replay.isEmpty()) {
-            target.buffer().resetForReplay(initialCols, initialRows);
-            target.buffer().appendAnsi(replay);
-        }
-        return target;
-    }
-
-    private static long parseAlertSeqLong(Object raw) {
-        if (raw instanceof Number n) {
-            return n.longValue();
-        }
-        if (raw instanceof String s) {
-            try {
-                return Long.parseLong(s.trim());
-            } catch (NumberFormatException ignored) {
-                return 0L;
+        boolean wasCustomLocked = target.isCustomTitleLocked();
+        target.setCustomTitleLocked(s.customTitleLocked());
+        if (titleSyncHook != null) {
+            if (s.customTitleLocked() && !title.trim().isEmpty()) {
+                titleSyncHook.onCustomTitleSynced(id, title.trim(), true);
+            } else if (wasCustomLocked && !s.customTitleLocked()) {
+                titleSyncHook.onCustomTitleSynced(id, "", false);
             }
         }
-        return 0L;
+        target.setActivityState(running ? s.activityState() : TerminalSessionModel.STATE_IDLE);
+        target.setActiveCommand(running ? s.activeCommand() : "");
+        return target;
     }
 
     private void scheduleCoalescedTerminalFrame() {
@@ -1658,6 +2119,7 @@ public final class MtlsWsClient implements AutoCloseable {
         authenticated.set(false);
         cancelScheduledReconnect();
         cancelKeepalive();
+        markAllSessionsDisconnected();
         closeActiveSocketQuietly();
         mainHandler.post(() -> listener.onSecurityAlert(fatalMessage));
     }
@@ -1717,13 +2179,19 @@ public final class MtlsWsClient implements AutoCloseable {
                                     }
                                     long idleNanos = System.nanoTime() - lastInboundFrameNanos;
                                     long watchdogLimitMs = effectiveReadTimeoutMs() + 5_000L;
-                                    if (idleNanos > TimeUnit.MILLISECONDS.toNanos(watchdogLimitMs)) {
+                                    if (idleNanos
+                                            > TimeUnit.MILLISECONDS.toNanos(watchdogLimitMs)) {
                                         closeActiveSocketQuietly();
                                         return;
                                     }
                                     enqueueControlFrame(
                                             OPCODE_PING,
                                             "keepalive".getBytes(StandardCharsets.US_ASCII));
+                                    if (!quietWatchMode) {
+                                        enqueueEnvelopeIfConnected(
+                                                WsEnvelope.ping(
+                                                        "ping-" + requestSeq.incrementAndGet()));
+                                    }
                                 } catch (Throwable ignored) {
                                 }
                             },
@@ -1742,21 +2210,21 @@ public final class MtlsWsClient implements AutoCloseable {
         }
     }
 
-    private void enqueueJsonFrame(JSONObject json) {
+    private void enqueueEnvelope(WsEnvelope env) {
         final ActiveTransport tp = this.activeTransport;
         if (!authenticated.get() || tp == null) {
-            postProtocolError("Not connected to ROG mTLS endpoint");
+            postProtocolError("Not connected to workstation mTLS endpoint");
             return;
         }
-        dispatchPlainJsonToTransport(tp, json.toString());
+        dispatchPlainJsonToTransport(tp, WsEnvelopeCodec.encode(env));
     }
 
-    private void enqueueJsonFrameIfConnected(JSONObject json) {
+    private void enqueueEnvelopeIfConnected(WsEnvelope env) {
         final ActiveTransport tp = this.activeTransport;
         if (!authenticated.get() || tp == null) {
             return;
         }
-        dispatchPlainJsonToTransport(tp, json.toString());
+        dispatchPlainJsonToTransport(tp, WsEnvelopeCodec.encode(env));
     }
 
     private void writePlainJsonSync(final ActiveTransport tp, final String plainJson)
@@ -1814,20 +2282,43 @@ public final class MtlsWsClient implements AutoCloseable {
                 });
     }
 
-    private void sendCloseFrameAsync() {
+    /**
+     * Flushes RFC 6455 {@code OPCODE_CLOSE} (1000 Normal Closure) BEFORE closing the underlying
+     * TLS socket in {@code finally}, eliminating close-frame vs {@code Socket.close()} races.
+     */
+    private void sendCloseFrameAndCloseSocketChained() {
         final ActiveTransport tp = this.activeTransport;
-        if (tp == null || tp.out == null) {
+        final Socket sock = this.activeSocket;
+        this.activeTransport = null;
+        this.activeSocket = null;
+        final Socket tpSock = (tp != null) ? tp.socket : null;
+        if (tp == null && sock == null) {
             return;
         }
-        safeExecute(
-                writeExecutor,
+        Runnable closeTask =
                 () -> {
                     try {
-                        byte[] normalClose = new byte[] {0x03, (byte) 0xE8}; // 1000 Normal Closure
-                        writeMaskedFrameSync(tp.out, OPCODE_CLOSE, normalClose);
+                        if (tp != null && tp.out != null && tpSock != null && !tpSock.isClosed()) {
+                            byte[] normalClose = new byte[] {0x03, (byte) 0xE8};
+                            writeMaskedFrameSync(tp.out, OPCODE_CLOSE, normalClose);
+                        }
                     } catch (IOException | RuntimeException ignored) {
+                    } finally {
+                        if (tpSock != null) {
+                            closeSocketQuietlyLocal(tpSock);
+                        }
+                        if (sock != null && sock != tpSock) {
+                            closeSocketQuietlyLocal(sock);
+                        }
                     }
-                });
+                };
+        if (!safeExecute(writeExecutor, closeTask)) {
+            if (!safeExecute(socketCloseExecutor, closeTask)) {
+                Thread fallback = new Thread(closeTask, "rogterm-socket-close-fallback");
+                fallback.setDaemon(true);
+                fallback.start();
+            }
+        }
     }
 
     private void closeActiveSocketQuietly() {
@@ -1877,10 +2368,8 @@ public final class MtlsWsClient implements AutoCloseable {
     private void writeMaskedFrameSync(OutputStream out, int opcode, byte[] payload)
             throws IOException {
         byte[] data = payload == null ? new byte[0] : payload;
-        byte[] maskKey = new byte[4];
-        secureRandom.nextBytes(maskKey);
-
         synchronized (socketWriteLock) {
+            secureRandom.nextBytes(maskKeyScratch);
             out.write(0x80 | (opcode & 0x0F));
             int len = data.length;
             if (len <= 125) {
@@ -1896,13 +2385,17 @@ public final class MtlsWsClient implements AutoCloseable {
                     out.write((int) ((longLen >>> shift) & 0xFFL));
                 }
             }
-            out.write(maskKey);
-            byte[] masked = new byte[len];
-            for (int i = 0; i < len; i++) {
-                masked[i] = (byte) (data[i] ^ maskKey[i & 3]);
-            }
-            if (len > 0) {
-                out.write(masked);
+            out.write(maskKeyScratch, 0, 4);
+            int offset = 0;
+            while (offset < len) {
+                int chunk = Math.min(MASK_SCRATCH_BUFFER_BYTES, len - offset);
+                for (int i = 0; i < chunk; i++) {
+                    int srcIdx = offset + i;
+                    maskScratchBuffer[i] =
+                            (byte) (data[srcIdx] ^ maskKeyScratch[srcIdx & 3]);
+                }
+                out.write(maskScratchBuffer, 0, chunk);
+                offset += chunk;
             }
             out.flush();
         }
@@ -1983,6 +2476,10 @@ public final class MtlsWsClient implements AutoCloseable {
                     return new WsFrame(fragmentedOpcode, fragmentedBuffer.toByteArray());
                 }
             } else {
+                if (fragmentedBuffer != null) {
+                    throw new IOException(
+                            "Expected continuation frame before starting new WebSocket message");
+                }
                 if (fin) {
                     return new WsFrame(opcode, framePayload);
                 }
@@ -1999,7 +2496,9 @@ public final class MtlsWsClient implements AutoCloseable {
         while (true) {
             int cur = in.read();
             if (cur == -1) {
-                return buf.size() == 0 ? null : new String(buf.toByteArray(), StandardCharsets.US_ASCII);
+                return buf.size() == 0
+                        ? null
+                        : new String(buf.toByteArray(), StandardCharsets.US_ASCII);
             }
             if (prev == '\r' && cur == '\n') {
                 byte[] bytes = buf.toByteArray();

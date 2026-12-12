@@ -1,0 +1,15 @@
+project_doc_fallback_filenames = ["AGENTS.md"]
+project_doc_max_bytes = 16384
+
+[governance]
+protected_globs = [
+  ".rogterm-secrets/**",
+  "**/*.p12",
+  "**/*.pfx",
+  "**/*.jks",
+  "**/*.keystore",
+  "**/rogterm-lock.properties",
+  "lock-bundle*.json",
+  "pairing.yaml",
+  "devices.json",
+]

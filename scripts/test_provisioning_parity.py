@@ -498,6 +498,84 @@ class ProvisioningParityTests(unittest.TestCase):
             )
             self.assertIn("JAVA_PBKDF2_AND_MTLS13_SPKI_PARITY_OK", java_verify.stdout)
 
+    def test_custom_600k_pbkdf2_config_only_and_tracked_manifest_immutability(self) -> None:
+        repo_root = SCRIPTS_DIR.parent
+        tracked_manifest = repo_root / "android-app" / "src" / "main" / "AndroidManifest.xml"
+        manifest_before = tracked_manifest.read_bytes()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            bundle_file = tmp / "bundle-600k.json"
+            ext_cfg_dir = tmp / "xdg-config"
+
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "rog_phone_fingerprint.py"),
+                    "--rog-iface",
+                    "enp2s0",
+                    "--rog-ip",
+                    "10.20.30.40",
+                    "--rog-mac",
+                    "A8:5E:45:11:22:33",
+                    "--machine-id",
+                    "0123456789abcdef0123456789abcdef",
+                    "--product-name",
+                    "Workstation Dev 15",
+                    "--board-name",
+                    "WD15",
+                    "--phone-mac",
+                    "24:FC:E5:44:55:66",
+                    "--phone-seal",
+                    "seal-600k-test-token",
+                    "--test-placeholder-identity",
+                    "--pbkdf2-iterations",
+                    "600000",
+                    "--json-out",
+                    str(bundle_file),
+                    "--non-interactive",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+
+            bundle_data = json.loads(bundle_file.read_text(encoding="utf-8"))
+            self.assertEqual(bundle_data["PBKDF2_ITERATIONS"], 600000)
+
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "provision_and_lock.py"),
+                    "--bundle",
+                    str(bundle_file),
+                    "--project-root",
+                    str(tmp / "clean-worktree"),
+                    "--config-only",
+                    "--config-dir",
+                    str(ext_cfg_dir),
+                    "--skip-build",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+
+            self.assertEqual(stat.S_IMODE(os.stat(ext_cfg_dir).st_mode), 0o700)
+            ext_props = ext_cfg_dir / "rogterm-lock.properties"
+            ext_p12 = ext_cfg_dir / "certs" / "rog-server-mtls.p12"
+            self.assertTrue(ext_props.is_file())
+            self.assertTrue(ext_p12.is_file())
+            self.assertEqual(stat.S_IMODE(os.stat(ext_props).st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.stat(ext_p12).st_mode), 0o600)
+            props_text = ext_props.read_text(encoding="utf-8")
+            self.assertIn("PBKDF2_ITERATIONS=600000", props_text)
+            self.assertIn("ROG_NIC_INTERFACE=enp2s0", props_text)
+            self.assertIn("SERVER_KEYSTORE_PATH=", props_text)
+            self.assertFalse((tmp / "clean-worktree" / "rog-server").exists())
+
+        self.assertEqual(tracked_manifest.read_bytes(), manifest_before)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

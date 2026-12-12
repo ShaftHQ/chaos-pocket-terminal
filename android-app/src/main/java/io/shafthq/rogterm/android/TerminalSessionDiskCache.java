@@ -1,6 +1,7 @@
 package io.shafthq.rogterm.android;
 
 import android.content.Context;
+import io.shafthq.rogterm.core.StrictJson;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -11,22 +12,61 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Atomic app-private disk snapshot cache ({@code session_cache_v3.json}) persisting
  * {@link WorkspacePrefs} and up to 12 {@link CachedSessionEntry} snapshots ({@code <= 64 KiB}
- * raw ANSI tail each) with strict geometry and font-size bounds sanitization.
+ * raw ANSI tail + byte {@code outputWatermark}) using {@link StrictJson} and per-session fault
+ * isolation ({@code RETRO-CARBON-14}).
  */
 public final class TerminalSessionDiskCache {
+
+    public enum KeepaliveProfile {
+        FAST_ROAMING(15, "Fast 5G (15s)"),
+        BALANCED(25, "Balanced (25s)"),
+        BATTERY_SAVER(45, "Saver (45s)");
+
+        private final int pingIntervalSeconds;
+        private final String label;
+
+        KeepaliveProfile(int pingIntervalSeconds, String label) {
+            this.pingIntervalSeconds = pingIntervalSeconds;
+            this.label = label;
+        }
+
+        public int pingIntervalSeconds() {
+            return pingIntervalSeconds;
+        }
+
+        public String label() {
+            return label;
+        }
+
+        public static KeepaliveProfile fromString(String raw) {
+            if (raw == null || raw.trim().isEmpty()) {
+                return BALANCED;
+            }
+            try {
+                return KeepaliveProfile.valueOf(raw.trim().toUpperCase(Locale.ROOT));
+            } catch (IllegalArgumentException ignored) {
+                return BALANCED;
+            }
+        }
+    }
+
+    public static final int DEFAULT_SCROLLBACK_MAX_LINES = 20_000;
+    public static final int MIN_SCROLLBACK_MAX_LINES = 2_000;
+    public static final int MAX_SCROLLBACK_MAX_LINES = 50_000;
 
     public record WorkspacePrefs(
             float baseFontSp,
@@ -34,13 +74,25 @@ public final class TerminalSessionDiskCache {
             String lastActiveSessionId,
             boolean autoWatchEnabled,
             boolean notifPromptShownOnce,
-            boolean autoFollowEnabled) {
+            boolean autoFollowEnabled,
+            int scrollbackMaxLines,
+            KeepaliveProfile keepaliveProfile,
+            boolean defaultRawInputMode) {
 
         public WorkspacePrefs(
                 float baseFontSp,
                 ViewportMetricsCalculator.ScalePolicy scalePolicy,
                 String lastActiveSessionId) {
-            this(baseFontSp, scalePolicy, lastActiveSessionId, true, false, true);
+            this(
+                    baseFontSp,
+                    scalePolicy,
+                    lastActiveSessionId,
+                    true,
+                    false,
+                    true,
+                    DEFAULT_SCROLLBACK_MAX_LINES,
+                    KeepaliveProfile.BALANCED,
+                    false);
         }
 
         public WorkspacePrefs(
@@ -55,7 +107,29 @@ public final class TerminalSessionDiskCache {
                     lastActiveSessionId,
                     autoWatchEnabled,
                     notifPromptShownOnce,
-                    true);
+                    true,
+                    DEFAULT_SCROLLBACK_MAX_LINES,
+                    KeepaliveProfile.BALANCED,
+                    false);
+        }
+
+        public WorkspacePrefs(
+                float baseFontSp,
+                ViewportMetricsCalculator.ScalePolicy scalePolicy,
+                String lastActiveSessionId,
+                boolean autoWatchEnabled,
+                boolean notifPromptShownOnce,
+                boolean autoFollowEnabled) {
+            this(
+                    baseFontSp,
+                    scalePolicy,
+                    lastActiveSessionId,
+                    autoWatchEnabled,
+                    notifPromptShownOnce,
+                    autoFollowEnabled,
+                    DEFAULT_SCROLLBACK_MAX_LINES,
+                    KeepaliveProfile.BALANCED,
+                    false);
         }
     }
 
@@ -69,27 +143,55 @@ public final class TerminalSessionDiskCache {
             int exitCode,
             int serverCols,
             int serverRows,
-            byte[] rawAnsiTail) {}
+            byte[] rawAnsiTail,
+            long outputWatermark) {
+
+        public CachedSessionEntry(
+                String sessionId,
+                String title,
+                String backend,
+                String cwd,
+                String shell,
+                boolean running,
+                int exitCode,
+                int serverCols,
+                int serverRows,
+                byte[] rawAnsiTail) {
+            this(
+                    sessionId,
+                    title,
+                    backend,
+                    cwd,
+                    shell,
+                    running,
+                    exitCode,
+                    serverCols,
+                    serverRows,
+                    rawAnsiTail,
+                    0L);
+        }
+    }
 
     private static final String CACHE_FILE_NAME = "session_cache_v3.json";
     private static final int MAX_SESSIONS = 12;
     private static final int MAX_RAW_ANSI_TAIL_BYTES = 64 * 1024;
+    private static final int MAX_CACHE_FILE_CHARS = 4 * 1024 * 1024;
     private static final long MAX_CACHE_FILE_BYTES = 4L * 1024L * 1024L;
+    private static final int MAX_CACHE_JSON_DEPTH = 16;
     private static final int DEFAULT_FALLBACK_COLS = 80;
     private static final int DEFAULT_FALLBACK_ROWS = 24;
-    private static final int MIN_COLS = 20;
-    private static final int MAX_COLS = 240;
-    private static final int MIN_ROWS = 6;
-    private static final int MAX_ROWS = 120;
 
-    private record PendingSnapshot(long seq, WorkspacePrefs prefs, List<CachedSessionEntry> entries) {}
+    private record PendingSnapshot(
+            long seq, WorkspacePrefs prefs, List<CachedSessionEntry> entries) {}
 
     private final File cacheFile;
     private final Object ioLock = new Object();
     private final AtomicLong generationSeq = new AtomicLong(0L);
+    private final AtomicLong clearedAtSeq = new AtomicLong(-1L);
     private long lastWrittenSeq = -1L;
     private final AtomicReference<PendingSnapshot> pendingAsync = new AtomicReference<>();
     private final AtomicBoolean asyncDrainScheduled = new AtomicBoolean(false);
+    private final AtomicInteger pendingPrefsTasks = new AtomicInteger(0);
     private final ExecutorService diskExecutor =
             Executors.newSingleThreadExecutor(
                     r -> {
@@ -106,31 +208,96 @@ public final class TerminalSessionDiskCache {
         this.cacheFile = cacheFile;
     }
 
+    static String computeSnapshotSignature(
+            List<TerminalSessionModel> sessions, WorkspacePrefs prefs) {
+        StringBuilder sb = new StringBuilder(256);
+        if (prefs != null) {
+            sb.append(prefs.baseFontSp())
+                    .append('|')
+                    .append(prefs.scalePolicy())
+                    .append('|')
+                    .append(prefs.lastActiveSessionId())
+                    .append('|')
+                    .append(prefs.autoWatchEnabled())
+                    .append('|')
+                    .append(prefs.notifPromptShownOnce())
+                    .append('|')
+                    .append(prefs.autoFollowEnabled())
+                    .append('|')
+                    .append(prefs.scrollbackMaxLines())
+                    .append('|')
+                    .append(prefs.keepaliveProfile())
+                    .append('|')
+                    .append(prefs.defaultRawInputMode());
+        }
+        sb.append("#n=").append(sessions != null ? sessions.size() : 0);
+        if (sessions != null) {
+            for (int i = 0; i < sessions.size(); i++) {
+                TerminalSessionModel s = sessions.get(i);
+                if (s != null) {
+                    sb.append(';')
+                            .append(s.sessionId())
+                            .append(':')
+                            .append(s.running())
+                            .append(':')
+                            .append(s.exitCode())
+                            .append(':')
+                            .append(s.serverCols())
+                            .append('x')
+                            .append(s.serverRows())
+                            .append(':')
+                            .append(s.buffer().outputRevision())
+                            .append(':')
+                            .append(s.outputWatermark())
+                            .append(':')
+                            .append(s.title())
+                            .append(':')
+                            .append(s.cwd());
+                }
+            }
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Parses {@link WorkspacePrefs} independently of {@code sessions[]} so a malformed session item
+     * or bad single preference field falls back safely without deleting the cache file.
+     */
     public WorkspacePrefs loadPrefs() {
         try {
             Map<String, Object> root = readRootObject();
             if (root == null) {
                 return defaultPrefs();
             }
-            Object rawFontObj = root.get("baseFontSp");
-            if (rawFontObj != null && !(rawFontObj instanceof Number)) {
-                clearNow();
-                return defaultPrefs();
-            }
             float rawSp =
-                    asFloat(rawFontObj, ViewportMetricsCalculator.DEFAULT_BASE_FONT_SP);
+                    asFloat(
+                            root.get("baseFontSp"),
+                            ViewportMetricsCalculator.DEFAULT_BASE_FONT_SP);
             float safeSp = sanitizeBaseFontSp(rawSp);
             ViewportMetricsCalculator.ScalePolicy policy =
-                    parseScalePolicy(asString(root.get("scalePolicy"), null));
+                    parseScalePolicy(StrictJson.optString(root, "scalePolicy"));
             String lastActive =
-                    sanitizeNullableId(asString(root.get("lastActiveSessionId"), null));
+                    sanitizeNullableId(StrictJson.optString(root, "lastActiveSessionId"));
             boolean autoWatch = asBoolean(root.get("autoWatchEnabled"), true);
             boolean notifPromptShown = asBoolean(root.get("notifPromptShownOnce"), false);
             boolean autoFollow = asBoolean(root.get("autoFollowEnabled"), true);
+            int scrollbackMax =
+                    sanitizeScrollbackLines(
+                            asInt(root.get("scrollbackMaxLines"), DEFAULT_SCROLLBACK_MAX_LINES));
+            KeepaliveProfile keepalive =
+                    KeepaliveProfile.fromString(StrictJson.optString(root, "keepaliveProfile"));
+            boolean defaultRaw = asBoolean(root.get("defaultRawInputMode"), false);
             return new WorkspacePrefs(
-                    safeSp, policy, lastActive, autoWatch, notifPromptShown, autoFollow);
-        } catch (Throwable corruptPrefsEx) {
-            clearNow();
+                    safeSp,
+                    policy,
+                    lastActive,
+                    autoWatch,
+                    notifPromptShown,
+                    autoFollow,
+                    scrollbackMax,
+                    keepalive,
+                    defaultRaw);
+        } catch (Throwable unexpectedEx) {
             return defaultPrefs();
         }
     }
@@ -141,7 +308,8 @@ public final class TerminalSessionDiskCache {
      */
     public void clearNow() {
         long seq = generationSeq.incrementAndGet();
-        pendingAsync.set(null);
+        clearedAtSeq.accumulateAndGet(seq, Math::max);
+        pendingAsync.updateAndGet(cur -> (cur != null && cur.seq() <= seq) ? null : cur);
         synchronized (ioLock) {
             lastWrittenSeq = Math.max(lastWrittenSeq, seq);
             deleteCacheFilesLocked();
@@ -174,13 +342,18 @@ public final class TerminalSessionDiskCache {
     public void savePrefs(WorkspacePrefs prefs) {
         long seq = generationSeq.incrementAndGet();
         WorkspacePrefs sanitizedPrefs = sanitizePrefs(prefs);
+        savePrefsAtSeq(seq, sanitizedPrefs);
+    }
+
+    private void savePrefsAtSeq(long seq, WorkspacePrefs sanitizedPrefs) {
         synchronized (ioLock) {
-            if (seq < lastWrittenSeq) {
+            if (seq < lastWrittenSeq || seq <= clearedAtSeq.get()) {
                 return;
             }
             List<CachedSessionEntry> existingSessions = loadSessionsLocked();
             writeSnapshotLocked(sanitizedPrefs, existingSessions);
             lastWrittenSeq = seq;
+            ioLock.notifyAll();
         }
     }
 
@@ -188,17 +361,35 @@ public final class TerminalSessionDiskCache {
         if (diskExecutor.isShutdown()) {
             return;
         }
+        final long seq = generationSeq.incrementAndGet();
         final WorkspacePrefs sanitizedPrefs = sanitizePrefs(prefs);
+        pendingPrefsTasks.incrementAndGet();
         try {
             diskExecutor.execute(
                     () -> {
                         try {
-                            savePrefs(sanitizedPrefs);
+                            savePrefsAtSeq(seq, sanitizedPrefs);
                         } catch (Throwable ignored) {
+                        } finally {
+                            synchronized (ioLock) {
+                                if (pendingPrefsTasks.decrementAndGet() <= 0) {
+                                    ioLock.notifyAll();
+                                }
+                            }
                         }
                     });
         } catch (RejectedExecutionException ignored) {
+            synchronized (ioLock) {
+                if (pendingPrefsTasks.decrementAndGet() <= 0) {
+                    ioLock.notifyAll();
+                }
+            }
         }
+    }
+
+    /** Package-private test hook to enqueue a barrier task on {@code diskExecutor}. */
+    void executeOnDiskThreadForTesting(Runnable task) {
+        diskExecutor.execute(task);
     }
 
     public List<CachedSessionEntry> loadSessions() {
@@ -226,32 +417,38 @@ public final class TerminalSessionDiskCache {
         List<CachedSessionEntry> entries = snapshotModels(sessions);
         pendingAsync.updateAndGet(cur -> (cur != null && cur.seq() <= seq) ? null : cur);
         synchronized (ioLock) {
-            if (seq < lastWrittenSeq) {
+            if (seq < lastWrittenSeq || seq <= clearedAtSeq.get()) {
                 return;
             }
-            WorkspacePrefs effectivePrefs =
-                    (prefs != null) ? sanitizePrefs(prefs) : loadPrefs();
+            WorkspacePrefs effectivePrefs = (prefs != null) ? sanitizePrefs(prefs) : loadPrefs();
             writeSnapshotLocked(effectivePrefs, entries);
             lastWrittenSeq = seq;
             ioLock.notifyAll();
         }
     }
 
+    private boolean hasPendingAsyncWork() {
+        return asyncDrainScheduled.get()
+                || pendingAsync.get() != null
+                || pendingPrefsTasks.get() > 0;
+    }
+
     /**
-     * ADV2-AND-02: Waits up to {@code maxWaitMs} for any in-flight {@link #saveSessionsAsync}
-     * daemon-thread write + {@code fsync()} to complete without re-serializing duplicate state.
+     * ADV2-AND-02 & Stage5-A03: Waits up to {@code maxWaitMs} for any in-flight
+     * {@link #saveSessionsAsync} or {@link #savePrefsAsync} daemon-thread write + {@code fsync()}
+     * to complete without re-serializing duplicate state.
      */
     public boolean awaitPendingAsyncFlush(long maxWaitMs) {
-        if (!asyncDrainScheduled.get() && pendingAsync.get() == null) {
+        if (!hasPendingAsyncWork()) {
             return true;
         }
         long safeWaitMs = Math.max(0L, maxWaitMs);
         long deadlineNanos = System.nanoTime() + (safeWaitMs * 1_000_000L);
         synchronized (ioLock) {
-            while (asyncDrainScheduled.get() || pendingAsync.get() != null) {
+            while (hasPendingAsyncWork()) {
                 long remainingNanos = deadlineNanos - System.nanoTime();
                 if (remainingNanos <= 0L) {
-                    return !asyncDrainScheduled.get() && pendingAsync.get() == null;
+                    return !hasPendingAsyncWork();
                 }
                 long waitMs = remainingNanos / 1_000_000L;
                 int waitNanos = (int) (remainingNanos % 1_000_000L);
@@ -259,7 +456,7 @@ public final class TerminalSessionDiskCache {
                     ioLock.wait(waitMs, waitNanos);
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
-                    return !asyncDrainScheduled.get() && pendingAsync.get() == null;
+                    return !hasPendingAsyncWork();
                 }
             }
             return true;
@@ -292,7 +489,7 @@ public final class TerminalSessionDiskCache {
                     break;
                 }
                 synchronized (ioLock) {
-                    if (next.seq() < lastWrittenSeq) {
+                    if (next.seq() < lastWrittenSeq || next.seq() <= clearedAtSeq.get()) {
                         continue;
                     }
                     WorkspacePrefs effectivePrefs =
@@ -303,7 +500,6 @@ public final class TerminalSessionDiskCache {
                 }
             }
         } catch (Throwable ignored) {
-            // Never terminate disk cache worker thread on unexpected runtime/filesystem failure.
         } finally {
             boolean reschedule = false;
             synchronized (ioLock) {
@@ -337,7 +533,7 @@ public final class TerminalSessionDiskCache {
             result.add(
                     new CachedSessionEntry(
                             m.sessionId().trim(),
-                            nonEmptyOr(m.title(), "rog-shell"),
+                            nonEmptyOr(m.title(), "chaos-shell"),
                             nonEmptyOr(m.backend(), "PTY"),
                             nonEmptyOr(m.cwd(), "~"),
                             nonEmptyOr(m.shell(), "/bin/bash"),
@@ -345,31 +541,24 @@ public final class TerminalSessionDiskCache {
                             m.exitCode(),
                             sanitizeCols(m.serverCols()),
                             sanitizeRows(m.serverRows()),
-                            tail != null ? tail : new byte[0]));
+                            tail != null ? tail : new byte[0],
+                            Math.max(0L, m.outputWatermark())));
         }
         return result;
     }
 
+    /**
+     * RETRO-CARBON-14: Per-session fault-isolated loading. Skips individual malformed entries in
+     * {@code sessions[]} instead of deleting the entire cache file and losing all healthy tabs.
+     */
     private List<CachedSessionEntry> loadSessionsLocked() {
         try {
             Map<String, Object> root = readRootObject();
             if (root == null) {
                 return Collections.emptyList();
             }
-            Object rawFontObj = root.get("baseFontSp");
-            if (rawFontObj != null && !(rawFontObj instanceof Number)) {
-                deleteCacheFilesLocked();
-                return Collections.emptyList();
-            }
-            Object rawList = root.get("sessions");
-            if (rawList == null) {
-                return Collections.emptyList();
-            }
-            if (!(rawList instanceof List<?> list)) {
-                deleteCacheFilesLocked();
-                return Collections.emptyList();
-            }
-            if (list.isEmpty()) {
+            List<?> list = StrictJson.optList(root, "sessions");
+            if (list == null || list.isEmpty()) {
                 return Collections.emptyList();
             }
             List<CachedSessionEntry> out = new ArrayList<>(Math.min(MAX_SESSIONS, list.size()));
@@ -378,61 +567,71 @@ public final class TerminalSessionDiskCache {
                     break;
                 }
                 if (!(elem instanceof Map<?, ?> item)) {
-                    deleteCacheFilesLocked();
-                    return Collections.emptyList();
-                }
-                Object rawColsObj = item.get("serverCols");
-                Object rawRowsObj = item.get("serverRows");
-                if ((rawColsObj != null && !(rawColsObj instanceof Number))
-                        || (rawRowsObj != null && !(rawRowsObj instanceof Number))) {
-                    deleteCacheFilesLocked();
-                    return Collections.emptyList();
-                }
-                String id =
-                        sanitizeUtf16String(asString(item.get("sessionId"), ""), 128).trim();
-                if (id.isEmpty()) {
                     continue;
                 }
-                String title =
-                        nonEmptyOr(
-                                sanitizeUtf16String(asString(item.get("title"), null), 256),
-                                "rog-shell");
-                String backend =
-                        nonEmptyOr(
-                                sanitizeUtf16String(asString(item.get("backend"), null), 64),
-                                "PTY");
-                String cwd =
-                        nonEmptyOr(
-                                sanitizeUtf16String(asString(item.get("cwd"), null), 1024),
-                                "~");
-                String shell =
-                        nonEmptyOr(
-                                sanitizeUtf16String(asString(item.get("shell"), null), 256),
-                                "/bin/bash");
-                boolean running = asBoolean(item.get("running"), true);
-                int exitCode = asInt(item.get("exitCode"), 0);
-                int cols = sanitizeCols(asInt(rawColsObj, DEFAULT_FALLBACK_COLS));
-                int rows = sanitizeRows(asInt(rawRowsObj, DEFAULT_FALLBACK_ROWS));
-                Object rawB64Obj = item.get("ansiTailBase64");
-                if (rawB64Obj != null && !(rawB64Obj instanceof String)) {
-                    deleteCacheFilesLocked();
-                    return Collections.emptyList();
+                try {
+                    CachedSessionEntry parsed = parseSingleSessionEntry(item);
+                    if (parsed != null) {
+                        out.add(parsed);
+                    }
+                } catch (RuntimeException ignoredSingleEntryError) {
+                    // Fault-isolated: skip only the corrupt entry while preserving valid sessions.
                 }
-                String b64 = (rawB64Obj instanceof String s) ? s : "";
-                byte[] tail = decodeBase64StrictOrThrow(b64, MAX_RAW_ANSI_TAIL_BYTES);
-                out.add(
-                        new CachedSessionEntry(
-                                id, title, backend, cwd, shell, running, exitCode, cols, rows, tail));
             }
             return Collections.unmodifiableList(out);
-        } catch (Throwable corruptEx) {
-            deleteCacheFilesLocked();
+        } catch (Throwable unexpectedEx) {
             return Collections.emptyList();
         }
     }
 
-    private void writeSnapshotLocked(
-            WorkspacePrefs prefs, List<CachedSessionEntry> entries) {
+    private static CachedSessionEntry parseSingleSessionEntry(Map<?, ?> item) {
+        String rawId = StrictJson.optString(item, "sessionId");
+        if (rawId == null) {
+            return null;
+        }
+        String id = sanitizeUtf16String(rawId, 128).trim();
+        if (id.isEmpty()) {
+            return null;
+        }
+        Object rawColsObj = item.get("serverCols");
+        Object rawRowsObj = item.get("serverRows");
+        if ((rawColsObj != null && !(rawColsObj instanceof Number))
+                || (rawRowsObj != null && !(rawRowsObj instanceof Number))) {
+            return null;
+        }
+        Object rawB64Obj = item.get("ansiTailBase64");
+        if (rawB64Obj != null && !(rawB64Obj instanceof String)) {
+            return null;
+        }
+        String b64 = (rawB64Obj instanceof String s) ? s : "";
+        byte[] tail = decodeBase64StrictOrThrow(b64, MAX_RAW_ANSI_TAIL_BYTES);
+
+        String title =
+                nonEmptyOr(
+                        sanitizeUtf16String(StrictJson.optString(item, "title"), 256),
+                        "chaos-shell");
+        String backend =
+                nonEmptyOr(
+                        sanitizeUtf16String(StrictJson.optString(item, "backend"), 64),
+                        "PTY");
+        String cwd =
+                nonEmptyOr(
+                        sanitizeUtf16String(StrictJson.optString(item, "cwd"), 1024),
+                        "~");
+        String shell =
+                nonEmptyOr(
+                        sanitizeUtf16String(StrictJson.optString(item, "shell"), 256),
+                        "/bin/bash");
+        boolean running = asBoolean(item.get("running"), true);
+        int exitCode = asInt(item.get("exitCode"), 0);
+        int cols = sanitizeCols(asInt(rawColsObj, DEFAULT_FALLBACK_COLS));
+        int rows = sanitizeRows(asInt(rawRowsObj, DEFAULT_FALLBACK_ROWS));
+        long watermark = Math.max(0L, StrictJson.optLongOrDefault(item, "outputWatermark", 0L));
+        return new CachedSessionEntry(
+                id, title, backend, cwd, shell, running, exitCode, cols, rows, tail, watermark);
+    }
+
+    private void writeSnapshotLocked(WorkspacePrefs prefs, List<CachedSessionEntry> entries) {
         if (cacheFile == null) {
             return;
         }
@@ -450,7 +649,6 @@ public final class TerminalSessionDiskCache {
                 try {
                     fos.getFD().sync();
                 } catch (IOException ignored) {
-                    // Best-effort fsync on filesystems that support FD sync.
                 }
             }
             try {
@@ -466,7 +664,6 @@ public final class TerminalSessionDiskCache {
                         StandardCopyOption.REPLACE_EXISTING);
             }
         } catch (IOException ignored) {
-            // Preserve prior valid cache file if disk write fails.
             if (tmpFile.exists()) {
                 //noinspection ResultOfMethodCallIgnored
                 tmpFile.delete();
@@ -486,20 +683,8 @@ public final class TerminalSessionDiskCache {
             }
             try {
                 String text = Files.readString(cacheFile.toPath(), StandardCharsets.UTF_8);
-                MiniJsonParser parser = new MiniJsonParser(text);
-                Object parsed = parser.parseRootValue();
-                if (parsed instanceof Map<?, ?> map) {
-                    Map<String, Object> typed = new LinkedHashMap<>();
-                    for (Map.Entry<?, ?> e : map.entrySet()) {
-                        if (e.getKey() instanceof String k) {
-                            typed.put(k, e.getValue());
-                        }
-                    }
-                    return typed;
-                }
-                deleteCacheFilesLocked();
-                return null;
-            } catch (Throwable corruptFileEx) {
+                return StrictJson.parseObject(text, MAX_CACHE_FILE_CHARS, MAX_CACHE_JSON_DEPTH);
+            } catch (Throwable corruptRootJsonEx) {
                 deleteCacheFilesLocked();
                 return null;
             }
@@ -527,6 +712,11 @@ public final class TerminalSessionDiskCache {
         sb.append("  \"autoWatchEnabled\": ").append(p.autoWatchEnabled()).append(",\n");
         sb.append("  \"notifPromptShownOnce\": ").append(p.notifPromptShownOnce()).append(",\n");
         sb.append("  \"autoFollowEnabled\": ").append(p.autoFollowEnabled()).append(",\n");
+        sb.append("  \"scrollbackMaxLines\": ").append(p.scrollbackMaxLines()).append(",\n");
+        sb.append("  \"keepaliveProfile\": ");
+        appendJsonString(sb, p.keepaliveProfile().name());
+        sb.append(",\n");
+        sb.append("  \"defaultRawInputMode\": ").append(p.defaultRawInputMode()).append(",\n");
         sb.append("  \"sessions\": [");
         List<CachedSessionEntry> safeEntries =
                 (entries == null) ? Collections.emptyList() : entries;
@@ -544,7 +734,7 @@ public final class TerminalSessionDiskCache {
             sb.append("\"sessionId\":");
             appendJsonString(sb, e.sessionId().trim());
             sb.append(",\"title\":");
-            appendJsonString(sb, nonEmptyOr(e.title(), "rog-shell"));
+            appendJsonString(sb, nonEmptyOr(e.title(), "chaos-shell"));
             sb.append(",\"backend\":");
             appendJsonString(sb, nonEmptyOr(e.backend(), "PTY"));
             sb.append(",\"cwd\":");
@@ -555,6 +745,7 @@ public final class TerminalSessionDiskCache {
             sb.append(",\"exitCode\":").append(e.exitCode());
             sb.append(",\"serverCols\":").append(sanitizeCols(e.serverCols()));
             sb.append(",\"serverRows\":").append(sanitizeRows(e.serverRows()));
+            sb.append(",\"outputWatermark\":").append(Math.max(0L, e.outputWatermark()));
             byte[] raw = clampTail(e.rawAnsiTail(), MAX_RAW_ANSI_TAIL_BYTES);
             sb.append(",\"ansiTailBase64\":");
             appendJsonString(sb, Base64.getEncoder().encodeToString(raw));
@@ -572,28 +763,7 @@ public final class TerminalSessionDiskCache {
             sb.append("null");
             return;
         }
-        String value = sanitizeUtf16String(rawValue, 4096);
-        sb.append('"');
-        for (int i = 0; i < value.length(); i++) {
-            char c = value.charAt(i);
-            switch (c) {
-                case '"' -> sb.append("\\\"");
-                case '\\' -> sb.append("\\\\");
-                case '\b' -> sb.append("\\b");
-                case '\f' -> sb.append("\\f");
-                case '\n' -> sb.append("\\n");
-                case '\r' -> sb.append("\\r");
-                case '\t' -> sb.append("\\t");
-                default -> {
-                    if (c < 0x20) {
-                        sb.append(String.format("\\u%04x", (int) c));
-                    } else {
-                        sb.append(c);
-                    }
-                }
-            }
-        }
-        sb.append('"');
+        StrictJson.appendEscapedString(sb, sanitizeUtf16String(rawValue, 4096));
     }
 
     private static WorkspacePrefs defaultPrefs() {
@@ -603,7 +773,10 @@ public final class TerminalSessionDiskCache {
                 null,
                 true,
                 false,
-                true);
+                true,
+                DEFAULT_SCROLLBACK_MAX_LINES,
+                KeepaliveProfile.BALANCED,
+                false);
     }
 
     private static WorkspacePrefs sanitizePrefs(WorkspacePrefs prefs) {
@@ -616,36 +789,46 @@ public final class TerminalSessionDiskCache {
                         ? prefs.scalePolicy()
                         : ViewportMetricsCalculator.ScalePolicy.AUTO_FIT_UNTIL_INPUT;
         String activeId = sanitizeNullableId(prefs.lastActiveSessionId());
+        int scrollback = sanitizeScrollbackLines(prefs.scrollbackMaxLines());
+        KeepaliveProfile keepalive =
+                (prefs.keepaliveProfile() != null)
+                        ? prefs.keepaliveProfile()
+                        : KeepaliveProfile.BALANCED;
         return new WorkspacePrefs(
                 sp,
                 policy,
                 activeId,
                 prefs.autoWatchEnabled(),
                 prefs.notifPromptShownOnce(),
-                prefs.autoFollowEnabled());
+                prefs.autoFollowEnabled(),
+                scrollback,
+                keepalive,
+                prefs.defaultRawInputMode());
+    }
+
+    static int sanitizeScrollbackLines(int lines) {
+        if (lines <= 0) {
+            return DEFAULT_SCROLLBACK_MAX_LINES;
+        }
+        return Math.max(MIN_SCROLLBACK_MAX_LINES, Math.min(MAX_SCROLLBACK_MAX_LINES, lines));
     }
 
     static float sanitizeBaseFontSp(float sp) {
-        if (Float.isNaN(sp) || Float.isInfinite(sp) || sp <= 0f) {
-            return ViewportMetricsCalculator.DEFAULT_BASE_FONT_SP;
-        }
-        return Math.max(
-                ViewportMetricsCalculator.MIN_BASE_FONT_SP,
-                Math.min(ViewportMetricsCalculator.MAX_FONT_SP, sp));
+        return ViewportMetricsCalculator.sanitizeBaseFontSp(sp);
     }
 
     static int sanitizeCols(int cols) {
         if (cols <= 0) {
             return DEFAULT_FALLBACK_COLS;
         }
-        return Math.max(MIN_COLS, Math.min(MAX_COLS, cols));
+        return ViewportMetricsCalculator.clampCols(cols);
     }
 
     static int sanitizeRows(int rows) {
         if (rows <= 0) {
             return DEFAULT_FALLBACK_ROWS;
         }
-        return Math.max(MIN_ROWS, Math.min(MAX_ROWS, rows));
+        return ViewportMetricsCalculator.clampRows(rows);
     }
 
     private static ViewportMetricsCalculator.ScalePolicy parseScalePolicy(String raw) {
@@ -730,10 +913,6 @@ public final class TerminalSessionDiskCache {
         return clampTail(decoded, maxBytes);
     }
 
-    private static String asString(Object o, String fallback) {
-        return (o instanceof String s) ? s : fallback;
-    }
-
     private static boolean asBoolean(Object o, boolean fallback) {
         return (o instanceof Boolean b) ? b : fallback;
     }
@@ -764,192 +943,5 @@ public final class TerminalSessionDiskCache {
             return f;
         }
         return fallback;
-    }
-
-    /**
-     * Minimal zero-dependency RFC-8259 JSON parser supporting objects, arrays, strings, numbers,
-     * booleans, and null without relying on Android framework {@code org.json} stubs.
-     */
-    private static final class MiniJsonParser {
-        private static final int MAX_JSON_DEPTH = 16;
-
-        private final String src;
-        private int pos = 0;
-
-        MiniJsonParser(String src) {
-            this.src = (src != null) ? src : "";
-        }
-
-        Object parseRootValue() {
-            Object val = parseValue(0);
-            skipWs();
-            if (pos != src.length()) {
-                throw new IllegalArgumentException("Unexpected trailing JSON data at " + pos);
-            }
-            return val;
-        }
-
-        private Object parseValue(int depth) {
-            if (depth > MAX_JSON_DEPTH) {
-                throw new IllegalArgumentException(
-                        "JSON nesting depth exceeds MAX_JSON_DEPTH (" + MAX_JSON_DEPTH + ")");
-            }
-            skipWs();
-            if (pos >= src.length()) {
-                throw new IllegalArgumentException("Unexpected EOF");
-            }
-            char c = src.charAt(pos);
-            return switch (c) {
-                case '{' -> parseObject(depth + 1);
-                case '[' -> parseArray(depth + 1);
-                case '"' -> parseString();
-                case 't', 'f' -> parseBoolean();
-                case 'n' -> parseNull();
-                default -> parseNumber();
-            };
-        }
-
-        private Map<String, Object> parseObject(int depth) {
-            pos++; // '{'
-            Map<String, Object> map = new LinkedHashMap<>();
-            skipWs();
-            if (pos < src.length() && src.charAt(pos) == '}') {
-                pos++;
-                return map;
-            }
-            while (pos < src.length()) {
-                skipWs();
-                String key = parseString();
-                skipWs();
-                expect(':');
-                Object val = parseValue(depth);
-                map.put(key, val);
-                skipWs();
-                if (pos < src.length() && src.charAt(pos) == ',') {
-                    pos++;
-                } else {
-                    expect('}');
-                    break;
-                }
-            }
-            return map;
-        }
-
-        private List<Object> parseArray(int depth) {
-            pos++; // '['
-            List<Object> list = new ArrayList<>();
-            skipWs();
-            if (pos < src.length() && src.charAt(pos) == ']') {
-                pos++;
-                return list;
-            }
-            while (pos < src.length()) {
-                list.add(parseValue(depth));
-                skipWs();
-                if (pos < src.length() && src.charAt(pos) == ',') {
-                    pos++;
-                } else {
-                    expect(']');
-                    break;
-                }
-            }
-            return list;
-        }
-
-        private String parseString() {
-            expect('"');
-            StringBuilder sb = new StringBuilder();
-            while (pos < src.length()) {
-                char c = src.charAt(pos++);
-                if (c == '"') {
-                    return sb.toString();
-                }
-                if (c == '\\') {
-                    if (pos >= src.length()) {
-                        throw new IllegalArgumentException("Unterminated escape");
-                    }
-                    char esc = src.charAt(pos++);
-                    switch (esc) {
-                        case '"', '\\', '/' -> sb.append(esc);
-                        case 'b' -> sb.append('\b');
-                        case 'f' -> sb.append('\f');
-                        case 'n' -> sb.append('\n');
-                        case 'r' -> sb.append('\r');
-                        case 't' -> sb.append('\t');
-                        case 'u' -> {
-                            if (pos + 4 > src.length()) {
-                                throw new IllegalArgumentException("Short unicode escape");
-                            }
-                            String hex = src.substring(pos, pos + 4);
-                            pos += 4;
-                            sb.append((char) Integer.parseInt(hex, 16));
-                        }
-                        default -> throw new IllegalArgumentException("Invalid escape: " + esc);
-                    }
-                } else {
-                    sb.append(c);
-                }
-            }
-            throw new IllegalArgumentException("Unterminated string");
-        }
-
-        private Boolean parseBoolean() {
-            if (src.startsWith("true", pos)) {
-                pos += 4;
-                return Boolean.TRUE;
-            }
-            if (src.startsWith("false", pos)) {
-                pos += 5;
-                return Boolean.FALSE;
-            }
-            throw new IllegalArgumentException("Invalid boolean");
-        }
-
-        private Object parseNull() {
-            if (src.startsWith("null", pos)) {
-                pos += 4;
-                return null;
-            }
-            throw new IllegalArgumentException("Invalid null");
-        }
-
-        private Number parseNumber() {
-            int start = pos;
-            if (pos < src.length() && (src.charAt(pos) == '-' || src.charAt(pos) == '+')) {
-                pos++;
-            }
-            boolean isFloat = false;
-            while (pos < src.length()) {
-                char c = src.charAt(pos);
-                if (c >= '0' && c <= '9') {
-                    pos++;
-                } else if (c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-') {
-                    isFloat = true;
-                    pos++;
-                } else {
-                    break;
-                }
-            }
-            String token = src.substring(start, pos);
-            return isFloat ? Double.valueOf(token) : Long.valueOf(token);
-        }
-
-        private void skipWs() {
-            while (pos < src.length()) {
-                char c = src.charAt(pos);
-                if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-                    pos++;
-                } else {
-                    break;
-                }
-            }
-        }
-
-        private void expect(char expected) {
-            if (pos >= src.length() || src.charAt(pos) != expected) {
-                throw new IllegalArgumentException("Expected '" + expected + "' at " + pos);
-            }
-            pos++;
-        }
     }
 }

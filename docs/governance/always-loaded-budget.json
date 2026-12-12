@@ -1,0 +1,48 @@
+{
+  "schema_version": "1.0",
+  "token_estimator": {
+    "bytes_per_token_divisor": 3.8,
+    "disallow_minified_long_lines_over_bytes": 240
+  },
+  "budgets": {
+    "canonical_l0": {
+      "path": "AGENTS.md",
+      "max_bytes": 4096,
+      "max_lines": 95,
+      "max_estimated_tokens": 1080
+    },
+    "host_shims_l0": {
+      "max_bytes_each": 384,
+      "max_lines_each": 14,
+      "files": [
+        "CLAUDE.md",
+        "GEMINI.md",
+        ".github/copilot-instructions.md",
+        ".grok/instructions.md",
+        ".cursor/rules/00-governance.mdc",
+        ".clinerules",
+        ".windsurfrules"
+      ]
+    },
+    "host_configs": {
+      "max_bytes_each": 1024,
+      "files": [
+        ".claude/settings.json",
+        ".gemini/settings.json",
+        ".codex/config.toml",
+        ".grok/config.toml",
+        ".opencode/opencode.json"
+      ]
+    },
+    "effective_single_host_l0_max_bytes": 4480,
+    "aggregate_all_governance_files_max_bytes": 12288,
+    "l1_indexes": {
+      "max_bytes_each": 2560,
+      "files": [
+        "llms.txt",
+        "docs/INDEX.md",
+        "docs/retrospectives/ACTIVE_INVARIANTS.md"
+      ]
+    }
+  }
+}

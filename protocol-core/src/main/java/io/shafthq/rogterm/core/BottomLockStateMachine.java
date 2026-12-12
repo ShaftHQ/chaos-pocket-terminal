@@ -4,7 +4,8 @@ import java.util.function.LongSupplier;
 
 /**
  * Deterministic 3-state scroll-to-bottom pin state machine eliminating deferred {@code post()}
- * clobbering, active fling drop-outs, and double-{@code paddingTop} overshoot.
+ * clobbering, active fling drop-outs, double-{@code paddingTop} overshoot, and invisible unread
+ * output jump pills when {@code Auto-Follow} is paused (RETRO-CARBON-05).
  */
 public final class BottomLockStateMachine {
     public static final int BOTTOM_LOCK_TOLERANCE_PX = 2;
@@ -62,6 +63,14 @@ public final class BottomLockStateMachine {
     }
 
     public void onUserTouchDragUp() {
+        if (this.pinState != PinState.USER_SCROLLED_UP) {
+            this.jumpEpoch++;
+            this.pinState = PinState.USER_SCROLLED_UP;
+            this.unreadLines = 0;
+        }
+    }
+
+    public void onAutoFollowPausedAwayFromBottom() {
         if (this.pinState != PinState.USER_SCROLLED_UP) {
             this.jumpEpoch++;
             this.pinState = PinState.USER_SCROLLED_UP;
@@ -137,6 +146,18 @@ public final class BottomLockStateMachine {
             long sum = (long) unreadLines + addedLines;
             unreadLines = (sum > Integer.MAX_VALUE) ? Integer.MAX_VALUE : (int) sum;
         }
+    }
+
+    public void onNewOutputLines(int addedLines, boolean autoFollowEnabled, boolean atExactPixelBottom) {
+        if (addedLines <= 0) {
+            return;
+        }
+        if (!autoFollowEnabled && !atExactPixelBottom && pinState != PinState.USER_SCROLLED_UP) {
+            jumpEpoch++;
+            pinState = PinState.USER_SCROLLED_UP;
+            unreadLines = 0;
+        }
+        onNewOutputLines(addedLines);
     }
 
     public static boolean isAtExactPixelBottom(

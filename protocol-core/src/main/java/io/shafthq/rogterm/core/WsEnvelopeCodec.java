@@ -7,12 +7,12 @@ import java.util.Map;
 import java.util.Objects;
 
 /**
- * Zero-dependency RFC 8259 JSON encoder/decoder for {@link WsEnvelope} supporting both
- * server and Android WebSocket fields seamlessly.
+ * Zero-dependency RFC 8259 JSON encoder/decoder for {@link WsEnvelope} delegating parsing
+ * and escaping to {@link StrictJson} while preserving backward-compatible wire omissions.
  */
 public final class WsEnvelopeCodec {
 
-    public static final int MAX_JSON_DEPTH = 32;
+    public static final int MAX_JSON_DEPTH = StrictJson.DEFAULT_MAX_DEPTH;
 
     private WsEnvelopeCodec() {
     }
@@ -60,7 +60,7 @@ public final class WsEnvelopeCodec {
             if (wids != null) {
                 for (int i = 0; i < wids.size(); i++) {
                     if (i > 0) sb.append(',');
-                    WireCodec.appendJsonString(sb, wids.get(i));
+                    StrictJson.appendEscapedString(sb, wids.get(i));
                 }
             }
             sb.append(']');
@@ -69,6 +69,32 @@ public final class WsEnvelopeCodec {
         first = appendLong(sb, first, "alertSeq", frame.alertSeq());
         first = appendStr(sb, first, "activityState", frame.activityState());
         first = appendStr(sb, first, "activeCommand", frame.activeCommand());
+        if (frame.resumeWatermarks() != null && !frame.resumeWatermarks().isEmpty()) {
+            if (!first) sb.append(',');
+            first = false;
+            sb.append("\"resumeWatermarks\":{");
+            boolean firstWm = true;
+            for (Map.Entry<String, Long> entry : frame.resumeWatermarks().entrySet()) {
+                if (entry.getKey() == null || entry.getValue() == null) {
+                    continue;
+                }
+                if (!firstWm) sb.append(',');
+                firstWm = false;
+                StrictJson.appendEscapedString(sb, entry.getKey());
+                sb.append(':').append(entry.getValue().longValue());
+            }
+            sb.append('}');
+        }
+        first = appendLong(sb, first, "lastAlertSeq", frame.lastAlertSeq());
+        first = appendLong(sb, first, "startOffset", frame.startOffset());
+        first = appendLong(sb, first, "endOffset", frame.endOffset());
+        first = appendLong(sb, first, "serverTimestampMs", frame.serverTimestampMs());
+        if (frame.serverHealth() != null) {
+            if (!first) sb.append(',');
+            first = false;
+            sb.append("\"serverHealth\":");
+            encodeServerHealth(sb, frame.serverHealth());
+        }
         if (frame.sessions() != null && (!frame.sessions().isEmpty()
                 || WsEnvelope.TYPE_SESSION_LIST.equals(frame.type())
                 || WsEnvelope.TYPE_AUTH_OK.equals(frame.type()))) {
@@ -98,7 +124,16 @@ public final class WsEnvelopeCodec {
                 sf = appendStr(sb, sf, "lastLine", s.lastLine());
                 sf = appendLong(sb, sf, "createdEpochMillis", s.createdEpochMillis());
                 sf = appendStr(sb, sf, "activityState", s.activityState());
-                appendStr(sb, sf, "activeCommand", s.activeCommand());
+                sf = appendStr(sb, sf, "activeCommand", s.activeCommand());
+                if (s.outputWatermark() != 0L) {
+                    sf = appendLong(sb, sf, "outputWatermark", s.outputWatermark());
+                }
+                if (s.exitedAtMs() != 0L) {
+                    sf = appendLong(sb, sf, "exitedAtMs", s.exitedAtMs());
+                }
+                if (s.customTitleLocked()) {
+                    appendBool(sb, sf, "customTitleLocked", Boolean.TRUE);
+                }
                 sb.append('}');
             }
             sb.append(']');
@@ -109,49 +144,76 @@ public final class WsEnvelopeCodec {
         return sb.toString();
     }
 
+    private static void encodeServerHealth(StringBuilder sb, WsEnvelope.ServerHealthSnapshot h) {
+        sb.append('{');
+        boolean f = true;
+        f = appendStr(sb, f, "daemonVersion", h.daemonVersion());
+        f = appendLong(sb, f, "uptimeMs", h.uptimeMs());
+        f = appendStr(sb, f, "transportMode", h.transportMode());
+        f = appendInt(sb, f, "activeClientCount", h.activeClientCount());
+        f = appendLong(sb, f, "jvmHeapUsedBytes", h.jvmHeapUsedBytes());
+        f = appendLong(sb, f, "jvmHeapMaxBytes", h.jvmHeapMaxBytes());
+        f = appendInt(sb, f, "activeSessionsCount", h.activeSessionsCount());
+        f = appendInt(sb, f, "retainedExitedSessionsCount", h.retainedExitedSessionsCount());
+        f = appendLong(sb, f, "droppedOutputBytes", h.droppedOutputBytes());
+        f = appendLong(sb, f, "evictedChunkCount", h.evictedChunkCount());
+        f = appendBool(sb, f, "cloudflaredAlive", h.cloudflaredAlive());
+        f = appendLong(sb, f, "lastBeaconPublishAtMs", h.lastBeaconPublishAtMs());
+        f = appendStr(sb, f, "lastBeaconStatus", h.lastBeaconStatus());
+        f = appendLong(sb, f, "oidcJwksCacheAgeSec", h.oidcJwksCacheAgeSec());
+        if (!f) sb.append(',');
+        sb.append("\"recentEvents\":[");
+        List<String> events = h.recentEvents();
+        for (int i = 0; i < events.size(); i++) {
+            if (i > 0) sb.append(',');
+            StrictJson.appendEscapedString(sb, events.get(i));
+        }
+        sb.append("]}");
+    }
+
     public static WsEnvelope decode(String json) {
         Objects.requireNonNull(json, "json must not be null");
-        Object root = new MiniJsonParser(json).parseRoot();
-        if (!(root instanceof Map<?, ?> map)) {
-            throw new IllegalArgumentException("Expected JSON object for WsEnvelope");
-        }
-        String type = reqString(map, "type");
-        String requestId = optString(map, "requestId");
-        String idToken = optString(map, "idToken");
-        String deviceSeal = optString(map, "deviceSeal");
-        String clientAndroidIdHash = optString(map, "clientAndroidIdHash");
-        String clientDeviceSealHash = optString(map, "clientDeviceSealHash");
-        Long timestampMs = optLong(map, "timestampMs");
-        String nonceHex = optString(map, "nonceHex");
-        String transcriptHmacHex = optString(map, "transcriptHmacHex");
-        String serverNonceHex = optString(map, "serverNonceHex");
-        String rogMacProofHmacHex = optString(map, "rogMacProofHmacHex");
-        String sessionId = optString(map, "sessionId");
-        String createdSessionId = optString(map, "createdSessionId");
-        String title = optString(map, "title");
-        String cwd = optString(map, "cwd");
-        Integer cols = optInt(map, "cols");
-        Integer rows = optInt(map, "rows");
-        String shell = optString(map, "shell");
-        String backend = optString(map, "backend");
-        Boolean headed = optBool(map, "headed");
-        String signal = optString(map, "signal");
-        Boolean force = optBool(map, "force");
-        String dataBase64 = optString(map, "dataBase64");
-        String data = optString(map, "data");
-        Boolean isReplay = optBool(map, "isReplay");
-        Boolean partialReplay = optBool(map, "partialReplay");
-        Boolean replayComplete = optBool(map, "replayComplete");
-        Integer exitCode = optInt(map, "exitCode");
-        String code = optString(map, "code");
-        String message = optString(map, "message");
-        Boolean quiet = optBool(map, "quiet");
+        Map<String, Object> map = StrictJson.parseObject(json, StrictJson.DEFAULT_MAX_INPUT_CHARS, MAX_JSON_DEPTH);
+        String type = StrictJson.reqString(map, "type");
+        String requestId = StrictJson.optString(map, "requestId");
+        String idToken = StrictJson.optString(map, "idToken");
+        String deviceSeal = StrictJson.optString(map, "deviceSeal");
+        String clientAndroidIdHash = StrictJson.optString(map, "clientAndroidIdHash");
+        String clientDeviceSealHash = StrictJson.optString(map, "clientDeviceSealHash");
+        Long timestampMs = StrictJson.optLong(map, "timestampMs");
+        String nonceHex = StrictJson.optString(map, "nonceHex");
+        String transcriptHmacHex = StrictJson.optString(map, "transcriptHmacHex");
+        String serverNonceHex = StrictJson.optString(map, "serverNonceHex");
+        String rogMacProofHmacHex = StrictJson.optString(map, "rogMacProofHmacHex");
+        String sessionId = StrictJson.optString(map, "sessionId");
+        String createdSessionId = StrictJson.optString(map, "createdSessionId");
+        String title = StrictJson.optString(map, "title");
+        String cwd = StrictJson.optString(map, "cwd");
+        Integer cols = StrictJson.optInt(map, "cols");
+        Integer rows = StrictJson.optInt(map, "rows");
+        String shell = StrictJson.optString(map, "shell");
+        String backend = StrictJson.optString(map, "backend");
+        Boolean headed = StrictJson.optBool(map, "headed");
+        String signal = StrictJson.optString(map, "signal");
+        Boolean force = StrictJson.optBool(map, "force");
+        String dataBase64 = StrictJson.optString(map, "dataBase64");
+        String data = StrictJson.optString(map, "data");
+        Boolean isReplay = StrictJson.optBool(map, "isReplay");
+        Boolean partialReplay = StrictJson.optBool(map, "partialReplay");
+        Boolean replayComplete = StrictJson.optBool(map, "replayComplete");
+        Integer exitCode = StrictJson.optInt(map, "exitCode");
+        String code = StrictJson.optString(map, "code");
+        String message = StrictJson.optString(map, "message");
+        Boolean quiet = StrictJson.optBool(map, "quiet");
+
         List<String> watchedSessionIds = null;
+        boolean explicitWatchedSessionIds = false;
         if (map.containsKey("watchedSessionIds") && map.get("watchedSessionIds") != null) {
             Object rawWatched = map.get("watchedSessionIds");
             if (!(rawWatched instanceof List<?> wList)) {
                 throw new IllegalArgumentException("watchedSessionIds must be a JSON array");
             }
+            explicitWatchedSessionIds = true;
             watchedSessionIds = new ArrayList<>(wList.size());
             for (Object item : wList) {
                 if (item instanceof String ws && !ws.trim().isEmpty()) {
@@ -159,6 +221,7 @@ public final class WsEnvelopeCodec {
                 }
             }
         } else if (WsEnvelope.TYPE_WATCH_MODE_SET.equals(type) && data != null && !data.isBlank()) {
+            explicitWatchedSessionIds = true;
             watchedSessionIds = new ArrayList<>();
             for (String tok : data.split(",")) {
                 if (!tok.trim().isEmpty()) {
@@ -166,119 +229,168 @@ public final class WsEnvelopeCodec {
                 }
             }
         }
-        String alertKind = optString(map, "alertKind");
+
+        String alertKind = StrictJson.optString(map, "alertKind");
         if (alertKind == null && WsEnvelope.TYPE_SESSION_ALERT.equals(type)) {
             alertKind = code;
         }
-        Long alertSeq = optLong(map, "alertSeq");
-        String activityState = optString(map, "activityState");
-        String activeCommand = optString(map, "activeCommand");
+        Long alertSeq = StrictJson.optLong(map, "alertSeq");
+        String activityState = StrictJson.optString(map, "activityState");
+        String activeCommand = StrictJson.optString(map, "activeCommand");
+
+        Map<String, Long> resumeWatermarks = null;
+        Object rawWatermarks = map.get("resumeWatermarks");
+        if (rawWatermarks != null) {
+            if (!(rawWatermarks instanceof Map<?, ?> wmMap)) {
+                throw new IllegalArgumentException("resumeWatermarks must be a JSON object");
+            }
+            resumeWatermarks = new LinkedHashMap<>(wmMap.size());
+            for (Map.Entry<?, ?> entry : wmMap.entrySet()) {
+                if (entry.getKey() instanceof String k && !k.trim().isEmpty() && entry.getValue() != null) {
+                    if (!(entry.getValue() instanceof Number n)) {
+                        throw new IllegalArgumentException("resumeWatermarks value for '" + k + "' must be numeric");
+                    }
+                    long wv = n.longValue();
+                    if (wv >= 0L) {
+                        resumeWatermarks.put(k.trim(), wv);
+                    }
+                }
+            }
+        }
+        Long lastAlertSeq = StrictJson.optLong(map, "lastAlertSeq");
+        Long startOffset = StrictJson.optLong(map, "startOffset");
+        if (startOffset == null) {
+            startOffset = StrictJson.optLong(map, "resumeWatermark");
+        }
+        Long endOffset = StrictJson.optLong(map, "endOffset");
+        Long serverTimestampMs = StrictJson.optLong(map, "serverTimestampMs");
+
+        WsEnvelope.ServerHealthSnapshot serverHealth = null;
+        Object rawHealth = map.get("serverHealth");
+        if (rawHealth != null) {
+            if (!(rawHealth instanceof Map<?, ?> hm)) {
+                throw new IllegalArgumentException("serverHealth must be a JSON object");
+            }
+            List<String> recentEvents = new ArrayList<>();
+            List<?> rawEvents = StrictJson.optList(hm, "recentEvents");
+            if (rawEvents != null) {
+                for (Object ev : rawEvents) {
+                    if (ev instanceof String es) {
+                        recentEvents.add(es);
+                    }
+                }
+            }
+            serverHealth = new WsEnvelope.ServerHealthSnapshot(
+                    StrictJson.optString(hm, "daemonVersion"),
+                    StrictJson.optLongOrDefault(hm, "uptimeMs", 0L),
+                    StrictJson.optString(hm, "transportMode"),
+                    StrictJson.optIntOrDefault(hm, "activeClientCount", 0),
+                    StrictJson.optLongOrDefault(hm, "jvmHeapUsedBytes", 0L),
+                    StrictJson.optLongOrDefault(hm, "jvmHeapMaxBytes", 0L),
+                    StrictJson.optIntOrDefault(hm, "activeSessionsCount", 0),
+                    StrictJson.optIntOrDefault(hm, "retainedExitedSessionsCount", 0),
+                    StrictJson.optLongOrDefault(hm, "droppedOutputBytes", 0L),
+                    StrictJson.optLongOrDefault(hm, "evictedChunkCount", 0L),
+                    Boolean.TRUE.equals(StrictJson.optBool(hm, "cloudflaredAlive")),
+                    StrictJson.optLongOrDefault(hm, "lastBeaconPublishAtMs", 0L),
+                    StrictJson.optString(hm, "lastBeaconStatus"),
+                    StrictJson.optLongOrDefault(hm, "oidcJwksCacheAgeSec", 0L),
+                    recentEvents);
+        }
 
         List<SessionSummary> sessions = new ArrayList<>();
         Object rawSessions = map.get("sessions");
         if (rawSessions instanceof List<?> list) {
             for (Object item : list) {
                 if (item instanceof Map<?, ?> sm) {
-                    String sid = optString(sm, "sessionId");
+                    String sid = StrictJson.optString(sm, "sessionId");
                     if (sid == null || sid.isEmpty()) {
-                        sid = reqString(sm, "id");
+                        sid = StrictJson.reqString(sm, "id");
                     }
-                    Boolean alive = optBool(sm, "alive");
+                    Boolean alive = StrictJson.optBool(sm, "alive");
                     if (alive == null) {
-                        alive = optBool(sm, "running");
+                        alive = StrictJson.optBool(sm, "running");
                     }
                     sessions.add(new SessionSummary(
                             sid,
-                            optString(sm, "title"),
-                            optString(sm, "cwd"),
-                            optIntOrDefault(sm, "cols", 80),
-                            optIntOrDefault(sm, "rows", 24),
-                            optString(sm, "backend"),
+                            StrictJson.optString(sm, "title"),
+                            StrictJson.optString(sm, "cwd"),
+                            StrictJson.optIntOrDefault(sm, "cols", 80),
+                            StrictJson.optIntOrDefault(sm, "rows", 24),
+                            StrictJson.optString(sm, "backend"),
                             Boolean.TRUE.equals(alive),
-                            optIntOrDefault(sm, "exitCode", 0),
-                            optString(sm, "lastLine"),
-                            optLongOrDefault(sm, "createdEpochMillis", 0L),
-                            optString(sm, "activityState"),
-                            optString(sm, "activeCommand")));
+                            StrictJson.optIntOrDefault(sm, "exitCode", 0),
+                            StrictJson.optString(sm, "lastLine"),
+                            StrictJson.optLongOrDefault(sm, "createdEpochMillis", 0L),
+                            StrictJson.optString(sm, "activityState"),
+                            StrictJson.optString(sm, "activeCommand"),
+                            StrictJson.optLongOrDefault(sm, "outputWatermark", 0L),
+                            StrictJson.optLongOrDefault(sm, "exitedAtMs", 0L),
+                            Boolean.TRUE.equals(StrictJson.optBool(sm, "customTitleLocked"))));
                 }
             }
         }
-        return new WsEnvelope(
-                type, requestId, idToken, deviceSeal, clientAndroidIdHash, clientDeviceSealHash,
-                timestampMs, nonceHex, transcriptHmacHex, serverNonceHex, rogMacProofHmacHex,
-                sessionId, createdSessionId, title, cwd, cols, rows, shell, backend, headed, signal, force,
-                dataBase64, data, isReplay, partialReplay, replayComplete, exitCode, sessions, code, message,
-                quiet, watchedSessionIds, alertKind, alertSeq, activityState, activeCommand);
-    }
 
-    private static String reqString(Map<?, ?> map, String key) {
-        String v = optString(map, key);
-        if (v == null || v.trim().isEmpty()) {
-            throw new IllegalArgumentException("Missing required string field: " + key);
-        }
-        return v;
-    }
-
-    private static String optString(Map<?, ?> map, String key) {
-        Object v = map.get(key);
-        return (v instanceof String s) ? s : null;
-    }
-
-    private static Integer optInt(Map<?, ?> map, String key) {
-        Object v = map.get(key);
-        if (v == null) {
-            return null;
-        }
-        if (!(v instanceof Number n)) {
-            throw new IllegalArgumentException("Expected numeric field for " + key);
-        }
-        if (n instanceof Double || n instanceof Float) {
-            double d = n.doubleValue();
-            if (!Double.isFinite(d) || d < Integer.MIN_VALUE || d > Integer.MAX_VALUE || d != Math.rint(d)) {
-                throw new IllegalArgumentException("Out-of-range or fractional 32-bit integer field " + key + ": " + d);
-            }
-            return (int) d;
-        }
-        long lv = n.longValue();
-        if (lv < Integer.MIN_VALUE || lv > Integer.MAX_VALUE) {
-            throw new IllegalArgumentException("Out-of-range 32-bit integer field " + key + ": " + lv);
-        }
-        return (int) lv;
-    }
-
-    private static int optIntOrDefault(Map<?, ?> map, String key, int fallback) {
-        Integer v = optInt(map, key);
-        return v != null ? v : fallback;
-    }
-
-    private static Long optLong(Map<?, ?> map, String key) {
-        Object v = map.get(key);
-        return (v instanceof Number n) ? n.longValue() : null;
-    }
-
-    private static long optLongOrDefault(Map<?, ?> map, String key, long fallback) {
-        Long v = optLong(map, key);
-        return v != null ? v : fallback;
-    }
-
-    private static Boolean optBool(Map<?, ?> map, String key) {
-        Object v = map.get(key);
-        return (v instanceof Boolean b) ? b : null;
+        return WsEnvelope.builder(type)
+                .requestId(requestId)
+                .idToken(idToken)
+                .deviceSeal(deviceSeal)
+                .clientAndroidIdHash(clientAndroidIdHash)
+                .clientDeviceSealHash(clientDeviceSealHash)
+                .timestampMs(timestampMs)
+                .nonceHex(nonceHex)
+                .transcriptHmacHex(transcriptHmacHex)
+                .serverNonceHex(serverNonceHex)
+                .rogMacProofHmacHex(rogMacProofHmacHex)
+                .sessionId(sessionId)
+                .createdSessionId(createdSessionId)
+                .title(title)
+                .cwd(cwd)
+                .cols(cols)
+                .rows(rows)
+                .shell(shell)
+                .backend(backend)
+                .headed(headed)
+                .signal(signal)
+                .force(force)
+                .dataBase64(dataBase64)
+                .data(data)
+                .isReplay(isReplay)
+                .partialReplay(partialReplay)
+                .replayComplete(replayComplete)
+                .exitCode(exitCode)
+                .sessions(sessions)
+                .code(code)
+                .message(message)
+                .quiet(quiet)
+                .watchedSessionIds(watchedSessionIds)
+                .explicitWatchedSessionIds(explicitWatchedSessionIds)
+                .alertKind(alertKind)
+                .alertSeq(alertSeq)
+                .activityState(activityState)
+                .activeCommand(activeCommand)
+                .resumeWatermarks(resumeWatermarks)
+                .lastAlertSeq(lastAlertSeq)
+                .startOffset(startOffset)
+                .endOffset(endOffset)
+                .serverTimestampMs(serverTimestampMs)
+                .serverHealth(serverHealth)
+                .build();
     }
 
     private static boolean appendStr(StringBuilder sb, boolean first, String key, String value) {
         if (value == null) return first;
         if (!first) sb.append(',');
-        WireCodec.appendJsonString(sb, key);
+        StrictJson.appendEscapedString(sb, key);
         sb.append(':');
-        WireCodec.appendJsonString(sb, value);
+        StrictJson.appendEscapedString(sb, value);
         return false;
     }
 
     private static boolean appendInt(StringBuilder sb, boolean first, String key, Integer value) {
         if (value == null) return first;
         if (!first) sb.append(',');
-        WireCodec.appendJsonString(sb, key);
+        StrictJson.appendEscapedString(sb, key);
         sb.append(':').append(value.intValue());
         return false;
     }
@@ -286,7 +398,7 @@ public final class WsEnvelopeCodec {
     private static boolean appendLong(StringBuilder sb, boolean first, String key, Long value) {
         if (value == null) return first;
         if (!first) sb.append(',');
-        WireCodec.appendJsonString(sb, key);
+        StrictJson.appendEscapedString(sb, key);
         sb.append(':').append(value.longValue());
         return false;
     }
@@ -294,244 +406,8 @@ public final class WsEnvelopeCodec {
     private static boolean appendBool(StringBuilder sb, boolean first, String key, Boolean value) {
         if (value == null) return first;
         if (!first) sb.append(',');
-        WireCodec.appendJsonString(sb, key);
+        StrictJson.appendEscapedString(sb, key);
         sb.append(':').append(value.booleanValue());
         return false;
     }
-
-    private static final class MiniJsonParser {
-        private final String s;
-        private int pos;
-        private int depth;
-
-        private MiniJsonParser(String s) {
-            this.s = s;
-        }
-
-        Object parseRoot() {
-            skipWs();
-            Object v = parseValue();
-            skipWs();
-            if (pos != s.length()) {
-                throw new IllegalArgumentException("Trailing characters in JSON at pos " + pos);
-            }
-            return v;
-        }
-
-        private Object parseValue() {
-            skipWs();
-            if (pos >= s.length()) {
-                throw new IllegalArgumentException("Unexpected end of JSON");
-            }
-            char c = s.charAt(pos);
-            return switch (c) {
-                case '{' -> parseObject();
-                case '[' -> parseArray();
-                case '"' -> parseString();
-                case 't', 'f' -> parseBoolean();
-                case 'n' -> parseNull();
-                default -> {
-                    if (c == '-' || (c >= '0' && c <= '9')) {
-                        yield parseNumber();
-                    }
-                    throw new IllegalArgumentException("Unexpected char '" + c + "' at pos " + pos);
-                }
-            };
-        }
-
-        private void enterContainer() {
-            depth++;
-            if (depth > MAX_JSON_DEPTH) {
-                throw new IllegalArgumentException("JSON nesting depth exceeds maximum " + MAX_JSON_DEPTH);
-            }
-        }
-
-        private void exitContainer() {
-            depth--;
-        }
-
-        private Map<String, Object> parseObject() {
-            enterContainer();
-            try {
-                pos++; // '{'
-                Map<String, Object> map = new LinkedHashMap<>();
-                skipWs();
-                if (pos < s.length() && s.charAt(pos) == '}') {
-                    pos++;
-                    return map;
-                }
-                while (true) {
-                    skipWs();
-                    if (pos >= s.length() || s.charAt(pos) != '"') {
-                        throw new IllegalArgumentException("Expected object key at pos " + pos);
-                    }
-                    String key = parseString();
-                    skipWs();
-                    if (pos >= s.length() || s.charAt(pos) != ':') {
-                        throw new IllegalArgumentException("Expected ':' at pos " + pos);
-                    }
-                    pos++;
-                    Object val = parseValue();
-                    map.put(key, val);
-                    skipWs();
-                    if (pos >= s.length()) {
-                        throw new IllegalArgumentException("Unterminated object");
-                    }
-                    char c = s.charAt(pos++);
-                    if (c == '}') {
-                        return map;
-                    }
-                    if (c != ',') {
-                        throw new IllegalArgumentException("Expected ',' or '}' at pos " + (pos - 1));
-                    }
-                }
-            } finally {
-                exitContainer();
-            }
-        }
-
-        private List<Object> parseArray() {
-            enterContainer();
-            try {
-                pos++; // '['
-                List<Object> list = new ArrayList<>();
-                skipWs();
-                if (pos < s.length() && s.charAt(pos) == ']') {
-                    pos++;
-                    return list;
-                }
-                while (true) {
-                    list.add(parseValue());
-                    skipWs();
-                    if (pos >= s.length()) {
-                        throw new IllegalArgumentException("Unterminated array");
-                    }
-                    char c = s.charAt(pos++);
-                    if (c == ']') {
-                        return list;
-                    }
-                    if (c != ',') {
-                        throw new IllegalArgumentException("Expected ',' or ']' at pos " + (pos - 1));
-                    }
-                }
-            } finally {
-                exitContainer();
-            }
-        }
-
-        private static int hexNibble(char h) {
-            if (h >= '0' && h <= '9') return h - '0';
-            if (h >= 'a' && h <= 'f') return 10 + (h - 'a');
-            if (h >= 'A' && h <= 'F') return 10 + (h - 'A');
-            throw new IllegalArgumentException("Invalid hex digit in \\uXXXX unicode escape: '" + h + "'");
-        }
-
-        private String parseString() {
-            pos++; // '"'
-            StringBuilder sb = new StringBuilder();
-            while (pos < s.length()) {
-                char c = s.charAt(pos++);
-                if (c == '"') {
-                    return sb.toString();
-                }
-                if (c < 0x20) {
-                    throw new IllegalArgumentException(
-                            "Unescaped control character 0x" + Integer.toHexString(c) + " in JSON string");
-                }
-                if (c == '\\') {
-                    if (pos >= s.length()) {
-                        throw new IllegalArgumentException("Unterminated escape");
-                    }
-                    char esc = s.charAt(pos++);
-                    switch (esc) {
-                        case '"' -> sb.append('"');
-                        case '\\' -> sb.append('\\');
-                        case '/' -> sb.append('/');
-                        case 'b' -> sb.append('\b');
-                        case 'f' -> sb.append('\f');
-                        case 'n' -> sb.append('\n');
-                        case 'r' -> sb.append('\r');
-                        case 't' -> sb.append('\t');
-                        case 'u' -> {
-                            if (pos + 4 > s.length()) {
-                                throw new IllegalArgumentException("Invalid unicode escape");
-                            }
-                            int codeUnit = (hexNibble(s.charAt(pos)) << 12)
-                                    | (hexNibble(s.charAt(pos + 1)) << 8)
-                                    | (hexNibble(s.charAt(pos + 2)) << 4)
-                                    | hexNibble(s.charAt(pos + 3));
-                            sb.append((char) codeUnit);
-                            pos += 4;
-                        }
-                        default -> throw new IllegalArgumentException("Invalid escape \\" + esc);
-                    }
-                } else {
-                    sb.append(c);
-                }
-            }
-            throw new IllegalArgumentException("Unterminated string");
-        }
-
-        private Boolean parseBoolean() {
-            if (s.startsWith("true", pos)) {
-                pos += 4;
-                return Boolean.TRUE;
-            }
-            if (s.startsWith("false", pos)) {
-                pos += 5;
-                return Boolean.FALSE;
-            }
-            throw new IllegalArgumentException("Invalid boolean at pos " + pos);
-        }
-
-        private Object parseNull() {
-            if (s.startsWith("null", pos)) {
-                pos += 4;
-                return null;
-            }
-            throw new IllegalArgumentException("Invalid null at pos " + pos);
-        }
-
-        private Number parseNumber() {
-            int start = pos;
-            if (s.charAt(pos) == '-') {
-                pos++;
-            }
-            while (pos < s.length() && Character.isDigit(s.charAt(pos))) {
-                pos++;
-            }
-            boolean isFloat = false;
-            if (pos < s.length() && s.charAt(pos) == '.') {
-                isFloat = true;
-                pos++;
-                while (pos < s.length() && Character.isDigit(s.charAt(pos))) {
-                    pos++;
-                }
-            }
-            if (pos < s.length() && (s.charAt(pos) == 'e' || s.charAt(pos) == 'E')) {
-                isFloat = true;
-                pos++;
-                if (pos < s.length() && (s.charAt(pos) == '+' || s.charAt(pos) == '-')) {
-                    pos++;
-                }
-                while (pos < s.length() && Character.isDigit(s.charAt(pos))) {
-                    pos++;
-                }
-            }
-            String numStr = s.substring(start, pos);
-            return isFloat ? Double.parseDouble(numStr) : Long.parseLong(numStr);
-        }
-
-        private void skipWs() {
-            while (pos < s.length()) {
-                char c = s.charAt(pos);
-                if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-                    pos++;
-                } else {
-                    break;
-                }
-            }
-        }
-    }
-
 }

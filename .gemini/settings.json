@@ -1,0 +1,17 @@
+{
+  "contextFileName": "AGENTS.md",
+  "fileFiltering": {
+    "respectGitIgnore": true,
+    "exclude": [
+      ".rogterm-secrets/**",
+      "**/*.p12",
+      "**/*.pfx",
+      "**/*.jks",
+      "**/*.keystore",
+      "**/rogterm-lock.properties",
+      "lock-bundle*.json",
+      "pairing.yaml",
+      "devices.json"
+    ]
+  }
+}

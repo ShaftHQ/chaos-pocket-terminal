@@ -1,6 +1,5 @@
 package io.shafthq.rogterm.core;
 
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
@@ -18,6 +17,7 @@ import java.security.spec.X509EncodedKeySpec;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import javax.crypto.Cipher;
 import javax.crypto.KeyAgreement;
@@ -30,18 +30,19 @@ import javax.crypto.spec.SecretKeySpec;
  * <ul>
  *   <li>Ephemeral ECDH P-256 ({@code secp256r1}) key exchange for Perfect Forward Secrecy (PFS)</li>
  *   <li>Mutual static ECDSA P-256 identity signatures pinned strictly to leaf SPKI SHA-256 digests</li>
- *   <li>HKDF-SHA256 session key derivation cryptographically bound to the shared installation salt,
- *       ROG hardware lock hash, and Phone MAC/Serial lock hashes</li>
+ *   <li>Overflow-safe timestamp skew validation, bounded client-nonce anti-replay cache, and sequence wrap guards</li>
+ *   <li>HKDF-SHA256 session key derivation cryptographically bound to installation salt and device lock hashes</li>
  *   <li>Directional {@code AES/GCM/NoPadding} (256-bit key, 96-bit monotonic sequence IV, 128-bit tag)</li>
  * </ul>
- * Ensures 100% zero-trust end-to-end confidentiality and mutual device pinning across BOTH direct
- * Internet/LAN TCP mTLS 1.3 sockets AND Layer-7 Internet WebSocket relays (e.g., Cloudflare Tunnel).
+ * (RETRO-CARBON-04)
  */
 public final class PinnedEcdhE2eeChannel {
 
     public static final String TYPE_E2EE_INIT = "E2EE_INIT";
     public static final String TYPE_E2EE_REPLY = "E2EE_REPLY";
     public static final String TYPE_E2EE_FRAME = "E2EE_FRAME";
+    public static final long MAX_HANDSHAKE_SKEW_MS = 60_000L;
+    public static final int MIN_HANDSHAKE_NONCE_HEX_CHARS = 32;
 
     private static final String EC_ALGORITHM = "EC";
     private static final String EC_CURVE = "secp256r1";
@@ -51,10 +52,22 @@ public final class PinnedEcdhE2eeChannel {
     private static final String HMAC_SHA256 = "HmacSHA256";
     private static final String AES_GCM = "AES/GCM/NoPadding";
     private static final int GCM_TAG_BITS = 128;
-    private static final long MAX_HANDSHAKE_SKEW_MS = 60_000L;
+
+    private static final ClockSkewValidator.NonceReplayCache DEFAULT_INIT_REPLAY_CACHE =
+            new ClockSkewValidator.NonceReplayCache(4096, 120_000L);
+
+    private static final ThreadLocal<Cipher> AES_GCM_CIPHER = ThreadLocal.withInitial(() -> {
+        try {
+            return Cipher.getInstance(AES_GCM);
+        } catch (GeneralSecurityException ex) {
+            throw new IllegalStateException("AES/GCM/NoPadding Cipher unavailable", ex);
+        }
+    });
 
     private final byte[] sendKey;
     private final byte[] recvKey;
+    private final SecretKeySpec sendKeySpec;
+    private final SecretKeySpec recvKeySpec;
     private final byte[] sendIvPrefix; // 4-byte directional salt prefix + 8-byte monotonic counter = 12-byte GCM IV
     private final byte[] recvIvPrefix;
     private long nextSendSeq = 1L;
@@ -68,6 +81,8 @@ public final class PinnedEcdhE2eeChannel {
     ) {
         this.sendKey = sendKey.clone();
         this.recvKey = recvKey.clone();
+        this.sendKeySpec = new SecretKeySpec(this.sendKey, "AES");
+        this.recvKeySpec = new SecretKeySpec(this.recvKey, "AES");
         this.sendIvPrefix = sendIvPrefix.clone();
         this.recvIvPrefix = recvIvPrefix.clone();
     }
@@ -141,17 +156,58 @@ public final class PinnedEcdhE2eeChannel {
 
         public PinnedEcdhE2eeChannel completeWithServerReply(String replyJson)
                 throws GeneralSecurityException {
-            WireFrame frame = WireCodec.decode(replyJson);
+            return completeWithServerReply(replyJson, System.currentTimeMillis());
+        }
+
+        public PinnedEcdhE2eeChannel completeWithServerReply(String replyJson, long nowMs)
+                throws GeneralSecurityException {
+            final WireFrame frame;
+            try {
+                frame = WireCodec.decode(replyJson);
+            } catch (RuntimeException ex) {
+                throw new GeneralSecurityException("Malformed E2EE_REPLY JSON frame", ex);
+            }
             if (!TYPE_E2EE_REPLY.equals(frame.type())) {
                 throw new GeneralSecurityException("Expected E2EE_REPLY frame, got: " + frame.type());
             }
             Map<String, String> f = frame.fields();
+            String tsField = f.get("timestampMs");
+            if (tsField != null && !tsField.isEmpty()) {
+                final long replyTs;
+                try {
+                    replyTs = Long.parseLong(tsField.trim());
+                } catch (NumberFormatException ex) {
+                    throw new GeneralSecurityException("Malformed E2EE_REPLY timestampMs field", ex);
+                }
+                if (!ClockSkewValidator.isWithinSymmetricWindow(nowMs, replyTs, MAX_HANDSHAKE_SKEW_MS)) {
+                    throw new GeneralSecurityException("E2EE_REPLY timestamp outside 60s replay window");
+                }
+                if (!ClockSkewValidator.isWithinSymmetricWindow(nowMs, frame.timestampMs(), MAX_HANDSHAKE_SKEW_MS)) {
+                    throw new GeneralSecurityException("E2EE_REPLY envelope timestamp outside 60s replay window");
+                }
+            } else if (frame.timestampMs() != 0L
+                    && !ClockSkewValidator.isWithinSymmetricWindow(nowMs, frame.timestampMs(), MAX_HANDSHAKE_SKEW_MS)) {
+                throw new GeneralSecurityException("E2EE_REPLY timestamp outside 60s replay window");
+            }
+
             String serverStaticSpkiB64 = req(f, "serverStaticSpkiB64");
             String serverEphSpkiB64 = req(f, "serverEphSpkiB64");
             String serverNonceHex = req(f, "serverNonceHex");
             String signatureB64 = req(f, "signatureB64");
+            if (!isValidNonceHex(serverNonceHex)) {
+                throw new GeneralSecurityException("E2EE_REPLY serverNonceHex must be >= 32 hex characters");
+            }
 
-            byte[] serverStaticSpki = Base64.getDecoder().decode(serverStaticSpkiB64);
+            final byte[] serverStaticSpki;
+            final byte[] sigBytes;
+            final byte[] serverEphSpki;
+            try {
+                serverStaticSpki = Base64.getDecoder().decode(serverStaticSpkiB64);
+                sigBytes = Base64.getDecoder().decode(signatureB64);
+                serverEphSpki = Base64.getDecoder().decode(serverEphSpkiB64);
+            } catch (IllegalArgumentException ex) {
+                throw new GeneralSecurityException("Malformed Base64 in E2EE_REPLY", ex);
+            }
             String actualServerSpkiHex = LockHashEngine.sha256Hex(serverStaticSpki);
             if (!LockHashEngine.constantTimeEqualsHex(actualServerSpkiHex, expectedServerSpkiSha256Hex)) {
                 throw new GeneralSecurityException("E2EE server static SPKI SHA-256 pin mismatch");
@@ -160,14 +216,18 @@ public final class PinnedEcdhE2eeChannel {
             PublicKey serverStaticPub = decodePublicKey(serverStaticSpki);
             String clientEphB64 = Base64.getEncoder().encodeToString(
                     ephemeralKeyPair.getPublic().getEncoded());
-            String signedTranscript = "E2EE_REPLY|" + serverStaticSpkiB64 + "|" + serverEphSpkiB64
+            String baseTranscript = "E2EE_REPLY|" + serverStaticSpkiB64 + "|" + serverEphSpkiB64
                     + "|" + clientEphB64 + "|" + clientNonceHex + "|" + serverNonceHex
                     + "|" + clientIdentity.spkiSha256Hex();
-            if (!verifySignature(serverStaticPub, signedTranscript, Base64.getDecoder().decode(signatureB64))) {
+            boolean sigVerified = verifySignature(serverStaticPub, baseTranscript, sigBytes);
+            if (!sigVerified && tsField != null && !tsField.isEmpty()) {
+                sigVerified = verifySignature(serverStaticPub, baseTranscript + "|" + tsField.trim(), sigBytes);
+            }
+            if (!sigVerified) {
                 throw new GeneralSecurityException("E2EE_REPLY server signature verification failed");
             }
 
-            PublicKey serverEphPub = decodeEcPublicKey(Base64.getDecoder().decode(serverEphSpkiB64));
+            PublicKey serverEphPub = decodeEcPublicKey(serverEphSpki);
             byte[] sharedSecret = computeEcdhSecret(ephemeralKeyPair.getPrivate(), serverEphPub);
             try {
                 return deriveDirectionalKeys(
@@ -197,17 +257,23 @@ public final class PinnedEcdhE2eeChannel {
         public PinnedEcdhE2eeChannel channel() { return channel; }
     }
 
-    /**
-     * Initiates an E2EE handshake from the Android client.
-     *
-     * @param clientIdentity              client static PKCS#12 keypair
-     * @param expectedServerSpkiSha256Hex pinned 64-hex SPKI SHA-256 of ROG server
-     * @param hkdfContextBinding          canonical binding string (installationSaltHex + "|" + rogMacProofHash)
-     */
     public static ClientHandshakeState initiateClientHandshake(
             IdentityMaterial clientIdentity,
             String expectedServerSpkiSha256Hex,
             String hkdfContextBinding
+    ) throws GeneralSecurityException {
+        return initiateClientHandshake(
+                clientIdentity,
+                expectedServerSpkiSha256Hex,
+                hkdfContextBinding,
+                System.currentTimeMillis());
+    }
+
+    public static ClientHandshakeState initiateClientHandshake(
+            IdentityMaterial clientIdentity,
+            String expectedServerSpkiSha256Hex,
+            String hkdfContextBinding,
+            long nowMs
     ) throws GeneralSecurityException {
         if (clientIdentity == null || expectedServerSpkiSha256Hex == null || hkdfContextBinding == null) {
             throw new IllegalArgumentException("Handshake arguments must not be null");
@@ -216,18 +282,18 @@ public final class PinnedEcdhE2eeChannel {
         byte[] nonceBytes = new byte[16];
         new SecureRandom().nextBytes(nonceBytes);
         String clientNonceHex = LockHashEngine.encodeHex(nonceBytes);
-        long nowMs = System.currentTimeMillis();
 
         String clientStaticSpkiB64 = Base64.getEncoder().encodeToString(
                 clientIdentity.publicKey().getEncoded());
         String clientEphSpkiB64 = Base64.getEncoder().encodeToString(
                 ephKp.getPublic().getEncoded());
+        String normalizedExpectedServerSpki = expectedServerSpkiSha256Hex.trim().toLowerCase(Locale.ROOT);
 
         String transcript = "E2EE_INIT|" + clientStaticSpkiB64 + "|" + clientEphSpkiB64
-                + "|" + clientNonceHex + "|" + nowMs + "|" + expectedServerSpkiSha256Hex.trim().toLowerCase();
+                + "|" + clientNonceHex + "|" + nowMs + "|" + normalizedExpectedServerSpki;
         byte[] sig = signTranscript(clientIdentity.privateKey(), transcript);
 
-        Map<String, String> fields = new LinkedHashMap<>();
+        Map<String, String> fields = new LinkedHashMap<>(4);
         fields.put("clientStaticSpkiB64", clientStaticSpkiB64);
         fields.put("clientEphSpkiB64", clientEphSpkiB64);
         fields.put("clientNonceHex", clientNonceHex);
@@ -236,38 +302,92 @@ public final class PinnedEcdhE2eeChannel {
         String json = WireCodec.encode(WireFrame.ofFields(TYPE_E2EE_INIT, 0L, nowMs, fields));
         return new ClientHandshakeState(
                 clientIdentity,
-                expectedServerSpkiSha256Hex.trim().toLowerCase(),
+                normalizedExpectedServerSpki,
                 hkdfContextBinding,
                 ephKp,
                 clientNonceHex,
                 json);
     }
 
-    /**
-     * Accepts an {@code E2EE_INIT} frame on the ROG server, verifies the pinned client SPKI & signature,
-     * and produces the signed {@code E2EE_REPLY} frame + established {@link PinnedEcdhE2eeChannel}.
-     */
     public static ServerHandshakeResult acceptClientHandshake(
             String initFrameJson,
             IdentityMaterial serverIdentity,
             String expectedClientSpkiSha256Hex,
             String hkdfContextBinding
     ) throws GeneralSecurityException {
-        WireFrame init = WireCodec.decode(initFrameJson);
+        return acceptClientHandshake(
+                initFrameJson,
+                serverIdentity,
+                expectedClientSpkiSha256Hex,
+                hkdfContextBinding,
+                System.currentTimeMillis(),
+                DEFAULT_INIT_REPLAY_CACHE);
+    }
+
+    public static ServerHandshakeResult acceptClientHandshake(
+            String initFrameJson,
+            IdentityMaterial serverIdentity,
+            String expectedClientSpkiSha256Hex,
+            String hkdfContextBinding,
+            long nowMs
+    ) throws GeneralSecurityException {
+        return acceptClientHandshake(
+                initFrameJson,
+                serverIdentity,
+                expectedClientSpkiSha256Hex,
+                hkdfContextBinding,
+                nowMs,
+                DEFAULT_INIT_REPLAY_CACHE);
+    }
+
+    public static ServerHandshakeResult acceptClientHandshake(
+            String initFrameJson,
+            IdentityMaterial serverIdentity,
+            String expectedClientSpkiSha256Hex,
+            String hkdfContextBinding,
+            long nowMs,
+            ClockSkewValidator.NonceReplayCache replayCache
+    ) throws GeneralSecurityException {
+        if (initFrameJson == null
+                || serverIdentity == null
+                || expectedClientSpkiSha256Hex == null
+                || hkdfContextBinding == null) {
+            throw new IllegalArgumentException("acceptClientHandshake arguments must not be null");
+        }
+        ClockSkewValidator.NonceReplayCache effectiveReplayCache =
+                (replayCache != null) ? replayCache : DEFAULT_INIT_REPLAY_CACHE;
+
+        final WireFrame init;
+        try {
+            init = WireCodec.decode(initFrameJson);
+        } catch (RuntimeException ex) {
+            throw new GeneralSecurityException("Malformed E2EE_INIT JSON frame", ex);
+        }
         if (!TYPE_E2EE_INIT.equals(init.type())) {
             throw new GeneralSecurityException("Expected E2EE_INIT frame, got: " + init.type());
         }
-        long nowMs = System.currentTimeMillis();
-        if (Math.abs(nowMs - init.timestampMs()) > MAX_HANDSHAKE_SKEW_MS) {
+        if (!ClockSkewValidator.isWithinSymmetricWindow(nowMs, init.timestampMs(), MAX_HANDSHAKE_SKEW_MS)) {
             throw new GeneralSecurityException("E2EE_INIT timestamp outside 60s replay window");
         }
         Map<String, String> f = init.fields();
         String clientStaticSpkiB64 = req(f, "clientStaticSpkiB64");
         String clientEphSpkiB64 = req(f, "clientEphSpkiB64");
-        String clientNonceHex = req(f, "clientNonceHex");
+        String clientNonceHex = req(f, "clientNonceHex").trim().toLowerCase(Locale.ROOT);
         String signatureB64 = req(f, "signatureB64");
+        if (!isValidNonceHex(clientNonceHex)) {
+            throw new GeneralSecurityException("E2EE_INIT clientNonceHex must be >= 32 hex characters");
+        }
 
-        byte[] clientStaticSpki = Base64.getDecoder().decode(clientStaticSpkiB64);
+        final byte[] clientStaticSpki;
+        final byte[] clientSigBytes;
+        final byte[] clientEphSpki;
+        try {
+            clientStaticSpki = Base64.getDecoder().decode(clientStaticSpkiB64);
+            clientSigBytes = Base64.getDecoder().decode(signatureB64);
+            clientEphSpki = Base64.getDecoder().decode(clientEphSpkiB64);
+        } catch (IllegalArgumentException ex) {
+            throw new GeneralSecurityException("Malformed Base64 in E2EE_INIT", ex);
+        }
         String actualClientSpkiHex = LockHashEngine.sha256Hex(clientStaticSpki);
         if (!LockHashEngine.constantTimeEqualsHex(actualClientSpkiHex, expectedClientSpkiSha256Hex)) {
             throw new GeneralSecurityException("E2EE client static SPKI SHA-256 pin mismatch");
@@ -276,11 +396,17 @@ public final class PinnedEcdhE2eeChannel {
         PublicKey clientStaticPub = decodePublicKey(clientStaticSpki);
         String expectedTranscript = "E2EE_INIT|" + clientStaticSpkiB64 + "|" + clientEphSpkiB64
                 + "|" + clientNonceHex + "|" + init.timestampMs() + "|" + serverIdentity.spkiSha256Hex();
-        if (!verifySignature(clientStaticPub, expectedTranscript, Base64.getDecoder().decode(signatureB64))) {
+        if (!verifySignature(clientStaticPub, expectedTranscript, clientSigBytes)) {
             throw new GeneralSecurityException("E2EE_INIT client signature verification failed");
         }
 
-        PublicKey clientEphPub = decodeEcPublicKey(Base64.getDecoder().decode(clientEphSpkiB64));
+        ClockSkewValidator.NonceReplayCache.Verdict nonceVerdict =
+                effectiveReplayCache.recordIfFresh(clientNonceHex, nowMs, MIN_HANDSHAKE_NONCE_HEX_CHARS);
+        if (nonceVerdict != ClockSkewValidator.NonceReplayCache.Verdict.ACCEPTED) {
+            throw new GeneralSecurityException("E2EE_INIT client nonce rejected: " + nonceVerdict);
+        }
+
+        PublicKey clientEphPub = decodeEcPublicKey(clientEphSpki);
         KeyPair serverEphKp = generateEphemeralP256();
         byte[] srvNonceBytes = new byte[16];
         new SecureRandom().nextBytes(srvNonceBytes);
@@ -296,10 +422,11 @@ public final class PinnedEcdhE2eeChannel {
                 + "|" + actualClientSpkiHex;
         byte[] replySig = signTranscript(serverIdentity.privateKey(), replyTranscript);
 
-        Map<String, String> replyFields = new LinkedHashMap<>();
+        Map<String, String> replyFields = new LinkedHashMap<>(5);
         replyFields.put("serverStaticSpkiB64", serverStaticSpkiB64);
         replyFields.put("serverEphSpkiB64", serverEphSpkiB64);
         replyFields.put("serverNonceHex", serverNonceHex);
+        replyFields.put("timestampMs", String.valueOf(nowMs));
         replyFields.put("signatureB64", Base64.getEncoder().encodeToString(replySig));
         String replyJson = WireCodec.encode(WireFrame.ofFields(TYPE_E2EE_REPLY, 0L, nowMs, replyFields));
 
@@ -319,60 +446,101 @@ public final class PinnedEcdhE2eeChannel {
         }
     }
 
-    /**
-     * Encrypts an application UTF-8 JSON string into an authenticated {@code E2EE_FRAME} JSON envelope
-     * with a strictly monotonic 64-bit sequence counter bound in AAD and the 96-bit GCM IV.
-     */
     public synchronized String sealUtf8Frame(String plaintextJson) throws GeneralSecurityException {
         if (plaintextJson == null) {
             throw new IllegalArgumentException("plaintextJson must not be null");
+        }
+        if (nextSendSeq <= 0L || nextSendSeq == Long.MAX_VALUE) {
+            throw new GeneralSecurityException("E2EE sequence exhausted");
         }
         long seq = nextSendSeq++;
         byte[] iv = buildIv(sendIvPrefix, seq);
         byte[] aad = ("ROGTERM_E2EE_V1|" + seq).getBytes(StandardCharsets.US_ASCII);
 
-        Cipher cipher = Cipher.getInstance(AES_GCM);
-        cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(sendKey, "AES"), new GCMParameterSpec(GCM_TAG_BITS, iv));
+        Cipher cipher = AES_GCM_CIPHER.get();
+        cipher.init(Cipher.ENCRYPT_MODE, sendKeySpec, new GCMParameterSpec(GCM_TAG_BITS, iv));
         cipher.updateAAD(aad);
         byte[] ciphertext = cipher.doFinal(plaintextJson.getBytes(StandardCharsets.UTF_8));
 
-        Map<String, String> fields = new LinkedHashMap<>(2);
-        fields.put("ctB64", Base64.getEncoder().encodeToString(ciphertext));
-        return WireCodec.encode(WireFrame.ofFields(TYPE_E2EE_FRAME, seq, System.currentTimeMillis(), fields));
+        WireFrame frame = WireFrame.ofSingleTrustedField(
+                TYPE_E2EE_FRAME,
+                seq,
+                System.currentTimeMillis(),
+                "ctB64",
+                Base64.getEncoder().encodeToString(ciphertext));
+        return WireCodec.encode(frame);
     }
 
-    /**
-     * Decrypts and authenticates an inbound {@code E2EE_FRAME} JSON envelope, rejecting replayed,
-     * out-of-order, or tampered frames before returning plaintext UTF-8 JSON.
-     */
     public synchronized String openUtf8Frame(String sealedFrameJson) throws GeneralSecurityException {
-        WireFrame frame = WireCodec.decode(sealedFrameJson);
+        final WireFrame frame;
+        try {
+            frame = WireCodec.decode(sealedFrameJson);
+        } catch (RuntimeException ex) {
+            throw new GeneralSecurityException("Malformed E2EE_FRAME JSON", ex);
+        }
         if (!TYPE_E2EE_FRAME.equals(frame.type())) {
             throw new GeneralSecurityException("Expected E2EE_FRAME, received unencrypted frame: " + frame.type());
         }
         long seq = frame.seq();
-        if (seq <= lastRecvSeq) {
+        if (seq <= 0L || seq <= lastRecvSeq) {
             throw new GeneralSecurityException("E2EE replay or out-of-order sequence rejected: " + seq);
         }
         String ctB64 = req(frame.fields(), "ctB64");
-        byte[] ciphertext = Base64.getDecoder().decode(ctB64);
+        final byte[] ciphertext;
+        try {
+            ciphertext = Base64.getDecoder().decode(ctB64);
+        } catch (IllegalArgumentException ex) {
+            throw new GeneralSecurityException("Malformed E2EE_FRAME Base64 ciphertext", ex);
+        }
 
         byte[] iv = buildIv(recvIvPrefix, seq);
         byte[] aad = ("ROGTERM_E2EE_V1|" + seq).getBytes(StandardCharsets.US_ASCII);
 
-        Cipher cipher = Cipher.getInstance(AES_GCM);
-        cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(recvKey, "AES"), new GCMParameterSpec(GCM_TAG_BITS, iv));
+        Cipher cipher = AES_GCM_CIPHER.get();
+        cipher.init(Cipher.DECRYPT_MODE, recvKeySpec, new GCMParameterSpec(GCM_TAG_BITS, iv));
         cipher.updateAAD(aad);
         byte[] plaintext = cipher.doFinal(ciphertext);
         lastRecvSeq = seq;
         return new String(plaintext, StandardCharsets.UTF_8);
     }
 
+    synchronized void setNextSendSeqForTesting(long seq) {
+        this.nextSendSeq = seq;
+    }
+
     private static byte[] buildIv(byte[] prefix4, long seq) {
-        ByteBuffer buf = ByteBuffer.allocate(12);
-        buf.put(prefix4, 0, 4);
-        buf.putLong(seq);
-        return buf.array();
+        return new byte[]{
+                prefix4[0],
+                prefix4[1],
+                prefix4[2],
+                prefix4[3],
+                (byte) (seq >>> 56),
+                (byte) (seq >>> 48),
+                (byte) (seq >>> 40),
+                (byte) (seq >>> 32),
+                (byte) (seq >>> 24),
+                (byte) (seq >>> 16),
+                (byte) (seq >>> 8),
+                (byte) seq
+        };
+    }
+
+    private static boolean isValidNonceHex(String nonceHex) {
+        if (nonceHex == null) {
+            return false;
+        }
+        String trimmed = nonceHex.trim();
+        if (trimmed.length() < MIN_HANDSHAKE_NONCE_HEX_CHARS || trimmed.length() > 512) {
+            return false;
+        }
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static PinnedEcdhE2eeChannel deriveDirectionalKeys(
@@ -384,12 +552,15 @@ public final class PinnedEcdhE2eeChannel {
             String hkdfContextBinding,
             boolean isClient
     ) throws GeneralSecurityException {
-        String saltTranscript = "ROGTERM_HKDF_SALT_V1|" + clientNonceHex + "|" + serverNonceHex
-                + "|" + clientSpkiHex + "|" + serverSpkiHex + "|" + hkdfContextBinding;
+        String normalizedClientNonce = clientNonceHex.trim().toLowerCase(Locale.ROOT);
+        String normalizedServerNonce = serverNonceHex.trim().toLowerCase(Locale.ROOT);
+        String normalizedClientSpki = clientSpkiHex.trim().toLowerCase(Locale.ROOT);
+        String normalizedServerSpki = serverSpkiHex.trim().toLowerCase(Locale.ROOT);
+        String saltTranscript = "ROGTERM_HKDF_SALT_V1|" + normalizedClientNonce + "|" + normalizedServerNonce
+                + "|" + normalizedClientSpki + "|" + normalizedServerSpki + "|" + hkdfContextBinding;
         byte[] saltHash = MessageDigest.getInstance("SHA-256")
                 .digest(saltTranscript.getBytes(StandardCharsets.UTF_8));
 
-        // HKDF-Extract
         Mac extractMac = Mac.getInstance(HMAC_SHA256);
         extractMac.init(new SecretKeySpec(saltHash, HMAC_SHA256));
         byte[] prk = extractMac.doFinal(ecdhSecret);
@@ -400,11 +571,17 @@ public final class PinnedEcdhE2eeChannel {
             byte[] ivMaterial = hkdfExpandBlock(prk, "iv_prefixes");
             byte[] c2sIv = Arrays.copyOfRange(ivMaterial, 0, 4);
             byte[] s2cIv = Arrays.copyOfRange(ivMaterial, 4, 8);
-
-            if (isClient) {
-                return new PinnedEcdhE2eeChannel(c2sKey, s2cKey, c2sIv, s2cIv);
-            } else {
+            try {
+                if (isClient) {
+                    return new PinnedEcdhE2eeChannel(c2sKey, s2cKey, c2sIv, s2cIv);
+                }
                 return new PinnedEcdhE2eeChannel(s2cKey, c2sKey, s2cIv, c2sIv);
+            } finally {
+                Arrays.fill(c2sKey, (byte) 0);
+                Arrays.fill(s2cKey, (byte) 0);
+                Arrays.fill(ivMaterial, (byte) 0);
+                Arrays.fill(c2sIv, (byte) 0);
+                Arrays.fill(s2cIv, (byte) 0);
             }
         } finally {
             Arrays.fill(prk, (byte) 0);

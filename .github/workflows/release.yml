@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release tag to publish (e.g., v3.2.0)"
+        description: "Release tag to publish (e.g., v3.5.0)"
         required: true
         type: string
       prerelease:
@@ -71,31 +71,24 @@ jobs:
           which tmux || (sudo apt-get update -qq && sudo apt-get install -y -qq tmux)
           tmux -V
 
-      - name: Zero-PII & Private-Key Safeguard Check Before Packaging
+      - name: Run Unified Governance Gate, Clean-Resource Safeguard & Cryptographic Parity Tests
         run: |
+          python3 -m py_compile \
+            scripts/ci_governance_gate.py \
+            scripts/test_ci_governance_gate.py \
+            scripts/retro_ledger.py \
+            scripts/test_retro_ledger.py \
+            scripts/publish_surefire_metrics.py \
+            scripts/install_autostart.py \
+            scripts/rog_phone_fingerprint.py \
+            scripts/provision_and_lock.py \
+            scripts/test_provisioning_parity.py
+          bash -n android-app/build-apk.sh scripts/desktop-terminal-hook.sh
+          python3 scripts/test_retro_ledger.py
+          python3 scripts/test_ci_governance_gate.py
+          python3 scripts/ci_governance_gate.py --all
           python3 - << 'EOF'
-          import pathlib, subprocess, sys
-
-          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
-          forbidden = [
-              p for p in tracked
-              if p.endswith((
-                  ".p12",
-                  ".pfx",
-                  ".jks",
-                  ".keystore",
-                  "rogterm-lock.properties",
-                  "lock-bundle.json",
-                  "pairing.yaml",
-                  "devices.json",
-              ))
-              or p.startswith(".rogterm-secrets/")
-          ]
-          if forbidden:
-              print("ERROR: Refusing to cut release while private keystores or lock files are tracked:", file=sys.stderr)
-              print("\n".join(forbidden), file=sys.stderr)
-              sys.exit(1)
-
+          import pathlib, sys
           for res_dir in ("rog-server/src/main/resources", "android-app/src/main/assets"):
               root = pathlib.Path(res_dir)
               if root.exists():
@@ -110,22 +103,12 @@ jobs:
                       print(f"ERROR: Unclean resource directory {res_dir} contains private artifacts:", file=sys.stderr)
                       print("\n".join(leaked), file=sys.stderr)
                       sys.exit(1)
-
-          print("Zero-PII and clean-template release safeguard PASSED.")
           EOF
-
-      - name: Run Python/Java Cryptographic Parity Tests
-        run: |
-          python3 -m py_compile \
-            scripts/rog_phone_fingerprint.py \
-            scripts/provision_and_lock.py \
-            scripts/test_provisioning_parity.py
           python3 scripts/test_provisioning_parity.py
 
-      - name: Run Full Maven TestNG Suite & Build Shaded Daemon JAR
+      - name: Single-Pass Maven TestNG Suite & Build Shaded Daemon JAR
         run: |
-          mvn -B clean test
-          mvn -B package -DskipTests
+          mvn -B -ntp clean package
           java -jar rog-server/target/rog-pocket-term-daemon.jar --version
 
       - name: Generate CycloneDX Release SBOM
@@ -133,7 +116,7 @@ jobs:
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           mkdir -p dist
-          mvn -B org.cyclonedx:cyclonedx-maven-plugin:2.9.1:makeAggregateBom \
+          mvn -B -ntp org.cyclonedx:cyclonedx-maven-plugin:2.9.1:makeAggregateBom \
             -DoutputFormat=json \
             -DoutputName=chaos-pocket-terminal-sbom
           cp target/chaos-pocket-terminal-sbom.json "dist/chaos-pocket-terminal-${RELEASE_TAG}-sbom.cdx.json"
@@ -150,29 +133,23 @@ jobs:
           cp rog-server/target/rog-pocket-term-daemon.jar "$STAGE_DIR/"
           cp scripts/rog_phone_fingerprint.py "$STAGE_DIR/scripts/"
           cp scripts/provision_and_lock.py "$STAGE_DIR/scripts/"
+          cp scripts/install_autostart.py "$STAGE_DIR/scripts/"
           cp scripts/desktop-terminal-hook.sh "$STAGE_DIR/scripts/"
           cp README.md LICENSE "$STAGE_DIR/"
           cp docs/CONFIGURABLE-PAIRING-PLAN.md "$STAGE_DIR/docs/"
 
           ZIP_PATH="$PWD/dist/chaos-pocket-terminal-${RELEASE_TAG}-daemon-template.zip"
-          (cd "$STAGE_DIR" && zip -q -r "$ZIP_PATH" .)
+          (cd "$STAGE_DIR" && TZ=UTC zip -q -X -r "$ZIP_PATH" .)
 
-          # Verify zero private keystores or lock files inside the packaged ZIP
-          if unzip -l "$ZIP_PATH" | grep -E '(\.p12|\.jks|\.keystore|rogterm-lock\.properties|lock-bundle\.json)$'; then
-            echo "ERROR: Private keystore or lock file detected inside daemon template ZIP!" >&2
-            exit 1
-          fi
-          echo "Packaged clean daemon template: $ZIP_PATH"
+          python3 scripts/ci_governance_gate.py \
+            --check-archive rog-server/target/rog-pocket-term-daemon.jar \
+            --check-archive "$ZIP_PATH"
+          echo "Packaged & audited clean daemon template: $ZIP_PATH"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+      - name: Set up Cached Android SDK Platform 35 & Build-Tools 35.0.0
+        uses: ./.github/actions/setup-android-sdk
 
-      - name: Install Android Platform 35 & Build-Tools 35.0.0
-        run: |
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platforms;android-35" "build-tools;35.0.0"
-
-      - name: Build Android API 35 APK (Release-Signed if Secrets Configured, Else Verifiable Template Build)
+      - name: "Build Android API 35 APK (Release-Signed via env Secrets if Configured, Else Verifiable Template Build)"
         id: apk
         env:
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
@@ -185,31 +162,30 @@ jobs:
           if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] && [ -n "${ANDROID_KEY_ALIAS:-}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ]; then
             echo "Detected GitHub Actions Android signing secrets; building release-signed APK."
             KS_FILE="$RUNNER_TEMP/android-release-signing.keystore"
-            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KS_FILE"
-            chmod 600 "$KS_FILE"
+            (
+              umask 077
+              printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KS_FILE"
+              chmod 600 "$KS_FILE"
+            )
 
             export ROGTERM_RELEASE_STORE_FILE="$KS_FILE"
             export ROGTERM_RELEASE_STORE_PASSWORD="$ANDROID_KEYSTORE_PASSWORD"
             export ROGTERM_RELEASE_KEY_ALIAS="$ANDROID_KEY_ALIAS"
             export ROGTERM_RELEASE_KEY_PASSWORD="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
 
-            ANDROID_SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}" bash android-app/build-apk.sh
+            bash android-app/build-apk.sh --run-jvm-tests
             APK_OUT="dist/chaos-pocket-terminal-${RELEASE_TAG}-android-release-signed.apk"
             SIGNING_MODE="release-signed"
           else
             echo "Optional Android signing secrets not configured; building verifiable template/debug-signed APK."
-            ANDROID_SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}" bash android-app/build-apk.sh
+            bash android-app/build-apk.sh --run-jvm-tests
             APK_OUT="dist/chaos-pocket-terminal-${RELEASE_TAG}-android-template-debug-signed.apk"
             SIGNING_MODE="template-debug-signed"
           fi
 
           cp android-app/build/standalone/rogterm-android-release-signed.apk "$APK_OUT"
 
-          # Verify zero private mTLS keystores or lock files inside the packaged APK
-          if unzip -l "$APK_OUT" | grep -E '(assets/.*\.p12|assets/rogterm-lock\.properties)$'; then
-            echo "ERROR: Private mTLS keystore or lock file detected inside release APK!" >&2
-            exit 1
-          fi
+          python3 scripts/ci_governance_gate.py --check-archive "$APK_OUT"
 
           echo "apk_file=$(basename "$APK_OUT")" >> "$GITHUB_OUTPUT"
           echo "signing_mode=${SIGNING_MODE}" >> "$GITHUB_OUTPUT"

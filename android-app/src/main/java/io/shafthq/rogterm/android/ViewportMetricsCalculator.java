@@ -12,6 +12,11 @@ import android.text.TextPaint;
 public final class ViewportMetricsCalculator {
     public enum ScalePolicy { AUTO_FIT_UNTIL_INPUT, ALWAYS_SYNC_ON_FOCUS, LOCK_AUTO_FIT }
 
+    public static final int MIN_COLS = 20;
+    public static final int MAX_COLS = 240;
+    public static final int MIN_ROWS = 5;
+    public static final int MAX_ROWS = 200;
+
     public static final float MIN_AUTO_FIT_SP = 6.0f;
     public static final float MIN_BASE_FONT_SP = 7.5f;
     public static final float DEFAULT_BASE_FONT_SP = 11.5f;
@@ -29,6 +34,18 @@ public final class ViewportMetricsCalculator {
     private static boolean paintUnavailable = false;
 
     private ViewportMetricsCalculator() {}
+
+    public static int clampCols(int cols) {
+        return Math.max(MIN_COLS, Math.min(MAX_COLS, cols));
+    }
+
+    public static int clampRows(int rows) {
+        return Math.max(MIN_ROWS, Math.min(MAX_ROWS, rows));
+    }
+
+    public static float sanitizeBaseFontSp(float candidateSp) {
+        return sanitizeSp(candidateSp, MIN_BASE_FONT_SP, MAX_FONT_SP, DEFAULT_BASE_FONT_SP);
+    }
 
     public static float maxMonospaceCellAdvancePx(
             float fontSp, float scaledDensity, float density) {
@@ -70,7 +87,7 @@ public final class ViewportMetricsCalculator {
             return 80;
         }
         int cols = (int) Math.floor((double) usableWidthPx / (double) advance);
-        return Math.max(20, Math.min(240, cols));
+        return clampCols(cols);
     }
 
     public static int computeRowsForFontSp(
@@ -92,7 +109,7 @@ public final class ViewportMetricsCalculator {
             return 24;
         }
         int rows = (int) Math.floor((double) usableHeightPx / (double) rowHeightPx);
-        return Math.max(5, Math.min(200, rows));
+        return clampRows(rows);
     }
 
     public static float solveExactFitSp(
@@ -111,7 +128,9 @@ public final class ViewportMetricsCalculator {
         }
 
         float linearEst =
-                Math.min(maxSp, maxSp * ((float) usableWidthPx / (baseAdvance * targetCols)) + 0.06f);
+                Math.min(
+                        maxSp,
+                        maxSp * ((float) usableWidthPx / (baseAdvance * targetCols)) + 0.06f);
         int minStep = Math.round(MIN_AUTO_FIT_SP * 50.0f); // 300 -> 6.00sp
         int maxStep = Math.round(maxSp * 50.0f);
         int step = Math.min(maxStep, Math.max(minStep, Math.round(linearEst * 50.0f)));
@@ -137,7 +156,6 @@ public final class ViewportMetricsCalculator {
                 cachedNormalPaint.setTextSize(pxSize);
                 float normalM = cachedNormalPaint.measureText(SAMPLE_64M) / 64.0f;
                 float normalI = cachedNormalPaint.measureText(SAMPLE_64I) / 64.0f;
-                // Guard against OEM custom-font engines overriding Typeface.MONOSPACE with proportional fonts
                 float baseAdv =
                         (Math.abs(normalM - normalI) <= 0.35f)
                                 ? normalM
@@ -185,8 +203,6 @@ public final class ViewportMetricsCalculator {
             cachedNormalPaint = np;
         }
         if (cachedFakeBoldPaint == null) {
-            // Match TerminalSessionAdapter.MonospaceStyleSpan: stay strictly on Typeface.MONOSPACE
-            // with fake-bold stroke rather than Typeface.create(MONOSPACE, BOLD)!
             TextPaint bp = new TextPaint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
             bp.setTypeface(Typeface.MONOSPACE);
             bp.setFakeBoldText(true);

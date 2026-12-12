@@ -31,6 +31,7 @@ jobs:
       fail-fast: false
       matrix:
         language:
+          - actions
           - java-kotlin
           - python
     steps:
@@ -39,7 +40,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Temurin JDK 17 for Java/Kotlin Analysis
+      - name: Set up Temurin JDK 17 for Java Analysis
         if: matrix.language == 'java-kotlin'
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
@@ -47,14 +48,21 @@ jobs:
           java-version: "17"
           cache: "maven"
 
+      - name: Preinstall Android SDK 35 Before CodeQL Tracer Initialization
+        if: matrix.language == 'java-kotlin'
+        uses: ./.github/actions/setup-android-sdk
+
       - name: Initialize CodeQL
         uses: github/codeql-action/init@38112626f97ac1fd7acf3df7ebca51f4677c1b38 # codeql-bundle-v2.27.6
         with:
           languages: ${{ matrix.language }}
           queries: +security-extended
 
-      - name: Autobuild
-        uses: github/codeql-action/autobuild@38112626f97ac1fd7acf3df7ebca51f4677c1b38 # codeql-bundle-v2.27.6
+      - name: Compile protocol-core, rog-server & android-app Under CodeQL Tracer
+        if: matrix.language == 'java-kotlin'
+        run: |
+          mvn -B -ntp clean package -DskipTests
+          bash android-app/build-apk.sh --run-jvm-tests
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@38112626f97ac1fd7acf3df7ebca51f4677c1b38 # codeql-bundle-v2.27.6
@@ -62,7 +70,7 @@ jobs:
           category: "/language:${{ matrix.language }}"
 
   trivy-vuln-and-secret-scan:
-    name: Trivy Vulnerability, Secret & Misconfig Scan
+    name: Trivy Vulnerability, Secret & Misconfig Scan (Single-Pass JSON -> SARIF)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -74,25 +82,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Run Trivy Filesystem Scan (SARIF)
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          scan-type: "fs"
-          scan-ref: "."
-          scanners: "vuln,secret,misconfig"
-          format: "sarif"
-          output: "trivy-results.sarif"
-          severity: "CRITICAL,HIGH,MEDIUM"
-          exit-code: "0"
-
-      - name: Upload Trivy SARIF to GitHub Code Scanning
-        if: always()
-        uses: github/codeql-action/upload-sarif@38112626f97ac1fd7acf3df7ebca51f4677c1b38 # codeql-bundle-v2.27.6
-        with:
-          sarif_file: "trivy-results.sarif"
-          category: "trivy-fs"
-
-      - name: Run Trivy Filesystem Scan (Table Report & JSON Gate)
+      - name: Run Single-Pass Trivy Filesystem Scan (JSON)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: "fs"
@@ -103,7 +93,7 @@ jobs:
           severity: "CRITICAL,HIGH,MEDIUM"
           exit-code: "0"
 
-      - name: Render Trivy Table & Enforce Zero-Critical-Vuln / Zero-Secret Gate
+      - name: Convert Trivy JSON to SARIF 2.1.0, Render Scorecard & Enforce Zero-Critical/Secret Gate
         run: |
           python3 - << 'EOF'
           import json, os, pathlib, sys
@@ -117,20 +107,70 @@ jobs:
           misconfig_counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0}
           critical_vulns = []
 
+          sarif_rules = {}
+          sarif_results = []
+          sev_to_level = {"CRITICAL": "error", "HIGH": "error", "MEDIUM": "warning", "LOW": "note"}
+
+          def add_sarif_finding(rule_id: str, title: str, desc: str, sev: str, uri: str, start_line: int = 1) -> None:
+              level = sev_to_level.get(sev, "warning")
+              if rule_id not in sarif_rules:
+                  sarif_rules[rule_id] = {
+                      "id": rule_id,
+                      "name": rule_id,
+                      "shortDescription": {"text": title or rule_id},
+                      "fullDescription": {"text": (desc or title or rule_id)[:1000]},
+                      "defaultConfiguration": {"level": level},
+                  }
+              sarif_results.append({
+                  "ruleId": rule_id,
+                  "level": level,
+                  "message": {"text": title or desc or rule_id},
+                  "locations": [{
+                      "physicalLocation": {
+                          "artifactLocation": {"uri": uri},
+                          "region": {"startLine": max(1, int(start_line or 1))},
+                      }
+                  }],
+              })
+
           for res in results:
-              target = res.get("Target", "unknown")
+              target = res.get("Target", "pom.xml")
               for v in res.get("Vulnerabilities") or []:
                   sev = str(v.get("Severity", "")).upper()
                   if sev in vuln_counts:
                       vuln_counts[sev] += 1
+                  vid = str(v.get("VulnerabilityID") or "TRIVY-VULN")
+                  pkg = f"{v.get('PkgName', '')} {v.get('InstalledVersion', '')}".strip()
                   if sev == "CRITICAL":
-                      critical_vulns.append(f"{target}: {v.get('VulnerabilityID')} ({v.get('PkgName')} {v.get('InstalledVersion')})")
+                      critical_vulns.append(f"{target}: {vid} ({pkg})")
+                  add_sarif_finding(vid, f"{vid} in {pkg}", str(v.get("Description") or v.get("Title") or vid), sev, target)
               for s in res.get("Secrets") or []:
-                  secret_findings.append(f"{target}: {s.get('RuleID')} ({s.get('Title')})")
+                  rid = str(s.get("RuleID") or "TRIVY-SECRET")
+                  title = str(s.get("Title") or rid)
+                  secret_findings.append(f"{target}: {rid} ({title})")
+                  add_sarif_finding(rid, title, title, "CRITICAL", target, int(s.get("StartLine") or 1))
               for m in res.get("Misconfigurations") or []:
                   sev = str(m.get("Severity", "")).upper()
                   if sev in misconfig_counts:
                       misconfig_counts[sev] += 1
+                  mid = str(m.get("ID") or "TRIVY-MISCONFIG")
+                  add_sarif_finding(mid, str(m.get("Title") or mid), str(m.get("Description") or mid), sev, target)
+
+          sarif_doc = {
+              "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+              "version": "2.1.0",
+              "runs": [{
+                  "tool": {
+                      "driver": {
+                          "name": "Trivy",
+                          "informationUri": "https://github.com/aquasecurity/trivy",
+                          "rules": list(sarif_rules.values()),
+                      }
+                  },
+                  "results": sarif_results,
+              }],
+          }
+          pathlib.Path("trivy-results.sarif").write_text(json.dumps(sarif_doc, indent=2) + "\n", encoding="utf-8")
 
           gate_pass = (vuln_counts["CRITICAL"] == 0 and len(secret_findings) == 0)
           lines = [
@@ -144,10 +184,8 @@ jobs:
           ]
           summary_md = "\n".join(lines) + "\n"
           print(summary_md)
-
-          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-          if summary_path:
-              with open(summary_path, "a", encoding="utf-8") as fh:
+          if os.environ.get("GITHUB_STEP_SUMMARY"):
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
                   fh.write(summary_md)
 
           if critical_vulns:
@@ -159,6 +197,13 @@ jobs:
           if not gate_pass:
               sys.exit(1)
           EOF
+
+      - name: Upload Trivy SARIF to GitHub Code Scanning
+        if: always()
+        uses: github/codeql-action/upload-sarif@38112626f97ac1fd7acf3df7ebca51f4677c1b38 # codeql-bundle-v2.27.6
+        with:
+          sarif_file: "trivy-results.sarif"
+          category: "trivy-fs"
 
       - name: Upload Trivy Scan Reports
         if: always()
@@ -172,7 +217,7 @@ jobs:
           retention-days: 14
 
   cryptographic-proof-and-sbom-metrics:
-    name: Cryptographic Proofs, Threat-Model Verification & CycloneDX SBOM
+    name: Governance Gate, Cryptographic Proofs & CycloneDX SBOM
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -200,101 +245,23 @@ jobs:
           which tmux || (sudo apt-get update -qq && sudo apt-get install -y -qq tmux)
           tmux -V
 
-      - name: Run Python/Java Cryptographic Parity & Targeted Maven Security Proof Suites
+      - name: Run Unified CI Governance Gate, Crypto Parity & Targeted Security Proof Suites
         run: |
+          python3 scripts/test_retro_ledger.py
+          python3 scripts/test_ci_governance_gate.py
+          python3 scripts/ci_governance_gate.py --all
           python3 scripts/test_provisioning_parity.py
-          mvn -B test -Dtest=*SecurityProofVerificationTest
+          mvn -B -ntp test "-Dtest=*SecurityProofVerificationTest"
 
       - name: Generate CycloneDX Aggregate SBOM
         run: |
-          mvn -B org.cyclonedx:cyclonedx-maven-plugin:2.9.1:makeAggregateBom \
+          mvn -B -ntp org.cyclonedx:cyclonedx-maven-plugin:2.9.1:makeAggregateBom \
             -DoutputFormat=json \
             -DoutputName=chaos-pocket-terminal-sbom
 
       - name: Emit Security Metrics & Threat-Model Verification Scorecard
         run: |
-          python3 - << 'EOF'
-          import datetime, hashlib, json, os, pathlib, sys, xml.etree.ElementTree as ET
-
-          report_dirs = [
-              pathlib.Path("protocol-core/target/surefire-reports"),
-              pathlib.Path("rog-server/target/surefire-reports"),
-          ]
-          suites = []
-          total_tests = total_failures = total_errors = total_skipped = 0
-          for rdir in report_dirs:
-              if not rdir.is_dir():
-                  continue
-              for xml_file in sorted(rdir.glob("TEST-*.xml")):
-                  root = ET.parse(xml_file).getroot()
-                  name = root.attrib.get("name", xml_file.stem).rsplit(".", 1)[-1]
-                  t = int(root.attrib.get("tests", 0))
-                  f = int(root.attrib.get("failures", 0))
-                  e = int(root.attrib.get("errors", 0))
-                  s = int(root.attrib.get("skipped", 0))
-                  suites.append({"suite": name, "tests": t, "failures": f, "errors": e, "skipped": s})
-                  total_tests += t
-                  total_failures += f
-                  total_errors += e
-                  total_skipped += s
-
-          sbom_path = pathlib.Path("target/chaos-pocket-terminal-sbom.json")
-          sbom_sha256 = hashlib.sha256(sbom_path.read_bytes()).hexdigest() if sbom_path.is_file() else "MISSING"
-          sbom_components = 0
-          if sbom_path.is_file():
-              sbom_data = json.loads(sbom_path.read_text(encoding="utf-8"))
-              sbom_components = len(sbom_data.get("components") or [])
-
-          out_dir = pathlib.Path("target/security-metrics")
-          out_dir.mkdir(parents=True, exist_ok=True)
-          metrics = {
-              "generated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-              "commit_sha": os.environ.get("GITHUB_SHA", "local"),
-              "crypto_parity_suite": "PASS",
-              "security_proof_suites": suites,
-              "totals": {
-                  "tests": total_tests,
-                  "failures": total_failures,
-                  "errors": total_errors,
-                  "skipped": total_skipped,
-              },
-              "sbom": {
-                  "file": str(sbom_path),
-                  "format": "CycloneDX-JSON",
-                  "component_count": sbom_components,
-                  "sha256": sbom_sha256,
-              },
-          }
-          metrics_file = out_dir / "chaos-pocket-terminal-security-metrics.json"
-          metrics_file.write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
-
-          lines = [
-              "## Security Metrics & Threat-Model Verification Scorecard",
-              "",
-              "| Verification Control | Tests / Count | Failures | Errors | Skipped | Status |",
-              "| :--- | ---: | ---: | ---: | ---: | :---: |",
-              "| Python/Java PBKDF2 + SPKI + TLSv1.3 Parity (`test_provisioning_parity.py`) | 1 | 0 | 0 | 0 | PASS |",
-          ]
-          for s in suites:
-              st = "PASS" if (s["tests"] > 0 and s["failures"] == 0 and s["errors"] == 0 and s["skipped"] == 0) else "FAIL"
-              lines.append(f"| `{s['suite']}` | {s['tests']} | {s['failures']} | {s['errors']} | {s['skipped']} | {st} |")
-          lines.extend([
-              f"| CycloneDX SBOM Components (`chaos-pocket-terminal-sbom.json`) | {sbom_components} | — | — | — | VERIFIED |",
-              "",
-              f"- **SBOM SHA-256:** `{sbom_sha256}`",
-          ])
-          summary_md = "\n".join(lines) + "\n"
-          print(summary_md)
-
-          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-          if summary_path:
-              with open(summary_path, "a", encoding="utf-8") as fh:
-                  fh.write(summary_md)
-
-          if total_tests == 0 or total_failures > 0 or total_errors > 0 or total_skipped > 0:
-              print("ERROR: Targeted security proof verification failed.", file=sys.stderr)
-              sys.exit(1)
-          EOF
+          python3 scripts/publish_surefire_metrics.py --mode security-audit
 
       - name: Upload Security Metrics & CycloneDX SBOM Artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

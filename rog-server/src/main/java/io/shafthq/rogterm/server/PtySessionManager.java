@@ -1,6 +1,7 @@
 package io.shafthq.rogterm.server;
 
 import io.shafthq.rogterm.core.AnsiTerminalBuffer;
+import io.shafthq.rogterm.core.LockHashEngine;
 import io.shafthq.rogterm.core.SessionSummary;
 import io.shafthq.rogterm.core.TerminalAgentStateDetector;
 import io.shafthq.rogterm.core.WsEnvelope;
@@ -8,27 +9,46 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.OpenOption;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.FileAttribute;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
-import java.time.Instant;
-import java.time.ZoneId;
-import java.time.format.DateTimeFormatter;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -37,9 +57,10 @@ import java.util.function.Consumer;
 import java.util.function.LongConsumer;
 
 /**
- * Real POSIX PTY terminal session multiplexer with embedded Python 3 {@code pty.openpty()} bridge,
- * 2 MiB per-session raw byte scrollback ring buffer, and size-neutral passive {@code tmux} session
- * discovery/attach (`-f ignore-size` until mobile explicitly resizes).
+ * Real POSIX PTY terminal session multiplexer with extracted {@code 0500} SHA-256-verified Python 3
+ * {@code pty.openpty()} bridges (RETRO-CARBON-12), configurable scrollback ring buffer, sequence-watermarked
+ * reconnect delta catch-up (RETRO-CARBON-08), custom tab title locking, live {@code /proc/<pid>/cwd}
+ * refresh, and size-neutral passive {@code tmux} session discovery/attach ({@code -f ignore-size}).
  */
 public final class PtySessionManager implements AutoCloseable {
 
@@ -54,1232 +75,39 @@ public final class PtySessionManager implements AutoCloseable {
     public static final long TMUX_POLL_INTERVAL_MS = 1_200L;
     public static final long DETECTOR_TICK_INTERVAL_MS = 500L;
 
+    public static final String POSIX_BRIDGE_RESOURCE = "/bridges/posix_pty_bridge.py";
+    public static final String TMUX_BRIDGE_RESOURCE = "/bridges/tmux_raw_bridge.py";
+
     private static final byte BRIDGE_OP_DATA = 0x01;
     private static final byte BRIDGE_OP_RESIZE = 0x02;
     private static final byte BRIDGE_OP_SIGNAL = 0x03;
     private static final byte BRIDGE_OP_CLOSE = 0x04;
     private static final byte BRIDGE_OP_PASSIVE_SIZE = 0x05;
 
-    /**
-     * Zero-dependency Python 3 POSIX PTY bridge with non-blocking 2048-byte paced input flusher,
-     * ICANON VEOF 3072-byte line-discipline deadlock prevention, and instant Ctrl+C queue abort.
-     */
-    private static final String PYTHON_POSIX_PTY_BRIDGE = """
-            import collections, errno, fcntl, os, pty, select, signal, struct, sys, termios, threading, time
-
-            cols = max(1, int(sys.argv[1]))
-            rows = max(1, int(sys.argv[2]))
-            cwd = sys.argv[3]
-            cmd_argv = sys.argv[4:]
-
-            master_fd, slave_fd = pty.openpty()
-            winsz = struct.pack("HHHH", rows, cols, 0, 0)
-            fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, winsz)
-
-            pid = os.fork()
-            if pid == 0:
-                try:
-                    os.close(master_fd)
-                    os.setsid()
-                    fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
-                    os.dup2(slave_fd, 0)
-                    os.dup2(slave_fd, 1)
-                    os.dup2(slave_fd, 2)
-                    if slave_fd > 2:
-                        os.close(slave_fd)
-                    os.environ["TERM"] = "xterm-256color"
-                    os.environ["COLORTERM"] = "truecolor"
-                    os.environ["ROGTERM_MANAGED_PTY"] = "1"
-                    if cwd and os.path.isdir(cwd):
-                        os.chdir(cwd)
-                    os.execvp(cmd_argv[0], cmd_argv)
-                except Exception as exc:
-                    try:
-                        os.write(2, f"rogterm pty exec error: {exc}".encode("utf-8") + bytes([13, 10]))
-                    except Exception:
-                        pass
-                    os._exit(127)
-
-            os.close(slave_fd)
-            _mfl = fcntl.fcntl(master_fd, fcntl.F_GETFL)
-            fcntl.fcntl(master_fd, fcntl.F_SETFL, _mfl | os.O_NONBLOCK)
-            stop_event = threading.Event()
-
-            MAX_QUEUED_INPUT_BYTES = 1048576
-            PTY_WRITE_SLICE_BYTES = 2048
-            ICANON_VEOF_FLUSH_BYTES = 3072
-            input_cond = threading.Condition()
-            input_deque = collections.deque()
-            queued_input_bytes = [0]
-            abort_gen = [0]
-
-            def read_exact(fd, count):
-                buf = bytearray()
-                while len(buf) < count:
-                    chunk = os.read(fd, count - len(buf))
-                    if not chunk:
-                        return None
-                    buf.extend(chunk)
-                return bytes(buf)
-
-            def write_all(fd, data):
-                view = memoryview(data)
-                sent = 0
-                while sent < len(view):
-                    n = os.write(fd, view[sent:])
-                    if n <= 0:
-                        raise OSError("short write")
-                    sent += n
-
-            def terminate_child_group():
-                for sig, wait_s in ((signal.SIGHUP, 0.12), (signal.SIGTERM, 0.15), (signal.SIGKILL, 0.05)):
-                    try:
-                        res_pid, _ = os.waitpid(pid, os.WNOHANG)
-                        if res_pid == pid:
-                            return
-                    except ChildProcessError:
-                        return
-                    try:
-                        os.killpg(pid, sig)
-                    except ProcessLookupError:
-                        return
-                    except Exception:
-                        try:
-                            os.kill(pid, sig)
-                        except Exception:
-                            return
-                    deadline = time.monotonic() + wait_s
-                    while time.monotonic() < deadline:
-                        try:
-                            res_pid, _ = os.waitpid(pid, os.WNOHANG)
-                            if res_pid == pid:
-                                return
-                        except ChildProcessError:
-                            return
-                        time.sleep(0.02)
-
-            def _handle_bridge_term(signum, frame):
-                abort_gen[0] += 1
-                stop_event.set()
-                terminate_child_group()
-
-            signal.signal(signal.SIGTERM, _handle_bridge_term)
-            signal.signal(signal.SIGHUP, _handle_bridge_term)
-
-            def send_pty_signal(sig_num):
-                target_pgid = pid
-                try:
-                    fg = os.tcgetpgrp(master_fd)
-                    if fg > 0:
-                        target_pgid = fg
-                except Exception:
-                    pass
-                try:
-                    os.killpg(target_pgid, sig_num)
-                except Exception:
-                    try:
-                        os.kill(pid, sig_num)
-                    except Exception:
-                        pass
-
-            def clear_pending_paste():
-                with input_cond:
-                    input_deque.clear()
-                    queued_input_bytes[0] = 0
-                    abort_gen[0] += 1
-                    input_cond.notify_all()
-
-            def enqueue_pty_input(payload):
-                if not payload:
-                    return
-                ctrl_c = bytes([3])
-                if ctrl_c in payload:
-                    idx = payload.rfind(ctrl_c)
-                    tail = payload[idx:]
-                    with input_cond:
-                        input_deque.clear()
-                        queued_input_bytes[0] = len(tail)
-                        abort_gen[0] += 1
-                        input_deque.append(tail)
-                        input_cond.notify_all()
-                    return
-                with input_cond:
-                    wait_deadline = time.monotonic() + 0.25
-                    while (not stop_event.is_set()
-                           and queued_input_bytes[0] + len(payload) > MAX_QUEUED_INPUT_BYTES
-                           and queued_input_bytes[0] > 0):
-                        rem = wait_deadline - time.monotonic()
-                        if rem <= 0:
-                            break
-                        input_cond.wait(timeout=min(0.02, rem))
-                    while input_deque and queued_input_bytes[0] + len(payload) > MAX_QUEUED_INPUT_BYTES:
-                        old = input_deque.popleft()
-                        queued_input_bytes[0] = max(0, queued_input_bytes[0] - len(old))
-                    input_deque.append(payload)
-                    queued_input_bytes[0] += len(payload)
-                    input_cond.notify_all()
-
-            def write_nonblocking_slice(fd, slice_bytes, expected_gen, is_isig_ctrl_c=False):
-                view = memoryview(slice_bytes)
-                sent = 0
-                stall_deadline = time.monotonic() + 5.0
-                while sent < len(view) and not stop_event.is_set():
-                    if abort_gen[0] != expected_gen:
-                        return sent, True
-                    try:
-                        n = os.write(fd, view[sent:])
-                        if n > 0:
-                            sent += n
-                            stall_deadline = time.monotonic() + 5.0
-                            continue
-                    except BlockingIOError:
-                        pass
-                    except OSError as e:
-                        if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
-                            raise
-                    if is_isig_ctrl_c and sent == 0:
-                        send_pty_signal(signal.SIGINT)
-                        return len(view), False
-                    if time.monotonic() >= stall_deadline:
-                        return sent, True
-                    try:
-                        select.select([], [fd], [], 0.05)
-                    except Exception:
-                        break
-                return sent, (abort_gen[0] != expected_gen)
-
-            def pty_input_flusher():
-                canon_line_len = 0
-                ctrl_c = bytes([3])
-                try:
-                    while not stop_event.is_set():
-                        with input_cond:
-                            while not input_deque and not stop_event.is_set():
-                                input_cond.wait(timeout=0.5)
-                            if stop_event.is_set() and not input_deque:
-                                break
-                            if not input_deque:
-                                continue
-                            chunk = input_deque.popleft()
-                            queued_input_bytes[0] = max(0, queued_input_bytes[0] - len(chunk))
-                            my_gen = abort_gen[0]
-                            input_cond.notify_all()
-                        pos = 0
-                        total_len = len(chunk)
-                        while pos < total_len and not stop_event.is_set():
-                            if abort_gen[0] != my_gen:
-                                canon_line_len = 0
-                                break
-                            rem_queued = queued_input_bytes[0] + (total_len - pos)
-                            icanon = False
-                            isig = False
-                            icrnl = True
-                            veof_val = 4
-                            try:
-                                tattr = termios.tcgetattr(master_fd)
-                                iflag = tattr[0]
-                                lflag = tattr[3]
-                                cc = tattr[6]
-                                icanon = (lflag & termios.ICANON) != 0
-                                isig = (lflag & termios.ISIG) != 0
-                                icrnl = (iflag & termios.ICRNL) != 0
-                                if len(cc) > termios.VEOF:
-                                    v = cc[termios.VEOF]
-                                    veof_val = v[0] if isinstance(v, (bytes, bytearray)) else int(v)
-                                    if veof_val in (0, 255):
-                                        veof_val = 0
-                            except Exception:
-                                icanon = False
-                            if not icanon:
-                                canon_line_len = 0
-                                end = min(total_len, pos + PTY_WRITE_SLICE_BYTES)
-                                sub = chunk[pos:end]
-                                sent, aborted = write_nonblocking_slice(
-                                    master_fd, sub, my_gen, is_isig_ctrl_c=(isig and sub == ctrl_c))
-                                pos += sent
-                                if aborted:
-                                    canon_line_len = 0
-                                    break
-                            else:
-                                if canon_line_len >= ICANON_VEOF_FLUSH_BYTES and veof_val:
-                                    _, aborted = write_nonblocking_slice(master_fd, bytes([veof_val]), my_gen)
-                                    canon_line_len = 0
-                                    if aborted:
-                                        break
-                                    time.sleep(0.002)
-                                    continue
-                                max_end = min(total_len, pos + PTY_WRITE_SLICE_BYTES)
-                                sim_len = canon_line_len
-                                idx = pos
-                                while idx < max_end:
-                                    b = chunk[idx]
-                                    if b == 10 or (icrnl and b == 13) or (veof_val and b == veof_val):
-                                        sim_len = 0
-                                        idx += 1
-                                    else:
-                                        if sim_len >= ICANON_VEOF_FLUSH_BYTES:
-                                            break
-                                        sim_len += 1
-                                        idx += 1
-                                sub = chunk[pos:idx]
-                                sent, aborted = write_nonblocking_slice(
-                                    master_fd, sub, my_gen, is_isig_ctrl_c=(isig and sub == ctrl_c))
-                                for b in sub[:sent]:
-                                    if b == 10 or (icrnl and b == 13) or (veof_val and b == veof_val):
-                                        canon_line_len = 0
-                                    else:
-                                        canon_line_len += 1
-                                pos += sent
-                                if aborted:
-                                    canon_line_len = 0
-                                    break
-                                if canon_line_len >= ICANON_VEOF_FLUSH_BYTES and veof_val:
-                                    _, aborted = write_nonblocking_slice(master_fd, bytes([veof_val]), my_gen)
-                                    canon_line_len = 0
-                                    if aborted:
-                                        break
-                                    time.sleep(0.002)
-                            if rem_queued > 4096 and not stop_event.is_set():
-                                time.sleep(0.0015)
-                except Exception:
-                    pass
-
-            def pty_to_stdout():
-                try:
-                    while True:
-                        try:
-                            r_ready, _, _ = select.select([master_fd], [], [], 0.5)
-                        except Exception:
-                            break
-                        if not r_ready:
-                            if stop_event.is_set():
-                                break
-                            continue
-                        try:
-                            chunk = os.read(master_fd, 16384)
-                        except BlockingIOError:
-                            continue
-                        except OSError as e:
-                            if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
-                                continue
-                            if e.errno in (errno.EIO, errno.EBADF):
-                                break
-                            raise
-                        if not chunk:
-                            break
-                        write_all(1, chunk)
-                except Exception:
-                    pass
-                finally:
-                    stop_event.set()
-                    with input_cond:
-                        input_cond.notify_all()
-
-            def stdin_to_pty():
-                cur_cols, cur_rows = cols, rows
-                try:
-                    while not stop_event.is_set():
-                        hdr = read_exact(0, 5)
-                        if hdr is None:
-                            terminate_child_group()
-                            break
-                        op, length = struct.unpack(">BI", hdr)
-                        if length > 1048576:
-                            terminate_child_group()
-                            break
-                        payload = read_exact(0, length) if length > 0 else b""
-                        if payload is None:
-                            terminate_child_group()
-                            break
-                        if op == 1:
-                            if payload:
-                                enqueue_pty_input(payload)
-                        elif op == 2 and len(payload) == 4:
-                            new_cols, new_rows = struct.unpack(">HH", payload)
-                            r_cols, r_rows = max(1, new_cols), max(1, new_rows)
-                            if r_cols != cur_cols or r_rows != cur_rows:
-                                cur_cols, cur_rows = r_cols, r_rows
-                                ws = struct.pack("HHHH", r_rows, r_cols, 0, 0)
-                                fcntl.ioctl(master_fd, termios.TIOCSWINSZ, ws)
-                                try:
-                                    os.kill(pid, signal.SIGWINCH)
-                                except Exception:
-                                    pass
-                                time.sleep(0.015)
-                        elif op == 3 and len(payload) == 1:
-                            if payload[0] in (2, 3, 9, 15):
-                                clear_pending_paste()
-                            send_pty_signal(payload[0])
-                        elif op == 4:
-                            clear_pending_paste()
-                            terminate_child_group()
-                            break
-                except Exception:
-                    terminate_child_group()
-                finally:
-                    stop_event.set()
-                    with input_cond:
-                        input_cond.notify_all()
-
-            t_out = threading.Thread(target=pty_to_stdout, daemon=True)
-            t_flush = threading.Thread(target=pty_input_flusher, daemon=True)
-            t_in = threading.Thread(target=stdin_to_pty, daemon=True)
-            t_out.start()
-            t_flush.start()
-            t_in.start()
-
-            exit_code = 0
-            try:
-                _, status = os.waitpid(pid, 0)
-                if os.WIFEXITED(status):
-                    exit_code = os.WEXITSTATUS(status)
-                elif os.WIFSIGNALED(status):
-                    exit_code = 128 + os.WTERMSIG(status)
-            except ChildProcessError:
-                exit_code = 0
-
-            t_out.join(timeout=1.0)
-            stop_event.set()
-            with input_cond:
-                input_cond.notify_all()
-            try:
-                os.close(master_fd)
-            except Exception:
-                pass
-            sys.exit(exit_code)
-            """;
-
-    /**
-     * Uncropped full-history {@code tmux} raw output stream bridge with passive {@code -f ignore-size}
-     * background attach, live DECSET mode preservation, pane-scoped {@code remain-on-exit}, and
-     * non-blocking 2048-byte paced PTY input flusher.
-     */
-    private static final String PYTHON_TMUX_RAW_BRIDGE = """
-            import atexit, collections, errno, fcntl, os, pty, select, shlex, signal, struct, subprocess, sys, termios, threading, time, uuid
-
-            cols = max(1, int(sys.argv[1]))
-            rows = max(1, int(sys.argv[2]))
-            cwd = sys.argv[3]
-            tmux_sock = sys.argv[4]
-            tmux_target = sys.argv[5]
-            session_kind = sys.argv[6] if len(sys.argv) > 6 else "external"
-
-            def tmux_cmd(*args):
-                base = ["tmux"]
-                if tmux_sock:
-                    base.extend(["-L", tmux_sock])
-                base.extend(args)
-                return base
-
-            uid = os.getuid() if hasattr(os, "getuid") else 0
-            fifo_prefix = f"rogterm-tmux-{uid}-"
-            try:
-                for fname in os.listdir("/tmp"):
-                    if fname.startswith(fifo_prefix) and fname.endswith(".fifo"):
-                        rem = fname[len(fifo_prefix):-5]
-                        dpid_str = rem.split("-", 1)[0]
-                        if dpid_str.isdigit():
-                            dpid = int(dpid_str)
-                            if dpid != os.getpid():
-                                try:
-                                    os.kill(dpid, 0)
-                                except ProcessLookupError:
-                                    try:
-                                        os.unlink(os.path.join("/tmp", fname))
-                                    except Exception:
-                                        pass
-                                except PermissionError:
-                                    pass
-            except Exception:
-                pass
-
-            run_token = f"{uid}-{os.getpid()}-{uuid.uuid4().hex[:10]}"
-            fifo_path = f"/tmp/rogterm-tmux-{run_token}.fifo"
-            exit_status_path = f"/tmp/rogterm-tmux-{run_token}.exit"
-            os.mkfifo(fifo_path, 0o600)
-            os.chmod(fifo_path, 0o600)
-            fifo_fd = os.open(fifo_path, os.O_RDWR | os.O_NONBLOCK)
-
-            root_pane_id = ""
-            alt_on = False
-            decckm_on = False
-            cursor_hidden = False
-            pane_cmd_name = ""
-            try:
-                pinfo = subprocess.run(
-                    tmux_cmd(
-                        "display-message", "-p", "-t", tmux_target,
-                        "#{pane_id},#{alternate_on},#{keypad_cursor_flag},#{cursor_flag},#{pane_current_command}"
-                    ),
-                    capture_output=True,
-                    text=True,
-                    timeout=0.8,
-                )
-                if pinfo.returncode == 0 and pinfo.stdout:
-                    pp = pinfo.stdout.strip().split(",", 4)
-                    if len(pp) >= 5:
-                        root_pane_id = pp[0].strip()
-                        alt_on = (pp[1].strip() == "1")
-                        decckm_on = (pp[2].strip() == "1")
-                        cursor_hidden = (pp[3].strip() == "0")
-                        pane_cmd_name = os.path.basename(pp[4].strip()).lstrip("-").lower()
-            except Exception:
-                pass
-
-            pane_target = root_pane_id if root_pane_id else tmux_target
-            managed_remain_on_exit = False
-            exit_opts_restored = [False]
-            try:
-                roe_args = (
-                    ["show-options", "-p", "-v", "-t", root_pane_id, "remain-on-exit"]
-                    if root_pane_id
-                    else ["show-options", "-v", "-t", tmux_target, "remain-on-exit"]
-                )
-                roe_q = subprocess.run(tmux_cmd(*roe_args), capture_output=True, text=True, timeout=0.6)
-                prev_roe = roe_q.stdout.strip().lower() if roe_q.returncode == 0 else ""
-                if prev_roe not in ("on", "1", "true", "failed"):
-                    set_args = (
-                        ["set-option", "-p", "-t", root_pane_id, "remain-on-exit", "on"]
-                        if root_pane_id
-                        else ["set-option", "-t", tmux_target, "remain-on-exit", "on"]
-                    )
-                    subprocess.run(tmux_cmd(*set_args), capture_output=True, timeout=0.6)
-                    managed_remain_on_exit = True
-                dq = chr(34)
-                q_exit = shlex.quote(exit_status_path)
-                tmux_cli = ("tmux -L " + shlex.quote(tmux_sock)) if tmux_sock else "tmux"
-                if root_pane_id:
-                    q_pane = shlex.quote(root_pane_id)
-                    sh_cmd = (
-                        f"if [ '#{{pane_id}}' = {q_pane} ]; then "
-                        f"printf '%s' '#{{pane_dead_status}}' > {q_exit}; "
-                        f"{tmux_cli} kill-pane -t {q_pane}; "
-                        f"fi"
-                    )
-                else:
-                    sh_cmd = f"printf '%s' '#{{pane_dead_status}}' > {q_exit}; {tmux_cli} kill-pane -t '#{{pane_id}}'"
-                hook_spec = "run-shell " + dq + sh_cmd + dq
-                subprocess.run(
-                    tmux_cmd("set-hook", "-t", tmux_target, "pane-died", hook_spec),
-                    capture_output=True,
-                    timeout=0.6,
-                )
-            except Exception:
-                pass
-
-            def restore_tmux_exit_options():
-                if exit_opts_restored[0]:
-                    return
-                exit_opts_restored[0] = True
-                try:
-                    subprocess.run(tmux_cmd("set-hook", "-u", "-t", tmux_target, "pane-died"), capture_output=True, timeout=0.4)
-                except Exception:
-                    pass
-                if managed_remain_on_exit:
-                    try:
-                        if root_pane_id:
-                            subprocess.run(
-                                tmux_cmd("set-option", "-p", "-u", "-t", root_pane_id, "remain-on-exit"),
-                                capture_output=True,
-                                timeout=0.4,
-                            )
-                        subprocess.run(
-                            tmux_cmd("set-option", "-u", "-t", tmux_target, "remain-on-exit"),
-                            capture_output=True,
-                            timeout=0.4,
-                        )
-                    except Exception:
-                        pass
-
-            def unlink_fifo_quietly():
-                for p in (fifo_path, exit_status_path):
-                    try:
-                        if os.path.exists(p):
-                            os.unlink(p)
-                    except Exception:
-                        pass
-
-            atexit.register(unlink_fifo_quietly)
-
-            def write_all(fd, data):
-                view = memoryview(data)
-                sent = 0
-                while sent < len(view):
-                    n = os.write(fd, view[sent:])
-                    if n <= 0:
-                        raise OSError("short write")
-                    sent += n
-
-            def read_exact(fd, count):
-                buf = bytearray()
-                while len(buf) < count:
-                    chunk = os.read(fd, count - len(buf))
-                    if not chunk:
-                        return None
-                    buf.extend(chunk)
-                return bytes(buf)
-
-            def drain_nonblocking(fd):
-                while True:
-                    try:
-                        c = os.read(fd, 65536)
-                        if not c:
-                            break
-                    except BlockingIOError:
-                        break
-                    except OSError as e:
-                        if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
-                            break
-                        raise
-
-            def query_tmux_window_size():
-                res = subprocess.run(
-                    tmux_cmd("display-message", "-p", "-t", tmux_target, "#{window_width},#{window_height}"),
-                    capture_output=True,
-                    text=True,
-                )
-                if res.returncode == 0:
-                    parts = res.stdout.strip().split(",")
-                    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-                        return int(parts[0]), int(parts[1])
-                return None, None
-
-            def capture_existing_history():
-                end_line = None
-                info = subprocess.run(
-                    tmux_cmd("display-message", "-p", "-t", pane_target, "#{cursor_y}"),
-                    capture_output=True,
-                    text=True,
-                )
-                if info.returncode == 0:
-                    cy = info.stdout.strip()
-                    if cy.isdigit():
-                        end_line = cy
-                cap = ["capture-pane", "-e", "-J", "-p", "-S", "-20000"]
-                if (not alt_on) and (end_line is not None):
-                    cap.extend(["-E", end_line])
-                cap.extend(["-t", pane_target])
-                res = subprocess.run(tmux_cmd(*cap), capture_output=True)
-                if res.returncode != 0 or not res.stdout:
-                    return b""
-                raw = res.stdout
-                lf = bytes([10])
-                crlf = bytes([13, 10])
-                if raw.endswith(lf):
-                    raw = raw[:-1]
-                if not raw:
-                    return b""
-                return raw.replace(lf, crlf)
-
-            # 1. Start raw pane output tap first, snapshot pre-existing history, and drain pre-snapshot FIFO bytes.
-            subprocess.run(
-                tmux_cmd("pipe-pane", "-O", "-t", pane_target, f"cat >> {shlex.quote(fifo_path)}"),
-                capture_output=True,
-            )
-            raw_history = capture_existing_history()
-            drain_nonblocking(fifo_fd)
-            fl = fcntl.fcntl(fifo_fd, fcntl.F_GETFL)
-            fcntl.fcntl(fifo_fd, fcntl.F_SETFL, fl & ~os.O_NONBLOCK)
-
-            # 2. Spawn silent PTY attached passively (-f ignore-size) BEFORE <NUL>ROGHTM<NUL> so we can
-            #    inspect tmux attach-session's live DECSET mode handshake (up to 120ms) including ?2004h/?2004l.
-            live_w, live_h = query_tmux_window_size()
-            init_pty_cols = live_w if (live_w and live_w > 0) else cols
-            init_pty_rows = live_h if (live_h and live_h > 0) else rows
-
-            master_fd, slave_fd = pty.openpty()
-            client_tty = ""
-            try:
-                client_tty = os.ttyname(slave_fd)
-            except Exception:
-                client_tty = ""
-            winsz = struct.pack("HHHH", init_pty_rows, init_pty_cols, 0, 0)
-            fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, winsz)
-            attach_argv = tmux_cmd("attach-session", "-f", "ignore-size", "-t", tmux_target)
-
-            pid = os.fork()
-            if pid == 0:
-                try:
-                    os.close(master_fd)
-                    os.close(fifo_fd)
-                    os.setsid()
-                    fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
-                    os.dup2(slave_fd, 0)
-                    os.dup2(slave_fd, 1)
-                    os.dup2(slave_fd, 2)
-                    if slave_fd > 2:
-                        os.close(slave_fd)
-                    os.environ["TERM"] = "xterm-256color"
-                    os.environ["COLORTERM"] = "truecolor"
-                    os.environ["ROGTERM_MANAGED_PTY"] = "1"
-                    if cwd and os.path.isdir(cwd):
-                        os.chdir(cwd)
-                    os.execvp(attach_argv[0], attach_argv)
-                except Exception:
-                    os._exit(127)
-
-            os.close(slave_fd)
-            _mfl = fcntl.fcntl(master_fd, fcntl.F_GETFL)
-            fcntl.fcntl(master_fd, fcntl.F_SETFL, _mfl | os.O_NONBLOCK)
-            stop_event = threading.Event()
-            attached_ready = threading.Event()
-
-            handshake_buf = bytearray()
-            hs_deadline = time.monotonic() + 0.220
-            seq_2004h = bytes([27]) + b"[?2004h"
-            seq_2004l = bytes([27]) + b"[?2004l"
-            seq_1049h = bytes([27]) + b"[?1049h"
-            seq_1h = bytes([27]) + b"[?1h"
-            seq_25l = bytes([27]) + b"[?25l"
-            while True:
-                rem_hs = hs_deadline - time.monotonic()
-                if rem_hs <= 0:
-                    break
-                wait_slice = min(rem_hs, 0.050 if handshake_buf else rem_hs)
-                try:
-                    r_hs, _, _ = select.select([master_fd], [], [], wait_slice)
-                except Exception:
-                    break
-                if not r_hs:
-                    if handshake_buf and (seq_2004h in handshake_buf or seq_2004l in handshake_buf):
-                        break
-                    if handshake_buf and (hs_deadline - time.monotonic()) < 0.200:
-                        break
-                    continue
-                try:
-                    c_hs = os.read(master_fd, 32768)
-                    if not c_hs:
-                        break
-                    handshake_buf.extend(c_hs)
-                    attached_ready.set()
-                    if handshake_buf.rfind(seq_2004h) > handshake_buf.rfind(seq_2004l):
-                        break
-                except BlockingIOError:
-                    continue
-                except OSError:
-                    break
-
-            idx_bp_on = handshake_buf.rfind(seq_2004h)
-            idx_bp_off = handshake_buf.rfind(seq_2004l)
-            default_bp_cmds = ("agy", "antigravity", "claude", "codex", "node", "bash", "zsh", "fish")
-            if idx_bp_on > idx_bp_off:
-                bp_on = True
-            elif (pane_cmd_name in default_bp_cmds) or pane_cmd_name.startswith(
-                ("agy", "antigravity", "claude", "codex")
-            ):
-                bp_on = True
-            else:
-                bp_on = False
-
-            mode_parts = []
-            if alt_on:
-                mode_parts.append(seq_1049h)
-            if decckm_on:
-                mode_parts.append(seq_1h)
-            if bp_on:
-                mode_parts.append(seq_2004h)
-            if cursor_hidden:
-                mode_parts.append(seq_25l)
-            mode_prefix = b"".join(mode_parts)
-
-            MAX_BOOTSTRAP_BYTES = 2 * 1024 * 1024
-            sync_reset = bytes([27, 92, 27]) + b"[0m"
-            if len(mode_prefix) + len(raw_history) > MAX_BOOTSTRAP_BYTES:
-                budget = max(0, MAX_BOOTSTRAP_BYTES - len(mode_prefix) - len(sync_reset))
-                tail_hist = raw_history[len(raw_history) - budget:] if budget > 0 else b""
-                u_idx = 0
-                while u_idx < len(tail_hist) and (tail_hist[u_idx] & 0xC0) == 0x80:
-                    u_idx += 1
-                initial_bytes = mode_prefix + sync_reset + tail_hist[u_idx:]
-            else:
-                initial_bytes = mode_prefix + raw_history
-
-            bootstrap_hdr = bytes([0]) + b"ROGHTM" + bytes([0]) + struct.pack(">I", len(initial_bytes))
-            write_all(1, bootstrap_hdr)
-            if initial_bytes:
-                write_all(1, initial_bytes)
-
-            MAX_QUEUED_INPUT_BYTES = 1048576
-            PTY_WRITE_SLICE_BYTES = 2048
-            ICANON_VEOF_FLUSH_BYTES = 3072
-            input_cond = threading.Condition()
-            input_deque = collections.deque()
-            queued_input_bytes = [0]
-            abort_gen = [0]
-
-            def clear_pending_paste():
-                with input_cond:
-                    input_deque.clear()
-                    queued_input_bytes[0] = 0
-                    abort_gen[0] += 1
-                    input_cond.notify_all()
-
-            def enqueue_pty_input(payload, clear_before=False):
-                if not payload and not clear_before:
-                    return
-                ctrl_c = bytes([3])
-                if clear_before or (ctrl_c in payload):
-                    tail = payload[payload.rfind(ctrl_c):] if (ctrl_c in payload) else payload
-                    with input_cond:
-                        input_deque.clear()
-                        queued_input_bytes[0] = len(tail)
-                        abort_gen[0] += 1
-                        if tail:
-                            input_deque.append(tail)
-                        input_cond.notify_all()
-                    return
-                with input_cond:
-                    wait_deadline = time.monotonic() + 0.25
-                    while (not stop_event.is_set()
-                           and queued_input_bytes[0] + len(payload) > MAX_QUEUED_INPUT_BYTES
-                           and queued_input_bytes[0] > 0):
-                        rem = wait_deadline - time.monotonic()
-                        if rem <= 0:
-                            break
-                        input_cond.wait(timeout=min(0.02, rem))
-                    while input_deque and queued_input_bytes[0] + len(payload) > MAX_QUEUED_INPUT_BYTES:
-                        old = input_deque.popleft()
-                        queued_input_bytes[0] = max(0, queued_input_bytes[0] - len(old))
-                    input_deque.append(payload)
-                    queued_input_bytes[0] += len(payload)
-                    input_cond.notify_all()
-
-            def write_nonblocking_slice(fd, slice_bytes, expected_gen):
-                view = memoryview(slice_bytes)
-                sent = 0
-                stall_deadline = time.monotonic() + 5.0
-                while sent < len(view) and not stop_event.is_set():
-                    if abort_gen[0] != expected_gen:
-                        return sent, True
-                    try:
-                        n = os.write(fd, view[sent:])
-                        if n > 0:
-                            sent += n
-                            stall_deadline = time.monotonic() + 5.0
-                            continue
-                    except BlockingIOError:
-                        pass
-                    except OSError as e:
-                        if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
-                            raise
-                    if time.monotonic() >= stall_deadline:
-                        return sent, True
-                    try:
-                        select.select([], [fd], [], 0.05)
-                    except Exception:
-                        break
-                return sent, (abort_gen[0] != expected_gen)
-
-            def pty_input_flusher():
-                canon_line_len = 0
-                try:
-                    while not stop_event.is_set():
-                        with input_cond:
-                            while not input_deque and not stop_event.is_set():
-                                input_cond.wait(timeout=0.5)
-                            if stop_event.is_set() and not input_deque:
-                                break
-                            if not input_deque:
-                                continue
-                            chunk = input_deque.popleft()
-                            queued_input_bytes[0] = max(0, queued_input_bytes[0] - len(chunk))
-                            my_gen = abort_gen[0]
-                            input_cond.notify_all()
-                        attached_ready.wait(timeout=1.5)
-                        pos = 0
-                        total_len = len(chunk)
-                        while pos < total_len and not stop_event.is_set():
-                            if abort_gen[0] != my_gen:
-                                canon_line_len = 0
-                                break
-                            rem_queued = queued_input_bytes[0] + (total_len - pos)
-                            icanon = False
-                            icrnl = True
-                            veof_val = 4
-                            try:
-                                tattr = termios.tcgetattr(master_fd)
-                                iflag = tattr[0]
-                                lflag = tattr[3]
-                                cc = tattr[6]
-                                icanon = (lflag & termios.ICANON) != 0
-                                icrnl = (iflag & termios.ICRNL) != 0
-                                if len(cc) > termios.VEOF:
-                                    v = cc[termios.VEOF]
-                                    veof_val = v[0] if isinstance(v, (bytes, bytearray)) else int(v)
-                                    if veof_val in (0, 255):
-                                        veof_val = 0
-                            except Exception:
-                                icanon = False
-                            if not icanon:
-                                canon_line_len = 0
-                                end = min(total_len, pos + PTY_WRITE_SLICE_BYTES)
-                                sub = chunk[pos:end]
-                                sent, aborted = write_nonblocking_slice(master_fd, sub, my_gen)
-                                pos += sent
-                                if aborted:
-                                    canon_line_len = 0
-                                    break
-                            else:
-                                if canon_line_len >= ICANON_VEOF_FLUSH_BYTES and veof_val:
-                                    _, aborted = write_nonblocking_slice(master_fd, bytes([veof_val]), my_gen)
-                                    canon_line_len = 0
-                                    if aborted:
-                                        break
-                                    time.sleep(0.002)
-                                    continue
-                                max_end = min(total_len, pos + PTY_WRITE_SLICE_BYTES)
-                                sim_len = canon_line_len
-                                idx = pos
-                                while idx < max_end:
-                                    b = chunk[idx]
-                                    if b == 10 or (icrnl and b == 13) or (veof_val and b == veof_val):
-                                        sim_len = 0
-                                        idx += 1
-                                    else:
-                                        if sim_len >= ICANON_VEOF_FLUSH_BYTES:
-                                            break
-                                        sim_len += 1
-                                        idx += 1
-                                sub = chunk[pos:idx]
-                                sent, aborted = write_nonblocking_slice(master_fd, sub, my_gen)
-                                for b in sub[:sent]:
-                                    if b == 10 or (icrnl and b == 13) or (veof_val and b == veof_val):
-                                        canon_line_len = 0
-                                    else:
-                                        canon_line_len += 1
-                                pos += sent
-                                if aborted:
-                                    canon_line_len = 0
-                                    break
-                                if canon_line_len >= ICANON_VEOF_FLUSH_BYTES and veof_val:
-                                    _, aborted = write_nonblocking_slice(master_fd, bytes([veof_val]), my_gen)
-                                    canon_line_len = 0
-                                    if aborted:
-                                        break
-                                    time.sleep(0.002)
-                            if rem_queued > 4096 and not stop_event.is_set():
-                                time.sleep(0.0015)
-                except Exception:
-                    pass
-
-            def dead_pane_watchdog():
-                while not stop_event.is_set():
-                    time.sleep(0.15)
-                    if stop_event.is_set():
-                        break
-                    try:
-                        dp = subprocess.run(
-                            tmux_cmd("display-message", "-p", "-t", pane_target, "#{pane_dead},#{pane_dead_status},#{pane_id}"),
-                            capture_output=True,
-                            text=True,
-                            timeout=0.6,
-                        )
-                        if dp.returncode != 0:
-                            break
-                        parts = dp.stdout.strip().split(",")
-                        if len(parts) >= 3 and parts[0] == "1":
-                            if root_pane_id and parts[2] != root_pane_id:
-                                continue
-                            if not os.path.exists(exit_status_path) and parts[1]:
-                                with open(exit_status_path, "w", encoding="utf-8") as ef:
-                                    ef.write(parts[1])
-                            subprocess.run(tmux_cmd("kill-pane", "-t", parts[2]), capture_output=True, timeout=0.6)
-                            break
-                    except Exception:
-                        pass
-
-            threading.Thread(target=dead_pane_watchdog, daemon=True).start()
-            fifo_writer_hold_fd = os.open(fifo_path, os.O_WRONLY | os.O_NONBLOCK)
-
-            def drain_tmux_screen_diffs():
-                try:
-                    while True:
-                        try:
-                            r_ready, _, _ = select.select([master_fd], [], [], 0.5)
-                        except Exception:
-                            break
-                        if not r_ready:
-                            if stop_event.is_set():
-                                break
-                            continue
-                        try:
-                            chunk = os.read(master_fd, 16384)
-                        except BlockingIOError:
-                            continue
-                        except OSError as e:
-                            if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
-                                continue
-                            if e.errno in (errno.EIO, errno.EBADF):
-                                break
-                            raise
-                        if not chunk:
-                            break
-                        if not attached_ready.is_set():
-                            attached_ready.set()
-                except Exception:
-                    pass
-                finally:
-                    attached_ready.set()
-                    stop_event.set()
-                    with input_cond:
-                        input_cond.notify_all()
-                    try:
-                        os.close(fifo_writer_hold_fd)
-                    except Exception:
-                        pass
-
-            def fifo_to_stdout():
-                try:
-                    while True:
-                        try:
-                            chunk = os.read(fifo_fd, 16384)
-                        except OSError:
-                            break
-                        if not chunk:
-                            break
-                        write_all(1, chunk)
-                except Exception:
-                    pass
-
-            def terminate_attach_client():
-                for sig, wait_s in ((signal.SIGHUP, 0.10), (signal.SIGTERM, 0.12), (signal.SIGKILL, 0.05)):
-                    try:
-                        res_pid, _ = os.waitpid(pid, os.WNOHANG)
-                        if res_pid == pid:
-                            return
-                    except ChildProcessError:
-                        return
-                    try:
-                        os.killpg(pid, sig)
-                    except ProcessLookupError:
-                        return
-                    except Exception:
-                        try:
-                            os.kill(pid, sig)
-                        except Exception:
-                            return
-                    deadline = time.monotonic() + wait_s
-                    while time.monotonic() < deadline:
-                        try:
-                            res_pid, _ = os.waitpid(pid, os.WNOHANG)
-                            if res_pid == pid:
-                                return
-                        except ChildProcessError:
-                            return
-                        time.sleep(0.02)
-
-            def _handle_bridge_shutdown(signum, frame):
-                abort_gen[0] += 1
-                stop_event.set()
-                try:
-                    subprocess.run(tmux_cmd("pipe-pane", "-t", pane_target), capture_output=True, timeout=0.4)
-                except Exception:
-                    pass
-                restore_tmux_exit_options()
-                terminate_attach_client()
-                unlink_fifo_quietly()
-
-            signal.signal(signal.SIGTERM, _handle_bridge_shutdown)
-            signal.signal(signal.SIGHUP, _handle_bridge_shutdown)
-
-            def send_pane_signal(sig_num):
-                if sig_num == 2:
-                    enqueue_pty_input(bytes([3]), clear_before=True)
-                    return
-                if sig_num == 3:
-                    enqueue_pty_input(bytes([28]), clear_before=True)
-                    return
-                if sig_num == 20:
-                    enqueue_pty_input(bytes([26]), clear_before=False)
-                    return
-                if sig_num in (9, 15):
-                    clear_pending_paste()
-                info = subprocess.run(
-                    tmux_cmd("display-message", "-p", "-t", pane_target, "#{pane_pid}"),
-                    capture_output=True,
-                    text=True,
-                )
-                if info.returncode == 0 and info.stdout.strip().isdigit():
-                    pane_pid = int(info.stdout.strip())
-                    try:
-                        os.killpg(pane_pid, sig_num)
-                    except Exception:
-                        try:
-                            os.kill(pane_pid, sig_num)
-                        except Exception:
-                            pass
-
-            def count_external_clients():
-                res = subprocess.run(
-                    tmux_cmd("list-clients", "-t", tmux_target, "-F", "#{client_tty}"),
-                    capture_output=True,
-                    text=True,
-                )
-                if res.returncode != 0:
-                    return -1
-                ext = 0
-                for ln in res.stdout.splitlines():
-                    t = ln.strip()
-                    if t and t != client_tty:
-                        ext += 1
-                return ext
-
-            def external_gui_watchdog():
-                if session_kind not in ("desk", "headed"):
-                    return
-                observed_external = (count_external_clients() > 0)
-                zero_streak = 0
-                while not stop_event.wait(0.25):
-                    ext = count_external_clients()
-                    if ext < 0:
-                        break
-                    if ext > 0:
-                        observed_external = True
-                        zero_streak = 0
-                    else:
-                        zero_streak += 1
-                        # Reap immediately once an external desktop client was observed and disconnected;
-                        # for brand-new desk sessions still mid-attach, allow 1.0s (4 ticks) startup grace.
-                        if observed_external or (session_kind == "desk" and zero_streak >= 4):
-                            try:
-                                subprocess.run(tmux_cmd("pipe-pane", "-t", pane_target), capture_output=True, timeout=0.4)
-                            except Exception:
-                                pass
-                            restore_tmux_exit_options()
-                            try:
-                                subprocess.run(tmux_cmd("kill-session", "-t", tmux_target), capture_output=True, timeout=1.0)
-                            except Exception:
-                                pass
-                            terminate_attach_client()
-                            break
-
-            def stdin_to_pty():
-                cur_cols, cur_rows = init_pty_cols, init_pty_rows
-                ignore_size_active = True
-                last_live_check_ts = 0.0
-                try:
-                    while not stop_event.is_set():
-                        hdr = read_exact(0, 5)
-                        if hdr is None:
-                            terminate_attach_client()
-                            break
-                        op, length = struct.unpack(">BI", hdr)
-                        if length > 1048576:
-                            terminate_attach_client()
-                            break
-                        payload = read_exact(0, length) if length > 0 else b""
-                        if payload is None:
-                            terminate_attach_client()
-                            break
-                        if op == 1:
-                            if payload:
-                                enqueue_pty_input(payload)
-                        elif op == 2 and len(payload) == 4:
-                            attached_ready.wait(timeout=1.5)
-                            new_cols, new_rows = struct.unpack(">HH", payload)
-                            r_cols, r_rows = max(1, new_cols), max(1, new_rows)
-                            size_changed = (r_cols != cur_cols or r_rows != cur_rows)
-                            need_apply = size_changed
-                            now_ts = time.monotonic()
-                            if not need_apply and (ignore_size_active or (now_ts - last_live_check_ts > 0.75)):
-                                last_live_check_ts = now_ts
-                                tw, th = query_tmux_window_size()
-                                if (tw is not None and tw != r_cols) or (th is not None and th != r_rows):
-                                    need_apply = True
-                            if need_apply:
-                                cur_cols, cur_rows = r_cols, r_rows
-                                ws = struct.pack("HHHH", r_rows, r_cols, 0, 0)
-                                fcntl.ioctl(master_fd, termios.TIOCSWINSZ, ws)
-                                if ignore_size_active:
-                                    if client_tty:
-                                        subprocess.run(
-                                            tmux_cmd("refresh-client", "-t", client_tty, "-f", "!ignore-size"),
-                                            capture_output=True,
-                                        )
-                                    else:
-                                        subprocess.run(
-                                            tmux_cmd("resize-window", "-t", tmux_target, "-x", str(r_cols), "-y", str(r_rows)),
-                                            capture_output=True,
-                                        )
-                                    ignore_size_active = False
-                                try:
-                                    os.kill(pid, signal.SIGWINCH)
-                                except Exception:
-                                    pass
-                                time.sleep(0.025)
-                                last_live_check_ts = time.monotonic()
-                        elif op == 5:
-                            if not ignore_size_active and client_tty:
-                                subprocess.run(
-                                    tmux_cmd("refresh-client", "-t", client_tty, "-f", "ignore-size"),
-                                    capture_output=True,
-                                )
-                                ignore_size_active = True
-                        elif op == 3 and len(payload) == 1:
-                            send_pane_signal(payload[0])
-                        elif op == 4:
-                            clear_pending_paste()
-                            terminate_attach_client()
-                            break
-                except Exception:
-                    terminate_attach_client()
-                finally:
-                    stop_event.set()
-                    with input_cond:
-                        input_cond.notify_all()
-
-            t_drain = threading.Thread(target=drain_tmux_screen_diffs, daemon=True)
-            t_fifo = threading.Thread(target=fifo_to_stdout, daemon=True)
-            t_flush = threading.Thread(target=pty_input_flusher, daemon=True)
-            t_in = threading.Thread(target=stdin_to_pty, daemon=True)
-            t_watch = threading.Thread(target=external_gui_watchdog, daemon=True)
-            t_drain.start()
-            t_fifo.start()
-            t_flush.start()
-            t_in.start()
-            t_watch.start()
-
-            exit_code = 0
-            try:
-                _, status = os.waitpid(pid, 0)
-                if os.WIFEXITED(status):
-                    exit_code = os.WEXITSTATUS(status)
-                elif os.WIFSIGNALED(status):
-                    exit_code = 128 + os.WTERMSIG(status)
-            except ChildProcessError:
-                exit_code = 0
-
-            stop_event.set()
-            with input_cond:
-                input_cond.notify_all()
-            try:
-                if os.path.exists(exit_status_path):
-                    raw_st = open(exit_status_path, "r", encoding="utf-8", errors="ignore").read().strip()
-                    if raw_st and (raw_st.isdigit() or (raw_st.startswith("-") and raw_st[1:].isdigit())):
-                        exit_code = int(raw_st) & 0xFF
-            except Exception:
-                pass
-            try:
-                subprocess.run(tmux_cmd("pipe-pane", "-t", pane_target), capture_output=True, timeout=0.6)
-            except Exception:
-                pass
-            restore_tmux_exit_options()
-            try:
-                os.close(fifo_writer_hold_fd)
-            except Exception:
-                pass
-            t_fifo.join(timeout=0.5)
-            try:
-                os.close(fifo_fd)
-            except Exception:
-                pass
-            try:
-                os.close(master_fd)
-            except Exception:
-                pass
-            unlink_fifo_quietly()
-            sys.exit(exit_code)
-            """;
+    private static final int MAX_RETAINED_RECENT_ALERTS = 32;
+    private static final long RECENT_ALERT_RETENTION_MS = 90_000L;
+    private static final long DESKTOP_ENV_CACHE_TTL_NANOS = TimeUnit.SECONDS.toNanos(30);
+    private static final long DISCOVERY_MIN_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(350);
+
+    private static final Set<PosixFilePermission> PERMS_0500 =
+            PosixFilePermissions.fromString("r-x------");
+    private static final Set<PosixFilePermission> PERMS_0700 =
+            PosixFilePermissions.fromString("rwx------");
+    private static final Set<OpenOption> OPEN_READ_NOFOLLOW =
+            Set.of(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS);
+
+    private static final byte[] POSIX_BRIDGE_BYTES = loadRequiredBridgeResource(POSIX_BRIDGE_RESOURCE);
+    private static final String POSIX_BRIDGE_SHA256 = sha256Hex(POSIX_BRIDGE_BYTES);
+    private static final byte[] TMUX_BRIDGE_BYTES = loadRequiredBridgeResource(TMUX_BRIDGE_RESOURCE);
+    private static final String TMUX_BRIDGE_SHA256 = sha256Hex(TMUX_BRIDGE_BYTES);
+
+    private static final Object BRIDGE_MATERIALIZE_LOCK = new Object();
+    private static Path sharedDefaultBridgeDir;
+
+    private static final String CACHED_PROCESS_UID = resolveCurrentProcessUidOnce();
+
+    private record CachedDesktopEnv(Map<String, String> env, long expiresAtNanos) {}
+    private static volatile CachedDesktopEnv cachedDesktopEnv;
 
     @FunctionalInterface
     public interface SessionOutputListener {
@@ -1287,6 +115,16 @@ public final class PtySessionManager implements AutoCloseable {
 
         default void onOutput(String sessionId, byte[] chunk, boolean isReplay, boolean partialReplay) {
             onOutput(sessionId, chunk, isReplay);
+        }
+
+        default void onOutputWatermarked(
+                String sessionId,
+                byte[] chunk,
+                boolean isReplay,
+                boolean partialReplay,
+                long startOffset,
+                long endOffset) {
+            onOutput(sessionId, chunk, isReplay, partialReplay);
         }
     }
 
@@ -1298,15 +136,31 @@ public final class PtySessionManager implements AutoCloseable {
     @FunctionalInterface
     public interface QuietResumeConsumer {
         void onCatchup(byte[] chunk, boolean isReplay, boolean partialReplay, boolean replayComplete);
+
+        default void onCatchupWatermarked(
+                byte[] chunk,
+                boolean isReplay,
+                boolean partialReplay,
+                boolean replayComplete,
+                long startOffset,
+                long endOffset) {
+            onCatchup(chunk, isReplay, partialReplay, replayComplete);
+        }
     }
 
     public static final class SubscribeReplayOutcome {
         private final boolean subscribed;
         private final boolean truncated;
+        private final long endOffset;
 
         public SubscribeReplayOutcome(boolean subscribed, boolean truncated) {
+            this(subscribed, truncated, 0L);
+        }
+
+        public SubscribeReplayOutcome(boolean subscribed, boolean truncated, long endOffset) {
             this.subscribed = subscribed;
             this.truncated = truncated;
+            this.endOffset = endOffset;
         }
 
         public boolean subscribed() {
@@ -1316,23 +170,39 @@ public final class PtySessionManager implements AutoCloseable {
         public boolean truncated() {
             return truncated;
         }
+
+        public long endOffset() {
+            return endOffset;
+        }
     }
 
-    private final boolean windowsFallbackMode;
-    private final String tmuxSocketName;
-    private final boolean enableTmuxDiscovery;
-    private record ExitedScrollbackSnapshot(
+    record ExitedScrollbackSnapshot(
             String sessionId,
+            int exitCode,
+            String title,
+            String cwd,
             byte[] tailBytes,
             long totalBytesWritten,
             byte[] modeHealPrefix,
             long exitedAtMillis) {}
 
+    private final boolean windowsFallbackMode;
+    private final String tmuxSocketName;
+    private final boolean enableTmuxDiscovery;
+    private final int maxSessions;
+    private final int scrollbackBufferBytes;
+    private final int initialTailReplayBytes;
+    private final int maxRecentExitedSessions;
+    private final long recentExitedTtlMs;
+    private final Path bridgeRuntimeDirOverride;
+
     private final ConcurrentHashMap<String, ManagedSession> sessionsById = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, ExitedScrollbackSnapshot> recentlyExitedScrollbacks =
             new ConcurrentHashMap<>();
-    private final java.util.ArrayDeque<String> recentlyExitedOrder = new java.util.ArrayDeque<>();
+    private final ArrayDeque<String> recentlyExitedOrder = new ArrayDeque<>();
     private final Object exitedSnapshotLock = new Object();
+    private final ArrayDeque<WsEnvelope> recentAlerts = new ArrayDeque<>(MAX_RETAINED_RECENT_ALERTS);
+    private final Object recentAlertsLock = new Object();
     private final ConcurrentHashMap<String, String> attachedTmuxSessionIds = new ConcurrentHashMap<>();
     private final Set<String> detachedTmuxNames = ConcurrentHashMap.newKeySet();
     private final CopyOnWriteArrayList<Consumer<List<SessionSummary>>> sessionListListeners =
@@ -1376,6 +246,57 @@ public final class PtySessionManager implements AutoCloseable {
             String tmuxSocketName,
             LinuxProcTreeInspector procInspector,
             HookSignalReader hookSignalReader) {
+        this(
+                enableTmuxDiscovery,
+                tmuxSocketName,
+                TMUX_POLL_INTERVAL_MS,
+                RuntimeDaemonConfig.DEFAULT_MAX_SESSIONS,
+                SCROLLBACK_BUFFER_BYTES,
+                INITIAL_TAIL_REPLAY_BYTES,
+                MAX_RECENT_EXITED_SESSIONS,
+                RECENT_EXITED_SCROLLBACK_TTL_MS,
+                null,
+                procInspector,
+                hookSignalReader);
+    }
+
+    public PtySessionManager(RuntimeDaemonConfig runtimeConfig) {
+        this(
+                runtimeConfig,
+                new LinuxProcTreeInspector(),
+                new HookSignalReader(Objects.requireNonNull(runtimeConfig, "runtimeConfig").hooksDir()));
+    }
+
+    public PtySessionManager(
+            RuntimeDaemonConfig runtimeConfig,
+            LinuxProcTreeInspector procInspector,
+            HookSignalReader hookSignalReader) {
+        this(
+                Objects.requireNonNull(runtimeConfig, "runtimeConfig").tmuxDiscovery(),
+                runtimeConfig.tmuxSocket(),
+                runtimeConfig.tmuxPollMs(),
+                runtimeConfig.maxSessions(),
+                runtimeConfig.scrollbackBytes(),
+                runtimeConfig.initialReplayBytes(),
+                runtimeConfig.maxExitedSessions(),
+                TimeUnit.SECONDS.toMillis(runtimeConfig.exitedRetentionSec()),
+                runtimeConfig.stateDir() != null ? runtimeConfig.stateDir().resolve("bridges") : null,
+                procInspector,
+                hookSignalReader);
+    }
+
+    private PtySessionManager(
+            boolean enableTmuxDiscovery,
+            String tmuxSocketName,
+            long tmuxPollIntervalMs,
+            int maxSessions,
+            int scrollbackBufferBytes,
+            int initialTailReplayBytes,
+            int maxRecentExitedSessions,
+            long recentExitedTtlMs,
+            Path bridgeRuntimeDirOverride,
+            LinuxProcTreeInspector procInspector,
+            HookSignalReader hookSignalReader) {
         this.windowsFallbackMode = System.getProperty("os.name", "")
                 .toLowerCase(Locale.ROOT)
                 .contains("win");
@@ -1383,6 +304,12 @@ public final class PtySessionManager implements AutoCloseable {
         this.tmuxSocketName = (tmuxSocketName == null || tmuxSocketName.isBlank())
                 ? null
                 : tmuxSocketName.trim();
+        this.maxSessions = Math.max(1, maxSessions);
+        this.scrollbackBufferBytes = Math.max(16_384, scrollbackBufferBytes);
+        this.initialTailReplayBytes = Math.min(this.scrollbackBufferBytes, Math.max(4_096, initialTailReplayBytes));
+        this.maxRecentExitedSessions = Math.max(0, maxRecentExitedSessions);
+        this.recentExitedTtlMs = Math.max(1_000L, recentExitedTtlMs);
+        this.bridgeRuntimeDirOverride = bridgeRuntimeDirOverride;
         this.procInspector = Objects.requireNonNull(procInspector, "procInspector must not be null");
         this.hookSignalReader = Objects.requireNonNull(hookSignalReader, "hookSignalReader must not be null");
         this.scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
@@ -1391,10 +318,11 @@ public final class PtySessionManager implements AutoCloseable {
             return t;
         });
         if (this.enableTmuxDiscovery) {
+            long safePollMs = Math.max(500L, tmuxPollIntervalMs);
             this.scheduler.scheduleWithFixedDelay(
                     this::discoverAndAttachTmuxSessionsSafe,
                     0L,
-                    TMUX_POLL_INTERVAL_MS,
+                    safePollMs,
                     TimeUnit.MILLISECONDS);
         }
         this.scheduler.scheduleWithFixedDelay(
@@ -1402,6 +330,147 @@ public final class PtySessionManager implements AutoCloseable {
                 DETECTOR_TICK_INTERVAL_MS,
                 DETECTOR_TICK_INTERVAL_MS,
                 TimeUnit.MILLISECONDS);
+    }
+
+    public int initialTailReplayBytes() {
+        return initialTailReplayBytes;
+    }
+
+    public int activeSessionsCount() {
+        return sessionsById.size();
+    }
+
+    public int retainedExitedSessionsCount() {
+        return recentlyExitedScrollbacks.size();
+    }
+
+    public static String posixBridgeResourceSha256() {
+        return POSIX_BRIDGE_SHA256;
+    }
+
+    public static String tmuxBridgeResourceSha256() {
+        return TMUX_BRIDGE_SHA256;
+    }
+
+    public Path materializedPosixBridgePath() throws IOException {
+        return ensureVerifiedBridgeFile("posix_pty_bridge.py", POSIX_BRIDGE_BYTES, POSIX_BRIDGE_SHA256);
+    }
+
+    public Path materializedTmuxBridgePath() throws IOException {
+        return ensureVerifiedBridgeFile("tmux_raw_bridge.py", TMUX_BRIDGE_BYTES, TMUX_BRIDGE_SHA256);
+    }
+
+    private Path ensureVerifiedBridgeFile(String filename, byte[] expectedBytes, String expectedSha256)
+            throws IOException {
+        synchronized (BRIDGE_MATERIALIZE_LOCK) {
+            Path dir = resolveBridgeDirectoryLocked();
+            ServerRetrospectiveStore.ensureSecureDirectory(dir);
+            Path target = dir.resolve(filename);
+            if (Files.isSymbolicLink(target)) {
+                throw new SecurityException("Refusing symbolic link PTY bridge: " + filename);
+            }
+            if (Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) {
+                try {
+                    BuildLockConfig.verifyStrictOwnerOnlyFile(target);
+                    try (InputStream in = Files.newInputStream(target, OPEN_READ_NOFOLLOW.toArray(new OpenOption[0]))) {
+                        byte[] diskBytes = in.readNBytes(expectedBytes.length + 1);
+                        if (diskBytes.length == expectedBytes.length
+                                && LockHashEngine.constantTimeEqualsHex(sha256Hex(diskBytes), expectedSha256)) {
+                            enforcePosix0500Quietly(target);
+                            return target;
+                        }
+                    }
+                } catch (RuntimeException | IOException ignored) {
+                    // Re-materialize verified bridge atomically below.
+                }
+            }
+
+            FileAttribute<?>[] attrs = supportsPosix(dir)
+                    ? new FileAttribute<?>[]{PosixFilePermissions.asFileAttribute(PERMS_0700)}
+                    : new FileAttribute<?>[0];
+            Path tmp = Files.createTempFile(dir, "." + filename + "-", ".tmp", attrs);
+            try {
+                try (FileChannel ch = FileChannel.open(
+                        tmp,
+                        Set.of(StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING, LinkOption.NOFOLLOW_LINKS))) {
+                    ByteBuffer buf = ByteBuffer.wrap(expectedBytes);
+                    while (buf.hasRemaining()) {
+                        ch.write(buf);
+                    }
+                    ch.force(true);
+                }
+                enforcePosix0500Quietly(tmp);
+                try {
+                    Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                } catch (AtomicMoveNotSupportedException e) {
+                    Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+                }
+                enforcePosix0500Quietly(target);
+            } finally {
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (IOException ignored) {
+                }
+            }
+            return target;
+        }
+    }
+
+    private Path resolveBridgeDirectoryLocked() throws IOException {
+        if (bridgeRuntimeDirOverride != null) {
+            return bridgeRuntimeDirOverride.toAbsolutePath().normalize();
+        }
+        if (sharedDefaultBridgeDir != null && Files.isDirectory(sharedDefaultBridgeDir, LinkOption.NOFOLLOW_LINKS)) {
+            return sharedDefaultBridgeDir;
+        }
+        Path baseTmp = Path.of(System.getProperty("java.io.tmpdir", "/tmp"));
+        FileAttribute<?>[] attrs = supportsPosix(baseTmp)
+                ? new FileAttribute<?>[]{PosixFilePermissions.asFileAttribute(PERMS_0700)}
+                : new FileAttribute<?>[0];
+        Path created = Files.createTempDirectory("rogterm-bridges-", attrs).toAbsolutePath().normalize();
+        created.toFile().deleteOnExit();
+        sharedDefaultBridgeDir = created;
+        return created;
+    }
+
+    private static boolean supportsPosix(Path p) {
+        try {
+            return p != null && p.getFileSystem().supportedFileAttributeViews().contains("posix");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static void enforcePosix0500Quietly(Path p) {
+        if (!supportsPosix(p)) {
+            p.toFile().setExecutable(true, true);
+            return;
+        }
+        try {
+            if (!Files.isSymbolicLink(p)) {
+                Files.setPosixFilePermissions(p, PERMS_0500);
+            }
+        } catch (IOException | UnsupportedOperationException ignored) {
+        }
+    }
+
+    private static byte[] loadRequiredBridgeResource(String resourcePath) {
+        try (InputStream in = PtySessionManager.class.getResourceAsStream(resourcePath)) {
+            if (in == null) {
+                throw new IllegalStateException("Missing bundled PTY bridge resource: " + resourcePath);
+            }
+            return in.readAllBytes();
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed reading bundled PTY bridge resource: " + resourcePath, e);
+        }
+    }
+
+    private static String sha256Hex(byte[] data) {
+        try {
+            return LockHashEngine.encodeHexLower(MessageDigest.getInstance("SHA-256").digest(data));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
     }
 
     public void addSessionListListener(Consumer<List<SessionSummary>> listener) {
@@ -1437,9 +506,22 @@ public final class PtySessionManager implements AutoCloseable {
     }
 
     /**
-     * Spawns a new interactive terminal session backed by a real POSIX PTY on Linux
-     * (or graceful pipe process fallback on Windows).
+     * Assigns or clears a user-locked custom title for {@code sessionId} so periodic {@code tmux}
+     * background discovery never overwrites user-renamed tabs (RETRO-CARBON-08).
      */
+    public boolean renameSession(String sessionId, String customTitle) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return false;
+        }
+        ManagedSession session = sessionsById.get(sessionId);
+        if (session == null || !session.isAlive()) {
+            return false;
+        }
+        session.applyCustomTitle(customTitle);
+        broadcastSessionListChanged();
+        return true;
+    }
+
     public SessionSummary startSession(String title, String cwd, int cols, int rows, String shell)
             throws IOException {
         return startSession(title, cwd, cols, rows, shell, "pty", Boolean.FALSE);
@@ -1454,8 +536,11 @@ public final class PtySessionManager implements AutoCloseable {
             String requestedBackend,
             Boolean headed) throws IOException {
         ensureOpen();
-        int safeCols = Math.max(20, clampDimension(cols, 80, 1000));
-        int safeRows = Math.max(5, clampDimension(rows, 24, 500));
+        if (sessionsById.size() >= maxSessions) {
+            throw new IllegalStateException("Maximum active sessions limit reached (" + maxSessions + ")");
+        }
+        int safeCols = Math.max(AnsiTerminalBuffer.MIN_TERMINAL_COLS, clampDimension(cols, 80, 1000));
+        int safeRows = Math.max(AnsiTerminalBuffer.MIN_TERMINAL_ROWS, clampDimension(rows, 24, 500));
         String resolvedCwd = resolveWorkingDirectory(cwd);
         List<String> commandArgv = resolveShellCommand(shell);
         String effectiveTitle = (title == null || title.isBlank())
@@ -1469,44 +554,51 @@ public final class PtySessionManager implements AutoCloseable {
         if (!windowsFallbackMode && wantTmux && isTmuxAvailable()) {
             String shortId = UUID.randomUUID().toString().substring(0, 8);
             String cleanSlug = effectiveTitle.replaceAll("[^a-zA-Z0-9_-]", "");
-            if (cleanSlug.isEmpty()) cleanSlug = "rog";
+            if (cleanSlug.isEmpty()) cleanSlug = "chaos";
             if (cleanSlug.length() > 14) cleanSlug = cleanSlug.substring(0, 14);
             String tmuxName = (wantHeaded ? "headed-" : "headless-") + cleanSlug + "-" + shortId;
 
             ManagedSession session;
             synchronized (spawnLock) {
+                if (sessionsById.size() >= maxSessions) {
+                    throw new IllegalStateException("Maximum active sessions limit reached (" + maxSessions + ")");
+                }
                 List<String> createCmd = new ArrayList<>(buildTmuxCommand(
                         "new-session", "-d",
                         "-s", tmuxName,
                         "-c", resolvedCwd,
                         "-x", Integer.toString(safeCols),
-                        "-y", Integer.toString(safeRows)));
-                createCmd.addAll(commandArgv);
-                ProcessBuilder createPb = new ProcessBuilder(createCmd);
-                createPb.directory(Path.of(resolvedCwd).toFile());
-                createPb.environment().put("TERM", "xterm-256color");
-                createPb.environment().put("COLORTERM", "truecolor");
-                createPb.environment().put("ROGTERM_MANAGED_PTY", "1");
-                createPb.redirectErrorStream(true);
-                Process createProc = createPb.start();
-                boolean createdOk = false;
-                try {
-                    if (createProc.waitFor(3_000, TimeUnit.MILLISECONDS)) {
-                        createdOk = (createProc.exitValue() == 0);
-                    } else {
-                        createProc.destroyForcibly();
-                    }
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                }
+                        "-y", Integer.toString(safeRows),
+                        "cat"));
+                Map<String, String> createEnv = Map.of(
+                        "TERM", "xterm-256color",
+                        "COLORTERM", "truecolor",
+                        "ROGTERM_MANAGED_PTY", "1");
+                Optional<BoundedProcessRunner.ProcessResult> createRes =
+                        BoundedProcessRunner.run(createCmd, Path.of(resolvedCwd), createEnv, 3_000L, 32_768);
+                boolean createdOk = createRes.isPresent() && createRes.get().isSuccess();
 
                 if (createdOk) {
+                    BoundedProcessRunner.run(
+                            buildTmuxCommand("set-option", "-p", "-t", tmuxName, "remain-on-exit", "on"),
+                            800L,
+                            8_192);
                     configureTmuxSessionErgonomicsQuietly(tmuxName, !wantHeaded);
-                    List<String> attachCmd = buildTmuxCommand("attach-session", "-t", tmuxName);
-                    String badge = wantHeaded ? "headed" : "headless";
-                    String kind = wantHeaded ? "headed" : "headless";
-                    session = spawnManagedSession(
-                            effectiveTitle, effectiveTitle, resolvedCwd, safeCols, safeRows, badge, tmuxName, kind, attachCmd);
+                    List<String> respawnCmd = new ArrayList<>(buildTmuxCommand(
+                            "respawn-pane", "-k", "-t", tmuxName, "-c", resolvedCwd));
+                    respawnCmd.addAll(commandArgv);
+                    Optional<BoundedProcessRunner.ProcessResult> respawnRes =
+                            BoundedProcessRunner.run(respawnCmd, Path.of(resolvedCwd), createEnv, 3_000L, 32_768);
+                    if (respawnRes.isEmpty() || !respawnRes.get().isSuccess()) {
+                        BoundedProcessRunner.run(buildTmuxCommand("kill-session", "-t", tmuxName), 800L, 4_096);
+                        session = null;
+                    } else {
+                        List<String> attachCmd = buildTmuxCommand("attach-session", "-t", tmuxName);
+                        String badge = wantHeaded ? "headed" : "headless";
+                        String kind = wantHeaded ? "headed" : "headless";
+                        session = spawnManagedSession(
+                                effectiveTitle, effectiveTitle, resolvedCwd, safeCols, safeRows, badge, tmuxName, kind, true, attachCmd);
+                    }
                     long panePid = queryTmuxPanePidQuietly(tmuxName);
                     if (panePid > 0L) {
                         session.updateRootShellPid(panePid);
@@ -1526,7 +618,6 @@ public final class PtySessionManager implements AutoCloseable {
             }
         }
 
-        // Fallback (or explicit raw headless PTY when tmux is not requested/installed)
         String fallbackBadge = wantHeaded ? "pty" : "headless";
         ManagedSession session = spawnManagedSession(
                 effectiveTitle, effectiveTitle, resolvedCwd, safeCols, safeRows, fallbackBadge, null, "pty", commandArgv);
@@ -1542,22 +633,18 @@ public final class PtySessionManager implements AutoCloseable {
         opts.add(new String[]{"set-option", "-t", tmuxName, "window-size", "latest"});
         opts.add(new String[]{"set-option", "-t", tmuxName, "history-limit", "20000"});
         for (String[] opt : opts) {
-            try {
-                Process p = new ProcessBuilder(buildTmuxCommand(opt)).redirectErrorStream(true).start();
-                p.waitFor(600, TimeUnit.MILLISECONDS);
-            } catch (Exception ignored) {
-            }
+            BoundedProcessRunner.run(buildTmuxCommand(opt), 600L, 8_192);
         }
     }
 
     private void launchDesktopGuiTerminalAsync(String title, String cwd, String tmuxName) {
         Thread launcher = new Thread(() -> {
             try {
-                java.util.Map<String, String> guiEnv = discoverActiveDesktopSessionEnv();
+                Map<String, String> guiEnv = discoverActiveDesktopSessionEnv();
                 if (!guiEnv.containsKey("DISPLAY") && !guiEnv.containsKey("WAYLAND_DISPLAY")) {
-                    return; // Desktop monitor currently logged out / headless boot
+                    return;
                 }
-                String windowTitle = title + " [ROG Pocket Term]";
+                String windowTitle = title + " [Chaos Pocket Terminal]";
                 String[] attachArgv = buildTmuxCommand("attach-session", "-t", tmuxName).toArray(new String[0]);
 
                 List<List<String>> candidates = new ArrayList<>();
@@ -1637,8 +724,46 @@ public final class PtySessionManager implements AutoCloseable {
         return false;
     }
 
-    private static java.util.Map<String, String> discoverActiveDesktopSessionEnv() {
-        java.util.Map<String, String> result = new java.util.LinkedHashMap<>();
+    private static String resolveCurrentProcessUidOnce() {
+        Path selfStatus = Path.of("/proc/self/status");
+        if (Files.isReadable(selfStatus)) {
+            try {
+                String uid = parseUidFromProcSelfStatus(Files.readString(selfStatus, StandardCharsets.UTF_8));
+                if (!uid.isEmpty()) {
+                    return uid;
+                }
+            } catch (IOException ignored) {
+            }
+        }
+        return BoundedProcessRunner.runForSuccessStdout(List.of("id", "-u"), 500L, 1024)
+                .map(String::trim)
+                .orElse("");
+    }
+
+    static String parseUidFromProcSelfStatus(String statusText) {
+        if (statusText == null || statusText.isBlank()) {
+            return "";
+        }
+        for (String line : statusText.split("\\R")) {
+            String trimmed = line.trim();
+            if (trimmed.startsWith("Uid:")) {
+                String[] parts = trimmed.substring("Uid:".length()).trim().split("\\s+");
+                if (parts.length >= 1 && parts[0].chars().allMatch(Character::isDigit)) {
+                    return parts[0];
+                }
+            }
+        }
+        return "";
+    }
+
+    private static Map<String, String> discoverActiveDesktopSessionEnv() {
+        long nowNanos = System.nanoTime();
+        CachedDesktopEnv snap = cachedDesktopEnv;
+        if (snap != null && (nowNanos - snap.expiresAtNanos()) < 0L) {
+            return snap.env();
+        }
+
+        Map<String, String> result = new LinkedHashMap<>();
         for (String k : List.of("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")) {
             String v = System.getenv(k);
             if (v != null && !v.isBlank()) {
@@ -1648,45 +773,47 @@ public final class PtySessionManager implements AutoCloseable {
 
         List<String> desktopCommMarkers = List.of(
                 "cinnamon", "gnome-shell", "xfce4-session", "plasmashell", "mate-session", "lxsession", "sway", "Hyprland");
-        try (java.util.stream.Stream<Path> procDirs = Files.list(Path.of("/proc"))) {
-            for (Path p : procDirs.toList()) {
-                String pidStr = p.getFileName().toString();
-                if (!pidStr.chars().allMatch(Character::isDigit)) continue;
-                Path commPath = p.resolve("comm");
-                Path envPath = p.resolve("environ");
-                if (!Files.isReadable(commPath) || !Files.isReadable(envPath)) continue;
-                String comm = Files.readString(commPath, StandardCharsets.UTF_8).trim();
-                boolean match = false;
-                for (String marker : desktopCommMarkers) {
-                    if (comm.contains(marker)) {
-                        match = true;
+        if (!result.containsKey("DISPLAY") && !result.containsKey("WAYLAND_DISPLAY") && Files.isDirectory(Path.of("/proc"))) {
+            try (DirectoryStream<Path> procDirs = Files.newDirectoryStream(Path.of("/proc"))) {
+                for (Path p : procDirs) {
+                    String pidStr = p.getFileName().toString();
+                    if (LinuxProcTreeInspector.parsePositiveLong(pidStr) <= 0L) continue;
+                    Path commPath = p.resolve("comm");
+                    Path envPath = p.resolve("environ");
+                    if (!Files.isReadable(commPath) || !Files.isReadable(envPath)) continue;
+                    String comm = Files.readString(commPath, StandardCharsets.UTF_8).trim();
+                    boolean match = false;
+                    for (String marker : desktopCommMarkers) {
+                        if (comm.contains(marker)) {
+                            match = true;
+                            break;
+                        }
+                    }
+                    if (!match) continue;
+                    byte[] rawEnv = Files.readAllBytes(envPath);
+                    int start = 0;
+                    for (int i = 0; i < rawEnv.length; i++) {
+                        if (rawEnv[i] == 0) {
+                            String entry = new String(rawEnv, start, i - start, StandardCharsets.UTF_8);
+                            int eq = entry.indexOf('=');
+                            if (eq > 0) {
+                                String key = entry.substring(0, eq);
+                                String val = entry.substring(eq + 1);
+                                if (!val.isBlank() && List.of(
+                                        "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY",
+                                        "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "XDG_CURRENT_DESKTOP").contains(key)) {
+                                    result.putIfAbsent(key, val);
+                                }
+                            }
+                            start = i + 1;
+                        }
+                    }
+                    if (result.containsKey("DISPLAY") || result.containsKey("WAYLAND_DISPLAY")) {
                         break;
                     }
                 }
-                if (!match) continue;
-                byte[] rawEnv = Files.readAllBytes(envPath);
-                int start = 0;
-                for (int i = 0; i < rawEnv.length; i++) {
-                    if (rawEnv[i] == 0) {
-                        String entry = new String(rawEnv, start, i - start, StandardCharsets.UTF_8);
-                        int eq = entry.indexOf('=');
-                        if (eq > 0) {
-                            String key = entry.substring(0, eq);
-                            String val = entry.substring(eq + 1);
-                            if (!val.isBlank() && List.of(
-                                    "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY",
-                                    "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "XDG_CURRENT_DESKTOP").contains(key)) {
-                                result.putIfAbsent(key, val);
-                            }
-                        }
-                        start = i + 1;
-                    }
-                }
-                if (result.containsKey("DISPLAY") || result.containsKey("WAYLAND_DISPLAY")) {
-                    break;
-                }
+            } catch (Exception ignored) {
             }
-        } catch (Exception ignored) {
         }
 
         if (!result.containsKey("DISPLAY")) {
@@ -1701,29 +828,21 @@ public final class PtySessionManager implements AutoCloseable {
         if (!result.containsKey("XAUTHORITY") && !home.isBlank() && Files.isReadable(Path.of(home, ".Xauthority"))) {
             result.put("XAUTHORITY", Path.of(home, ".Xauthority").toString());
         }
-        try {
-            Process idProc = new ProcessBuilder("id", "-u").start();
-            if (idProc.waitFor(500, TimeUnit.MILLISECONDS) && idProc.exitValue() == 0) {
-                String uid = new String(idProc.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
-                if (!uid.isEmpty()) {
-                    Path runtimeDir = Path.of("/run/user", uid);
-                    if (Files.isDirectory(runtimeDir)) {
-                        result.putIfAbsent("XDG_RUNTIME_DIR", runtimeDir.toString());
-                        Path busPath = runtimeDir.resolve("bus");
-                        if (Files.exists(busPath)) {
-                            result.putIfAbsent("DBUS_SESSION_BUS_ADDRESS", "unix:path=" + busPath);
-                        }
-                    }
+        if (!CACHED_PROCESS_UID.isEmpty()) {
+            Path runtimeDir = Path.of("/run/user", CACHED_PROCESS_UID);
+            if (Files.isDirectory(runtimeDir)) {
+                result.putIfAbsent("XDG_RUNTIME_DIR", runtimeDir.toString());
+                Path busPath = runtimeDir.resolve("bus");
+                if (Files.exists(busPath)) {
+                    result.putIfAbsent("DBUS_SESSION_BUS_ADDRESS", "unix:path=" + busPath);
                 }
             }
-        } catch (Exception ignored) {
         }
-        return result;
+        Map<String, String> frozen = Collections.unmodifiableMap(result);
+        cachedDesktopEnv = new CachedDesktopEnv(frozen, System.nanoTime() + DESKTOP_ENV_CACHE_TTL_NANOS);
+        return frozen;
     }
 
-    /**
-     * Terminates an active session cleanly (or forcefully when {@code force == true}).
-     */
     public boolean stopSession(String id, boolean force) {
         Objects.requireNonNull(id, "id must not be null");
         ManagedSession session = sessionsById.remove(id);
@@ -1745,10 +864,6 @@ public final class PtySessionManager implements AutoCloseable {
         return true;
     }
 
-    /**
-     * Sends raw terminal stdin bytes (including {@code \x03}, {@code \x04}, {@code \x1a}, ANSI escapes)
-     * to the session's PTY master.
-     */
     public void sendInput(String id, byte[] bytes) throws IOException {
         Objects.requireNonNull(bytes, "bytes must not be null");
         if (bytes.length == 0) {
@@ -1758,32 +873,21 @@ public final class PtySessionManager implements AutoCloseable {
         session.writeInput(bytes);
     }
 
-    /**
-     * Delivers a named POSIX signal ({@code SIGINT}, {@code SIGTERM}, {@code SIGHUP}, {@code SIGKILL},
-     * {@code SIGTSTP}, {@code SIGCONT}, {@code SIGQUIT}) to the foreground PTY process group.
-     */
     public void sendSignal(String id, String signalName) throws IOException {
         ManagedSession session = requireActiveSession(id);
         int posixSignal = parsePosixSignalNumber(signalName);
         session.writeSignal(posixSignal);
     }
 
-    /**
-     * Resizes the session's kernel PTY window dimensions via {@code ioctl(TIOCSWINSZ)}.
-     */
     public void resizeSession(String id, int cols, int rows) throws IOException {
-        int safeCols = Math.max(20, clampDimension(cols, 80, 1000));
-        int safeRows = Math.max(5, clampDimension(rows, 24, 500));
+        int safeCols = Math.max(AnsiTerminalBuffer.MIN_TERMINAL_COLS, clampDimension(cols, 80, 1000));
+        int safeRows = Math.max(AnsiTerminalBuffer.MIN_TERMINAL_ROWS, clampDimension(rows, 24, 500));
         ManagedSession session = requireActiveSession(id);
         if (session.resize(safeCols, safeRows)) {
             broadcastSessionListChanged();
         }
     }
 
-    /**
-     * Lists all active PTY and auto-attached {@code tmux} sessions (polling {@code tmux} immediately
-     * if available).
-     */
     public void releaseMobileSizeConstraint(String sessionId) {
         if (sessionId == null || sessionId.isEmpty()) {
             return;
@@ -1801,13 +905,11 @@ public final class PtySessionManager implements AutoCloseable {
                             },
                             150L,
                             TimeUnit.MILLISECONDS);
-                } catch (java.util.concurrent.RejectedExecutionException ignored) {
+                } catch (RejectedExecutionException ignored) {
                 }
             }
         }
     }
-
-    private static final long DISCOVERY_MIN_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(350);
 
     public List<SessionSummary> listSessions() {
         return listSessions(false);
@@ -1824,7 +926,7 @@ public final class PtySessionManager implements AutoCloseable {
     }
 
     public boolean subscribeWithReplay(String sessionId, SessionOutputListener listener) {
-        return subscribeWithTailReplay(sessionId, SCROLLBACK_BUFFER_BYTES, listener);
+        return subscribeWithTailReplay(sessionId, scrollbackBufferBytes, listener);
     }
 
     public boolean subscribeWithTailReplay(String sessionId, int maxReplayBytes, SessionOutputListener listener) {
@@ -1837,25 +939,64 @@ public final class PtySessionManager implements AutoCloseable {
         Objects.requireNonNull(listener, "listener must not be null");
         ManagedSession session = sessionsById.get(sessionId);
         if (session == null) {
-            return new SubscribeReplayOutcome(false, false);
+            return new SubscribeReplayOutcome(false, false, 0L);
         }
-        boolean truncated = session.subscribeAndReplay(listener, maxReplayBytes);
-        return new SubscribeReplayOutcome(true, truncated);
+        return session.subscribeAndReplayOutcome(listener, maxReplayBytes);
     }
 
-    /**
-     * Replays the current 2 MiB scrollback buffer for {@code sessionId} to {@code listener}
-     * without adding a duplicate live subscription.
-     */
-    public boolean replayScrollbackOnly(String sessionId, SessionOutputListener listener) {
+    public SubscribeReplayOutcome subscribeIfAbsentWithTailReplayOutcome(
+            String sessionId, int maxReplayBytes, SessionOutputListener listener) {
         Objects.requireNonNull(sessionId, "sessionId must not be null");
         Objects.requireNonNull(listener, "listener must not be null");
         ManagedSession session = sessionsById.get(sessionId);
         if (session == null) {
-            return false;
+            return new SubscribeReplayOutcome(false, false, 0L);
         }
-        session.replayOnly(listener);
-        return true;
+        return session.subscribeIfAbsentAndReplayOutcome(listener, maxReplayBytes);
+    }
+
+    /**
+     * Subscribes {@code listener} using a client-supplied byte sequence watermark (RETRO-CARBON-08):
+     * <ul>
+     *   <li>{@code watermark == currentTotal}: emits 0 data chunks and returns {@code endOffset = currentTotal}.</li>
+     *   <li>{@code earliestRetained <= watermark < currentTotal} and {@code delta <= maxDeltaBytes}: streams exact
+     *       {@code [watermark, currentTotal)} delta with {@code isReplay=false, partialReplay=false}.</li>
+     *   <li>Otherwise: streams mode-healed tail slice up to {@code maxDeltaBytes} with true {@code partialFlag}.</li>
+     * </ul>
+     */
+    public SubscribeReplayOutcome subscribeFromResumeWatermark(
+            String sessionId,
+            long watermark,
+            int maxDeltaBytes,
+            SessionOutputListener listener) {
+        Objects.requireNonNull(sessionId, "sessionId must not be null");
+        Objects.requireNonNull(listener, "listener must not be null");
+        ManagedSession session = sessionsById.get(sessionId);
+        if (session == null) {
+            return new SubscribeReplayOutcome(false, false, 0L);
+        }
+        return session.subscribeFromWatermark(listener, watermark, maxDeltaBytes);
+    }
+
+    public boolean replayScrollbackOnly(String sessionId, SessionOutputListener listener) {
+        return replayScrollbackOnlyOutcome(sessionId, null, scrollbackBufferBytes, listener).subscribed();
+    }
+
+    public SubscribeReplayOutcome replayScrollbackOnlyOutcome(
+            String sessionId,
+            Long optionalWatermark,
+            int maxReplayBytes,
+            SessionOutputListener listener) {
+        Objects.requireNonNull(sessionId, "sessionId must not be null");
+        Objects.requireNonNull(listener, "listener must not be null");
+        ManagedSession session = sessionsById.get(sessionId);
+        if (session == null) {
+            return new SubscribeReplayOutcome(false, false, 0L);
+        }
+        if (optionalWatermark != null && optionalWatermark >= 0L) {
+            return session.subscribeFromWatermark(listener, optionalWatermark, maxReplayBytes);
+        }
+        return session.replayOnlyOutcome(listener, maxReplayBytes);
     }
 
     public void unsubscribeAll(SessionOutputListener listener) {
@@ -1884,7 +1025,11 @@ public final class PtySessionManager implements AutoCloseable {
             return 0L;
         }
         ManagedSession session = sessionsById.get(sessionId);
-        return session == null ? 0L : session.currentOutputWatermark();
+        if (session != null) {
+            return session.currentOutputWatermark();
+        }
+        ExitedScrollbackSnapshot exited = getRecentExitedScrollback(sessionId, System.currentTimeMillis());
+        return exited == null ? 0L : exited.totalBytesWritten();
     }
 
     void captureQuietWatermarkAtomically(String sessionId, LongConsumer underOutputLock) {
@@ -1926,19 +1071,75 @@ public final class PtySessionManager implements AutoCloseable {
         return getRecentExitedScrollback(sessionId, System.currentTimeMillis()) != null;
     }
 
+    Optional<ExitedScrollbackSnapshot> catchUpOfflineExitedSession(
+            String sessionId,
+            long watermark,
+            int maxTailBytes,
+            QuietResumeConsumer consumer) {
+        if (sessionId == null || consumer == null) {
+            return Optional.empty();
+        }
+        ExitedScrollbackSnapshot exited = getRecentExitedScrollback(sessionId, System.currentTimeMillis());
+        if (exited == null) {
+            return Optional.empty();
+        }
+        resumeFromExitedSnapshot(exited, watermark, maxTailBytes, consumer);
+        return Optional.of(exited);
+    }
+
+    List<WsEnvelope> recentAlertsAfterSeq(long lastAlertSeq, long nowMillis) {
+        synchronized (recentAlertsLock) {
+            if (recentAlerts.isEmpty()) {
+                return Collections.emptyList();
+            }
+            List<WsEnvelope> missed = new ArrayList<>();
+            for (WsEnvelope alert : recentAlerts) {
+                Long seq = alert.alertSeq();
+                Long ts = alert.timestampMs();
+                if (seq != null && seq > lastAlertSeq) {
+                    if (ts == null || (nowMillis - ts) <= RECENT_ALERT_RETENTION_MS) {
+                        missed.add(alert);
+                    }
+                }
+            }
+            return missed;
+        }
+    }
+
+    private void recordAlertAndDispatch(WsEnvelope alert) {
+        if (alert == null) {
+            return;
+        }
+        synchronized (recentAlertsLock) {
+            while (recentAlerts.size() >= MAX_RETAINED_RECENT_ALERTS) {
+                recentAlerts.pollFirst();
+            }
+            recentAlerts.addLast(alert);
+        }
+        for (SessionAlertListener listener : sessionAlertListeners) {
+            listener.onAlert(alert);
+        }
+    }
+
     private void recordExitedSessionScrollback(
             String sessionId,
+            int exitCode,
+            String title,
+            String cwd,
             byte[] tailBytes,
             long totalBytesWritten,
             byte[] modeHealPrefix,
             long nowMillis) {
-        if (closed.get() || sessionId == null) {
+        if (closed.get() || sessionId == null || maxRecentExitedSessions <= 0) {
             return;
         }
         synchronized (exitedSnapshotLock) {
             pruneExpiredExitedScrollbacksLocked(nowMillis);
             ExitedScrollbackSnapshot snap = new ExitedScrollbackSnapshot(
                     sessionId,
+                    exitCode,
+                    title == null ? "" : title,
+                    cwd == null ? "" : cwd,
                     tailBytes != null ? tailBytes : new byte[0],
                     totalBytesWritten,
                     modeHealPrefix != null ? modeHealPrefix : new byte[0],
@@ -1946,7 +1147,7 @@ public final class PtySessionManager implements AutoCloseable {
             recentlyExitedScrollbacks.put(sessionId, snap);
             recentlyExitedOrder.remove(sessionId);
             recentlyExitedOrder.addLast(sessionId);
-            while (recentlyExitedOrder.size() > MAX_RECENT_EXITED_SESSIONS) {
+            while (recentlyExitedOrder.size() > maxRecentExitedSessions) {
                 String oldest = recentlyExitedOrder.pollFirst();
                 if (oldest != null) {
                     recentlyExitedScrollbacks.remove(oldest);
@@ -1955,12 +1156,12 @@ public final class PtySessionManager implements AutoCloseable {
         }
     }
 
-    private ExitedScrollbackSnapshot getRecentExitedScrollback(String sessionId, long nowMillis) {
+    ExitedScrollbackSnapshot getRecentExitedScrollback(String sessionId, long nowMillis) {
         ExitedScrollbackSnapshot snap = recentlyExitedScrollbacks.get(sessionId);
         if (snap == null) {
             return null;
         }
-        if ((nowMillis - snap.exitedAtMillis()) > RECENT_EXITED_SCROLLBACK_TTL_MS) {
+        if ((nowMillis - snap.exitedAtMillis()) > recentExitedTtlMs) {
             synchronized (exitedSnapshotLock) {
                 pruneExpiredExitedScrollbacksLocked(nowMillis);
             }
@@ -1974,14 +1175,14 @@ public final class PtySessionManager implements AutoCloseable {
         while (it.hasNext()) {
             String sid = it.next();
             ExitedScrollbackSnapshot s = recentlyExitedScrollbacks.get(sid);
-            if (s == null || (nowMillis - s.exitedAtMillis()) > RECENT_EXITED_SCROLLBACK_TTL_MS) {
+            if (s == null || (nowMillis - s.exitedAtMillis()) > recentExitedTtlMs) {
                 it.remove();
                 recentlyExitedScrollbacks.remove(sid);
             }
         }
     }
 
-    private static void resumeFromExitedSnapshot(
+    private void resumeFromExitedSnapshot(
             ExitedScrollbackSnapshot snap,
             long watermark,
             int maxTailBytes,
@@ -1990,42 +1191,47 @@ public final class PtySessionManager implements AutoCloseable {
         byte[] retained = snap.tailBytes();
         int retainedSize = retained.length;
         long earliestRetained = currentTotal - retainedSize;
-        int safeCap = maxTailBytes > 0 ? maxTailBytes : INITIAL_TAIL_REPLAY_BYTES;
+        int safeCap = maxTailBytes > 0 ? maxTailBytes : initialTailReplayBytes;
 
         if (watermark >= 0L && currentTotal == watermark) {
-            consumer.onCatchup(new byte[0], false, false, true);
+            consumer.onCatchupWatermarked(new byte[0], false, false, true, currentTotal, currentTotal);
             return;
         }
-        if (watermark >= 0L && watermark >= earliestRetained && (currentTotal - watermark) <= safeCap) {
+        if (watermark >= 0L
+                && watermark >= earliestRetained
+                && watermark < currentTotal
+                && (currentTotal - watermark) <= safeCap) {
             int deltaLen = (int) (currentTotal - watermark);
             int sliceStart = (int) (watermark - earliestRetained);
             for (int off = 0; off < deltaLen; off += REPLAY_CHUNK_BYTES) {
                 int end = Math.min(deltaLen, off + REPLAY_CHUNK_BYTES);
-                consumer.onCatchup(
+                consumer.onCatchupWatermarked(
                         Arrays.copyOfRange(retained, sliceStart + off, sliceStart + end),
                         false,
                         false,
-                        false);
+                        false,
+                        watermark + off,
+                        watermark + end);
             }
-            consumer.onCatchup(new byte[0], false, false, true);
+            consumer.onCatchupWatermarked(new byte[0], false, false, true, currentTotal, currentTotal);
             return;
         }
         if (retainedSize == 0) {
-            consumer.onCatchup(new byte[0], false, false, true);
+            consumer.onCatchupWatermarked(new byte[0], false, false, true, currentTotal, currentTotal);
             return;
         }
+        boolean ringWrapped = currentTotal > retainedSize;
         boolean truncated = (watermark >= 0L)
-                ? ((currentTotal - watermark) > safeCap || watermark < earliestRetained)
-                : (retainedSize > safeCap);
+                ? ((currentTotal - watermark) > safeCap || watermark < earliestRetained || watermark > currentTotal)
+                : (retainedSize > safeCap || ringWrapped);
         byte[] healPrefix = truncated ? snap.modeHealPrefix() : new byte[0];
         int tailBudget = truncated ? Math.max(1, safeCap - healPrefix.length) : safeCap;
         int rawStartIdx = (retainedSize > tailBudget) ? (retainedSize - tailBudget) : 0;
         if (truncated) {
-            while (rawStartIdx < retainedSize && (retained[rawStartIdx] & 0xC0) == 0x80) {
-                rawStartIdx++;
-            }
+            rawStartIdx = trimBrokenSliceStart(retained, rawStartIdx, ringWrapped && rawStartIdx == 0);
         }
         int payloadLen = Math.max(0, retainedSize - rawStartIdx);
+        long logicalStartOffset = currentTotal - payloadLen;
         byte[] replayBuf = new byte[healPrefix.length + payloadLen];
         if (healPrefix.length > 0) {
             System.arraycopy(healPrefix, 0, replayBuf, 0, healPrefix.length);
@@ -2035,9 +1241,21 @@ public final class PtySessionManager implements AutoCloseable {
         }
         for (int off = 0; off < replayBuf.length; off += REPLAY_CHUNK_BYTES) {
             int end = Math.min(replayBuf.length, off + REPLAY_CHUNK_BYTES);
-            consumer.onCatchup(Arrays.copyOfRange(replayBuf, off, end), true, truncated, false);
+            long chunkEnd = (end >= replayBuf.length)
+                    ? currentTotal
+                    : Math.min(currentTotal, logicalStartOffset + Math.max(0, end - healPrefix.length));
+            long chunkStart = (off == 0)
+                    ? logicalStartOffset
+                    : Math.min(chunkEnd, logicalStartOffset + Math.max(0, off - healPrefix.length));
+            consumer.onCatchupWatermarked(
+                    Arrays.copyOfRange(replayBuf, off, end),
+                    true,
+                    truncated,
+                    false,
+                    chunkStart,
+                    chunkEnd);
         }
-        consumer.onCatchup(new byte[0], false, truncated, true);
+        consumer.onCatchupWatermarked(new byte[0], false, truncated, true, currentTotal, currentTotal);
     }
 
     boolean resumeClientFromQuietWatermark(
@@ -2091,11 +1309,9 @@ public final class PtySessionManager implements AutoCloseable {
         if (anyStateChanged) {
             broadcastSessionListChanged();
         }
-        if (alerts != null && !sessionAlertListeners.isEmpty()) {
+        if (alerts != null) {
             for (WsEnvelope alert : alerts) {
-                for (SessionAlertListener listener : sessionAlertListeners) {
-                    listener.onAlert(alert);
-                }
+                recordAlertAndDispatch(alert);
             }
         }
     }
@@ -2141,6 +1357,9 @@ public final class PtySessionManager implements AutoCloseable {
             recentlyExitedScrollbacks.clear();
             recentlyExitedOrder.clear();
         }
+        synchronized (recentAlertsLock) {
+            recentAlerts.clear();
+        }
     }
 
     private void ensureOpen() {
@@ -2168,29 +1387,54 @@ public final class PtySessionManager implements AutoCloseable {
             String tmuxSessionName,
             String sessionKind,
             List<String> targetCommandArgv) throws IOException {
+        return spawnManagedSession(
+                baseTitle,
+                initialDisplayTitle,
+                resolvedCwd,
+                cols,
+                rows,
+                backend,
+                tmuxSessionName,
+                sessionKind,
+                false,
+                targetCommandArgv);
+    }
+
+    private ManagedSession spawnManagedSession(
+            String baseTitle,
+            String initialDisplayTitle,
+            String resolvedCwd,
+            int cols,
+            int rows,
+            String backend,
+            String tmuxSessionName,
+            String sessionKind,
+            boolean preArmedRemainOnExit,
+            List<String> targetCommandArgv) throws IOException {
         String sessionId = UUID.randomUUID().toString();
         List<String> launchArgv;
         boolean usesFramedBridge;
 
         if (!windowsFallbackMode && tmuxSessionName != null) {
+            Path tmuxBridge = materializedTmuxBridgePath();
             launchArgv = new ArrayList<>(10);
             launchArgv.add("python3");
             launchArgv.add("-u");
-            launchArgv.add("-c");
-            launchArgv.add(PYTHON_TMUX_RAW_BRIDGE);
+            launchArgv.add(tmuxBridge.toString());
             launchArgv.add(Integer.toString(cols));
             launchArgv.add(Integer.toString(rows));
             launchArgv.add(resolvedCwd);
             launchArgv.add(tmuxSocketName == null ? "" : tmuxSocketName);
             launchArgv.add(tmuxSessionName);
             launchArgv.add(sessionKind == null ? "external" : sessionKind);
+            launchArgv.add(preArmedRemainOnExit ? "1" : "0");
             usesFramedBridge = true;
         } else if (!windowsFallbackMode) {
-            launchArgv = new ArrayList<>(5 + targetCommandArgv.size());
+            Path posixBridge = materializedPosixBridgePath();
+            launchArgv = new ArrayList<>(6 + targetCommandArgv.size());
             launchArgv.add("python3");
             launchArgv.add("-u");
-            launchArgv.add("-c");
-            launchArgv.add(PYTHON_POSIX_PTY_BRIDGE);
+            launchArgv.add(posixBridge.toString());
             launchArgv.add(Integer.toString(cols));
             launchArgv.add(Integer.toString(rows));
             launchArgv.add(resolvedCwd);
@@ -2317,32 +1561,17 @@ public final class PtySessionManager implements AutoCloseable {
                     "list-sessions",
                     "-F",
                     "#{session_name}\t#{pane_current_path}\t#{pane_current_command}\t#{window_width}\t#{window_height}\t#{session_attached}\t#{session_created}\t#{session_path}\t#{pane_pid}");
-            ProcessBuilder pb = new ProcessBuilder(listCmd);
-            pb.redirectErrorStream(true);
-            final String output;
-            try {
-                Process proc = pb.start();
-                byte[] raw;
-                try (InputStream in = proc.getInputStream()) {
-                    if (!proc.waitFor(1500, TimeUnit.MILLISECONDS)) {
-                        proc.destroyForcibly();
-                        return;
-                    }
-                    raw = in.readAllBytes();
-                }
-                if (proc.exitValue() != 0) {
-                    detachedTmuxNames.clear();
-                    initialDiscoveryCompleted = true;
-                    lastDiscoveryFinishNanos = System.nanoTime();
-                    return;
-                }
-                output = new String(raw, StandardCharsets.UTF_8);
-            } catch (IOException | InterruptedException e) {
-                if (e instanceof InterruptedException) {
-                    Thread.currentThread().interrupt();
-                }
+            Optional<BoundedProcessRunner.ProcessResult> res = BoundedProcessRunner.run(listCmd, 1_500L, 131_072);
+            if (res.isEmpty() || res.get().timedOut()) {
                 return;
             }
+            if (!res.get().isSuccess()) {
+                detachedTmuxNames.clear();
+                initialDiscoveryCompleted = true;
+                lastDiscoveryFinishNanos = System.nanoTime();
+                return;
+            }
+            String output = res.get().stdout();
 
             List<String> liveTmuxNames = new ArrayList<>();
             List<String> newlyAttachedIds = new ArrayList<>();
@@ -2370,8 +1599,8 @@ public final class PtySessionManager implements AutoCloseable {
                 long createdSec = (parts.length >= 7) ? parsePositiveLongOrDefault(parts[6].trim(), 0L) : 0L;
                 long panePid = (parts.length >= 9) ? parsePositiveLongOrDefault(parts[8].trim(), 0L) : 0L;
 
-                int safeCols = Math.max(20, clampDimension(liveCols, 100, 1000));
-                int safeRows = Math.max(5, clampDimension(liveRows, 32, 500));
+                int safeCols = Math.max(AnsiTerminalBuffer.MIN_TERMINAL_COLS, clampDimension(liveCols, 100, 1000));
+                int safeRows = Math.max(AnsiTerminalBuffer.MIN_TERMINAL_ROWS, clampDimension(liveRows, 32, 500));
                 String resolvedCwd = resolveWorkingDirectory(rawPath);
 
                 String existingId = attachedTmuxSessionIds.get(sessionName);
@@ -2391,11 +1620,17 @@ public final class PtySessionManager implements AutoCloseable {
                     attachedTmuxSessionIds.remove(sessionName, existingId);
                 }
 
+                if (sessionsById.size() >= maxSessions) {
+                    continue;
+                }
+
                 String kind = classifyTmuxSessionKind(sessionName);
                 configureTmuxSessionErgonomicsQuietly(sessionName, "headless".equals(kind));
                 String displayTitle = formatTmuxDisplayTitle(
                         sessionName, sessionName, paneCmd, resolvedCwd, createdSec);
-                String badge = "desk".equals(kind) ? "desk" : ("headed".equals(kind) ? "headed" : ("headless".equals(kind) ? "headless" : "tmux"));
+                String badge = "desk".equals(kind)
+                        ? "desk"
+                        : ("headed".equals(kind) ? "headed" : ("headless".equals(kind) ? "headless" : "tmux"));
                 List<String> attachCmd = buildTmuxCommand("attach-session", "-f", "ignore-size", "-t", sessionName);
                 try {
                     ManagedSession attached = spawnManagedSession(
@@ -2423,10 +1658,19 @@ public final class PtySessionManager implements AutoCloseable {
             lastDiscoveryFinishNanos = System.nanoTime();
 
             if (!newlyAttachedIds.isEmpty() || anyMetadataUpdated) {
-                broadcastSessionListChanged();
-                for (String newId : newlyAttachedIds) {
-                    for (Consumer<String> listener : newSessionListeners) {
-                        listener.accept(newId);
+                try {
+                    broadcastSessionListChanged();
+                    for (String newId : newlyAttachedIds) {
+                        for (Consumer<String> listener : newSessionListeners) {
+                            listener.accept(newId);
+                        }
+                    }
+                } finally {
+                    for (String newId : newlyAttachedIds) {
+                        ManagedSession s = sessionsById.get(newId);
+                        if (s != null) {
+                            s.markAttachRegistrationComplete();
+                        }
                     }
                 }
             }
@@ -2437,27 +1681,10 @@ public final class PtySessionManager implements AutoCloseable {
         if (tmuxName == null || windowsFallbackMode || !isTmuxAvailable()) {
             return 0L;
         }
-        try {
-            Process proc = new ProcessBuilder(buildTmuxCommand("display-message", "-p", "-t", tmuxName, "#{pane_pid}"))
-                    .redirectErrorStream(true)
-                    .start();
-            byte[] raw;
-            try (InputStream in = proc.getInputStream()) {
-                if (!proc.waitFor(800, TimeUnit.MILLISECONDS)) {
-                    proc.destroyForcibly();
-                    return 0L;
-                }
-                raw = in.readAllBytes();
-            }
-            if (proc.exitValue() == 0) {
-                return parsePositiveLongOrDefault(new String(raw, StandardCharsets.UTF_8).trim(), 0L);
-            }
-        } catch (Exception e) {
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
-        }
-        return 0L;
+        return BoundedProcessRunner
+                .runForSuccessStdout(buildTmuxCommand("display-message", "-p", "-t", tmuxName, "#{pane_pid}"), 800L, 4_096)
+                .map(s -> parsePositiveLongOrDefault(s.trim(), 0L))
+                .orElse(0L);
     }
 
     private static long parsePositiveLongOrDefault(String s, long fallback) {
@@ -2485,46 +1712,16 @@ public final class PtySessionManager implements AutoCloseable {
     }
 
     private void runShortTmuxCleanupCommandQuietly(String... args) {
-        try {
-            Process proc = new ProcessBuilder(buildTmuxCommand(args))
-                    .redirectErrorStream(true)
-                    .start();
-            try (InputStream in = proc.getInputStream()) {
-                if (!proc.waitFor(500, TimeUnit.MILLISECONDS)) {
-                    proc.destroyForcibly();
-                    return;
-                }
-                in.readAllBytes();
-            }
-        } catch (Exception e) {
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
-        }
+        BoundedProcessRunner.run(buildTmuxCommand(args), 500L, 8_192);
     }
 
     private void detachTmuxPipePaneQuietly(String tmuxName) {
         if (tmuxName == null || windowsFallbackMode || !isTmuxAvailable()) {
             return;
         }
-        try {
-            Process hasProc = new ProcessBuilder(buildTmuxCommand("has-session", "-t", tmuxName))
-                    .redirectErrorStream(true)
-                    .start();
-            try (InputStream in = hasProc.getInputStream()) {
-                if (!hasProc.waitFor(500, TimeUnit.MILLISECONDS)) {
-                    hasProc.destroyForcibly();
-                    return;
-                }
-                in.readAllBytes();
-            }
-            if (hasProc.exitValue() != 0) {
-                return;
-            }
-        } catch (Exception e) {
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
+        Optional<BoundedProcessRunner.ProcessResult> hasRes =
+                BoundedProcessRunner.run(buildTmuxCommand("has-session", "-t", tmuxName), 500L, 4_096);
+        if (hasRes.isEmpty() || !hasRes.get().isSuccess()) {
             return;
         }
 
@@ -2533,30 +1730,15 @@ public final class PtySessionManager implements AutoCloseable {
         runShortTmuxCleanupCommandQuietly("set-option", "-u", "-t", tmuxName, "remain-on-exit");
         runShortTmuxCleanupCommandQuietly("set-option", "-p", "-u", "-t", tmuxName, "remain-on-exit");
 
-        try {
-            Process lp = new ProcessBuilder(buildTmuxCommand("list-panes", "-s", "-t", tmuxName, "-F", "#{pane_id}"))
-                    .redirectErrorStream(true)
-                    .start();
-            byte[] raw;
-            try (InputStream in = lp.getInputStream()) {
-                if (!lp.waitFor(500, TimeUnit.MILLISECONDS)) {
-                    lp.destroyForcibly();
-                    return;
+        Optional<String> panesOut = BoundedProcessRunner.runForSuccessStdout(
+                buildTmuxCommand("list-panes", "-s", "-t", tmuxName, "-F", "#{pane_id}"), 500L, 16_384);
+        if (panesOut.isPresent()) {
+            for (String ln : panesOut.get().split("\\R")) {
+                String pid = ln.trim();
+                if (pid.startsWith("%")) {
+                    runShortTmuxCleanupCommandQuietly("pipe-pane", "-t", pid);
+                    runShortTmuxCleanupCommandQuietly("set-option", "-p", "-u", "-t", pid, "remain-on-exit");
                 }
-                raw = in.readAllBytes();
-            }
-            if (lp.exitValue() == 0) {
-                for (String ln : new String(raw, StandardCharsets.UTF_8).split("\\R")) {
-                    String pid = ln.trim();
-                    if (pid.startsWith("%")) {
-                        runShortTmuxCleanupCommandQuietly("pipe-pane", "-t", pid);
-                        runShortTmuxCleanupCommandQuietly("set-option", "-p", "-u", "-t", pid, "remain-on-exit");
-                    }
-                }
-            }
-        } catch (Exception e) {
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
             }
         }
     }
@@ -2565,18 +1747,7 @@ public final class PtySessionManager implements AutoCloseable {
         if (windowsFallbackMode || !isTmuxAvailable()) {
             return;
         }
-        ProcessBuilder pb = new ProcessBuilder(buildTmuxCommand("kill-session", "-t", tmuxName));
-        pb.redirectErrorStream(true);
-        try {
-            Process proc = pb.start();
-            if (!proc.waitFor(1500, TimeUnit.MILLISECONDS)) {
-                proc.destroyForcibly();
-            }
-        } catch (IOException | InterruptedException e) {
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
-        }
+        BoundedProcessRunner.run(buildTmuxCommand("kill-session", "-t", tmuxName), 1_500L, 8_192);
     }
 
     private List<String> buildTmuxCommand(String... args) {
@@ -2590,32 +1761,17 @@ public final class PtySessionManager implements AutoCloseable {
         return cmd;
     }
 
-    private boolean isTmuxAvailable() {
-        if (Boolean.TRUE.equals(tmuxBinaryAvailable)) {
-            return true;
+    public boolean isTmuxAvailable() {
+        Boolean cached = tmuxBinaryAvailable;
+        if (cached != null) {
+            return cached;
         }
-        ProcessBuilder pb = new ProcessBuilder(List.of("tmux", "-V"));
-        pb.redirectErrorStream(true);
-        try {
-            Process proc = pb.start();
-            try (InputStream in = proc.getInputStream()) {
-                if (!proc.waitFor(1500, TimeUnit.MILLISECONDS)) {
-                    proc.destroyForcibly();
-                    tmuxBinaryAvailable = Boolean.FALSE;
-                    return false;
-                }
-                in.readAllBytes();
-            }
-            boolean ok = (proc.exitValue() == 0);
-            tmuxBinaryAvailable = ok;
-            return ok;
-        } catch (IOException | InterruptedException e) {
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
-            tmuxBinaryAvailable = Boolean.FALSE;
-            return false;
-        }
+        boolean ok = BoundedProcessRunner
+                .run(List.of("tmux", "-V"), 1_500L, 4_096)
+                .map(BoundedProcessRunner.ProcessResult::isSuccess)
+                .orElse(false);
+        tmuxBinaryAvailable = ok;
+        return ok;
     }
 
     static boolean isSafeTmuxSessionName(String name) {
@@ -2646,9 +1802,16 @@ public final class PtySessionManager implements AutoCloseable {
     }
 
     private void notifyNewSessionAndListChanged(String sessionId) {
-        broadcastSessionListChanged();
-        for (Consumer<String> listener : newSessionListeners) {
-            listener.accept(sessionId);
+        try {
+            broadcastSessionListChanged();
+            for (Consumer<String> listener : newSessionListeners) {
+                listener.accept(sessionId);
+            }
+        } finally {
+            ManagedSession s = sessionsById.get(sessionId);
+            if (s != null) {
+                s.markAttachRegistrationComplete();
+            }
         }
     }
 
@@ -2724,12 +1887,196 @@ public final class PtySessionManager implements AutoCloseable {
     }
 
     /**
-     * Per-session state, process handle, 2 MiB ring buffer, and subscriber list.
+     * Advances {@code startIdx} past leading orphaned UTF-8 continuation bytes and, when a slice
+     * split an escape sequence at the ring-wrap boundary, trims orphaned OSC/CSI tail fragments.
      */
+    static int trimBrokenSliceStart(byte[] slice, int initialIdx, boolean checkOrphanedWrapEscape) {
+        int idx = Math.max(0, initialIdx);
+        while (idx < slice.length && (slice[idx] & 0xC0) == 0x80) {
+            idx++;
+        }
+        if (!checkOrphanedWrapEscape || idx >= slice.length) {
+            return idx;
+        }
+        // Check for orphaned OSC tail (BEL 0x07 or ST ESC \ within 256 bytes before any ESC ])
+        int oscScanLimit = Math.min(slice.length, idx + 256);
+        for (int i = idx; i < oscScanLimit; i++) {
+            byte b = slice[i];
+            if (b == 0x1B && (i + 1) < slice.length && slice[i + 1] == ']') {
+                break;
+            }
+            if (b == 0x07) {
+                idx = i + 1;
+                while (idx < slice.length && (slice[idx] & 0xC0) == 0x80) {
+                    idx++;
+                }
+                return idx;
+            }
+            if (b == 0x1B && (i + 1) < slice.length && slice[i + 1] == '\\') {
+                idx = i + 2;
+                while (idx < slice.length && (slice[idx] & 0xC0) == 0x80) {
+                    idx++;
+                }
+                return idx;
+            }
+        }
+        // Check for orphaned CSI tail right at idx (e.g. "?1049h" or "38;2;47;125;255m" or "[38;2;0;0;0m")
+        int csiEnd = detectOrphanedLeadingCsiTailEnd(slice, idx);
+        if (csiEnd > idx) {
+            idx = csiEnd;
+            while (idx < slice.length && (slice[idx] & 0xC0) == 0x80) {
+                idx++;
+            }
+        }
+        return idx;
+    }
+
+    private static int detectOrphanedLeadingCsiTailEnd(byte[] slice, int idx) {
+        if (idx >= slice.length) {
+            return idx;
+        }
+        int p = idx;
+        boolean sawBracket = false;
+        boolean sawQuestionOrGt = false;
+        boolean sawSemicolon = false;
+        int digitCount = 0;
+        if (slice[p] == '[') {
+            sawBracket = true;
+            p++;
+        }
+        if (p < slice.length && (slice[p] == '?' || slice[p] == '>')) {
+            sawQuestionOrGt = true;
+            p++;
+        }
+        int maxScan = Math.min(slice.length, idx + 28);
+        while (p < maxScan) {
+            byte b = slice[p];
+            if (b >= '0' && b <= '9') {
+                digitCount++;
+                p++;
+            } else if (b == ';') {
+                sawSemicolon = true;
+                p++;
+            } else {
+                break;
+            }
+        }
+        if (p < maxScan && digitCount > 0 && (sawBracket || sawQuestionOrGt || sawSemicolon)) {
+            byte finalByte = slice[p];
+            if (finalByte == 'm' || finalByte == 'h' || finalByte == 'l'
+                    || finalByte == 'H' || finalByte == 'f' || finalByte == 'J'
+                    || finalByte == 'K' || finalByte == 'u' || finalByte == 'r') {
+                return p + 1;
+            }
+        }
+        return idx;
+    }
+
+    /**
+     * When {@code rawStart > earliestRetained}, looks backwards up to 4 KiB in {@code ring}
+     * to check whether {@code rawStart} fell inside an unclosed {@code ESC}, {@code CSI}, or {@code OSC}
+     * sequence, returning the adjusted {@code rawStart} right after that interrupted sequence.
+     */
+    static long advanceRawStartPastSplitEscape(
+            ByteRingBuffer ring, long earliestRetained, long rawStart, long currentTotal) {
+        if (rawStart <= earliestRetained || rawStart >= currentTotal) {
+            return rawStart;
+        }
+        int lookbackLen = (int) Math.min(4096L, rawStart - earliestRetained);
+        byte[] prefix = ring.sliceFromTotalOffset(rawStart - lookbackLen, lookbackLen);
+        int lastEsc = -1;
+        for (int i = prefix.length - 1; i >= 0; i--) {
+            if (prefix[i] == 0x1B) {
+                lastEsc = i;
+                break;
+            }
+        }
+        if (lastEsc < 0) {
+            return rawStart;
+        }
+        int distFromCut = prefix.length - lastEsc;
+        if (distFromCut == 1) {
+            // Cut fell immediately after 0x1B (ESC); back up 1 byte if budget allows or advance past sequence
+            byte[] ahead = ring.sliceFromTotalOffset(rawStart, (int) Math.min(256L, currentTotal - rawStart));
+            if (ahead.length > 0 && ahead[0] == '[') {
+                for (int j = 1; j < ahead.length; j++) {
+                    int c = ahead[j] & 0xFF;
+                    if (c >= 0x40 && c <= 0x7E) {
+                        return rawStart + j + 1;
+                    }
+                }
+            } else if (ahead.length > 0 && ahead[0] == ']') {
+                int oscAheadLen = (int) Math.min(4096L, currentTotal - rawStart);
+                byte[] oscAhead = ring.sliceFromTotalOffset(rawStart, oscAheadLen);
+                for (int j = 1; j < oscAhead.length; j++) {
+                    if (oscAhead[j] == 0x07) {
+                        return rawStart + j + 1;
+                    }
+                    if (oscAhead[j] == 0x1B && (j + 1) < oscAhead.length && oscAhead[j + 1] == '\\') {
+                        return rawStart + j + 2;
+                    }
+                }
+            } else if (ahead.length > 0) {
+                return Math.min(currentTotal, rawStart + 1);
+            }
+            return rawStart;
+        }
+
+        byte introducer = prefix[lastEsc + 1];
+        if (introducer == '[' && distFromCut <= 256) {
+            boolean closedBeforeCut = false;
+            for (int i = lastEsc + 2; i < prefix.length; i++) {
+                int c = prefix[i] & 0xFF;
+                if (c >= 0x40 && c <= 0x7E) {
+                    closedBeforeCut = true;
+                    break;
+                }
+            }
+            if (!closedBeforeCut) {
+                int lookAhead = (int) Math.min(256L, currentTotal - rawStart);
+                byte[] ahead = ring.sliceFromTotalOffset(rawStart, lookAhead);
+                for (int j = 0; j < ahead.length; j++) {
+                    int c = ahead[j] & 0xFF;
+                    if (c >= 0x40 && c <= 0x7E) {
+                        return rawStart + j + 1;
+                    }
+                }
+            }
+        } else if (introducer == ']') {
+            boolean closedBeforeCut = false;
+            for (int i = lastEsc + 2; i < prefix.length; i++) {
+                int c = prefix[i] & 0xFF;
+                if (c == 0x07 || c == 0x18 || c == 0x1A || c == 0x9C) {
+                    closedBeforeCut = true;
+                    break;
+                }
+                if (c == 0x1B && (i + 1) < prefix.length && prefix[i + 1] == '\\') {
+                    closedBeforeCut = true;
+                    break;
+                }
+            }
+            if (!closedBeforeCut) {
+                int lookAhead = (int) Math.min(4096L, currentTotal - rawStart);
+                byte[] ahead = ring.sliceFromTotalOffset(rawStart, lookAhead);
+                for (int j = 0; j < ahead.length; j++) {
+                    int c = ahead[j] & 0xFF;
+                    if (c == 0x07 || c == 0x18 || c == 0x1A || c == 0x9C) {
+                        return rawStart + j + 1;
+                    }
+                    if (c == 0x1B && (j + 1) < ahead.length && ahead[j + 1] == '\\') {
+                        return rawStart + j + 2;
+                    }
+                }
+            }
+        }
+        return rawStart;
+    }
+
     private final class ManagedSession {
         final String sessionId;
         final String baseTitle;
         volatile String title;
+        volatile boolean customTitleLocked = false;
         volatile String cwd;
         final String backend;
         final String tmuxSessionName;
@@ -2740,9 +2087,10 @@ public final class PtySessionManager implements AutoCloseable {
         private final Object inputWriteLock = new Object();
         private final Object writeLock = new Object();
         private final Object outputLock = new Object();
-        private final java.util.concurrent.CountDownLatch tmuxBootstrapLatch;
+        private final CountDownLatch tmuxBootstrapLatch;
+        private final CountDownLatch attachRegistrationLatch = new CountDownLatch(1);
         private final DataOutputStream bridgeOut;
-        private final ByteRingBuffer scrollback = new ByteRingBuffer(SCROLLBACK_BUFFER_BYTES);
+        private final ByteRingBuffer scrollback = new ByteRingBuffer(scrollbackBufferBytes);
         private final List<SessionOutputListener> subscribers = new ArrayList<>();
         private final AnsiTerminalBuffer shadowBuffer;
         private final TerminalAgentStateDetector stateDetector;
@@ -2781,7 +2129,7 @@ public final class PtySessionManager implements AutoCloseable {
             this.createdEpochMillis = System.currentTimeMillis();
             this.process = process;
             this.usesFramedBridge = usesFramedBridge;
-            this.tmuxBootstrapLatch = new java.util.concurrent.CountDownLatch(
+            this.tmuxBootstrapLatch = new CountDownLatch(
                     (tmuxSessionName != null && !windowsFallbackMode) ? 1 : 0);
             this.bridgeOut = new DataOutputStream(process.getOutputStream());
             this.shadowBuffer = new AnsiTerminalBuffer(cols, rows, 64);
@@ -2791,6 +2139,29 @@ public final class PtySessionManager implements AutoCloseable {
                     this.rootShellPid = process.pid();
                 } catch (UnsupportedOperationException ignored) {
                 }
+            }
+        }
+
+        void applyCustomTitle(String requestedCustomTitle) {
+            if (requestedCustomTitle == null || requestedCustomTitle.isBlank()) {
+                this.customTitleLocked = false;
+                this.title = this.baseTitle;
+                return;
+            }
+            StringBuilder cleaned = new StringBuilder(Math.min(120, requestedCustomTitle.length()));
+            String trimmed = requestedCustomTitle.trim();
+            for (int i = 0; i < trimmed.length() && cleaned.length() < 120; i++) {
+                char c = trimmed.charAt(i);
+                if (c >= 0x20 && c != 0x7F) {
+                    cleaned.append(c);
+                }
+            }
+            if (cleaned.length() == 0) {
+                this.customTitleLocked = false;
+                this.title = this.baseTitle;
+            } else {
+                this.customTitleLocked = true;
+                this.title = cleaned.toString();
             }
         }
 
@@ -2847,6 +2218,7 @@ public final class PtySessionManager implements AutoCloseable {
                 procSnap = procInspector.inspectSessionTree(this.sessionId, shellPid, nowMillis);
                 this.cachedProcSnapshot = procSnap;
                 this.lastProcWalkMillis = nowMillis;
+                refreshLivePtyWorkingDirectory(shellPid, procSnap.foregroundPgid());
             }
 
             TerminalAgentStateDetector.StepEvaluation step = stateDetector.evaluate(procSnap, hookSignal, nowMillis);
@@ -2879,13 +2251,47 @@ public final class PtySessionManager implements AutoCloseable {
             return null;
         }
 
+        private void refreshLivePtyWorkingDirectory(long shellPid, long fgPgid) {
+            if (windowsFallbackMode || tmuxSessionName != null || shellPid <= 0L) {
+                return;
+            }
+            long candidatePid = (fgPgid > 0L && fgPgid != shellPid) ? fgPgid : shellPid;
+            String liveCwd = readProcCwdSymlink(candidatePid);
+            if (liveCwd == null && candidatePid != shellPid) {
+                liveCwd = readProcCwdSymlink(shellPid);
+            }
+            if (liveCwd != null && !liveCwd.isBlank() && !Objects.equals(this.cwd, liveCwd)) {
+                this.cwd = liveCwd;
+                this.summaryDirty = true;
+            }
+        }
+
+        private String readProcCwdSymlink(long pid) {
+            if (pid <= 0L) {
+                return null;
+            }
+            Path cwdLink = procInspector.procRoot().resolve(Long.toString(pid)).resolve("cwd");
+            try {
+                if (!Files.isSymbolicLink(cwdLink)) {
+                    return null;
+                }
+                Path target = Files.readSymbolicLink(cwdLink).toAbsolutePath().normalize();
+                return Files.isDirectory(target) ? target.toString() : null;
+            } catch (IOException | SecurityException ignored) {
+                return null;
+            }
+        }
+
         void markStopRequested() {
             this.stopRequested = true;
         }
 
         boolean updateLiveTmuxMetadata(String nextTitle, String nextCwd, int liveCols, int liveRows) {
             boolean changed = false;
-            if (nextTitle != null && !nextTitle.isBlank() && !Objects.equals(this.title, nextTitle)) {
+            if (!this.customTitleLocked
+                    && nextTitle != null
+                    && !nextTitle.isBlank()
+                    && !Objects.equals(this.title, nextTitle)) {
                 this.title = nextTitle;
                 changed = true;
             }
@@ -2925,6 +2331,21 @@ public final class PtySessionManager implements AutoCloseable {
             Thread pump = new Thread(this::pumpStdoutLoop, "rogterm-pty-out-" + sessionId.substring(0, 8));
             pump.setDaemon(true);
             pump.start();
+        }
+
+        void markAttachRegistrationComplete() {
+            attachRegistrationLatch.countDown();
+        }
+
+        private void awaitAttachRegistrationQuietly() {
+            if (attachRegistrationLatch.getCount() == 0L || stopRequested || closed.get()) {
+                return;
+            }
+            try {
+                attachRegistrationLatch.await(1_500L, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
         }
 
         private void awaitTmuxBootstrapQuietly() {
@@ -2976,9 +2397,11 @@ public final class PtySessionManager implements AutoCloseable {
                     long oscSeqBefore = shadowBuffer.latestOscNotificationSequence();
                     long oscMarkBefore = shadowBuffer.latestOscShellMarkSequence();
                     synchronized (outputLock) {
+                        long startOff = scrollback.totalBytesWritten();
                         scrollback.append(chunk);
+                        long endOff = scrollback.totalBytesWritten();
                         for (SessionOutputListener sub : subscribers) {
-                            sub.onOutput(sessionId, chunk, false);
+                            sub.onOutputWatermarked(sessionId, chunk, false, false, startOff, endOff);
                         }
                     }
                     stateDetector.onPtyOutput(chunk, 0, chunk.length, now);
@@ -2990,10 +2413,8 @@ public final class PtySessionManager implements AutoCloseable {
                             if (consumeSummaryDirtyFlag()) {
                                 broadcastSessionListChanged();
                             }
-                            if (immediateOscAlert != null && !sessionAlertListeners.isEmpty()) {
-                                for (SessionAlertListener listener : sessionAlertListeners) {
-                                    listener.onAlert(immediateOscAlert);
-                                }
+                            if (immediateOscAlert != null) {
+                                recordAlertAndDispatch(immediateOscAlert);
                             }
                             if (!stateDetector.hasUnprocessedOscNotifications()) {
                                 break;
@@ -3004,9 +2425,10 @@ public final class PtySessionManager implements AutoCloseable {
             } catch (IOException ignored) {
             } finally {
                 tmuxBootstrapLatch.countDown();
+                awaitAttachRegistrationQuietly();
                 int exitCode = 0;
                 try {
-                    if (process.waitFor(500, TimeUnit.MILLISECONDS)) {
+                    if (process.waitFor(2_500, TimeUnit.MILLISECONDS)) {
                         exitCode = process.exitValue();
                     }
                 } catch (InterruptedException e) {
@@ -3025,17 +2447,24 @@ public final class PtySessionManager implements AutoCloseable {
                 synchronized (outputLock) {
                     finalTotalWritten = scrollback.totalBytesWritten();
                     int retained = scrollback.size();
-                    int keepLen = Math.min(retained, INITIAL_TAIL_REPLAY_BYTES);
+                    int keepLen = Math.min(retained, initialTailReplayBytes);
                     finalTail = (keepLen > 0)
                             ? scrollback.sliceFromTotalOffset(finalTotalWritten - keepLen, keepLen)
                             : new byte[0];
                     finalHealPrefix = buildTerminalModeHealPrefixLocked();
                 }
+                long exitNow = System.currentTimeMillis();
                 recordExitedSessionScrollback(
-                        sessionId, finalTail, finalTotalWritten, finalHealPrefix, System.currentTimeMillis());
+                        sessionId,
+                        exitCode,
+                        this.title,
+                        this.cwd,
+                        finalTail,
+                        finalTotalWritten,
+                        finalHealPrefix,
+                        exitNow);
                 boolean wasActive = sessionsById.remove(sessionId, this);
                 if (wasActive && !stopRequested && !closed.get()) {
-                    long exitNow = System.currentTimeMillis();
                     TerminalAgentStateDetector.AlertEmission exitEm =
                             stateDetector.onSessionExited(exitCode, exitNow);
                     this.activityState = SessionSummary.STATE_IDLE;
@@ -3050,9 +2479,7 @@ public final class PtySessionManager implements AutoCloseable {
                             SessionSummary.STATE_IDLE,
                             this.activeCommand,
                             exitCode);
-                    for (SessionAlertListener alertListener : sessionAlertListeners) {
-                        alertListener.onAlert(exitAlert);
-                    }
+                    recordAlertAndDispatch(exitAlert);
                     for (BiConsumer<String, Integer> exitListener : sessionExitListeners) {
                         exitListener.accept(sessionId, exitCode);
                     }
@@ -3061,26 +2488,78 @@ public final class PtySessionManager implements AutoCloseable {
             }
         }
 
-        boolean subscribeAndReplay(SessionOutputListener listener, int maxReplayBytes) {
+        SubscribeReplayOutcome subscribeAndReplayOutcome(SessionOutputListener listener, int maxReplayBytes) {
             awaitTmuxBootstrapQuietly();
             synchronized (outputLock) {
-                boolean truncated = deliverReplayLocked(listener, maxReplayBytes);
+                SubscribeReplayOutcome outcome = deliverReplayLocked(listener, maxReplayBytes);
                 if (!subscribers.contains(listener)) {
                     subscribers.add(listener);
                 }
-                return truncated;
+                return outcome;
             }
         }
 
-        void replayOnly(SessionOutputListener listener) {
+        SubscribeReplayOutcome subscribeIfAbsentAndReplayOutcome(
+                SessionOutputListener listener, int maxReplayBytes) {
             awaitTmuxBootstrapQuietly();
             synchronized (outputLock) {
-                deliverReplayLocked(listener, SCROLLBACK_BUFFER_BYTES);
+                if (subscribers.contains(listener)) {
+                    return new SubscribeReplayOutcome(false, false, scrollback.totalBytesWritten());
+                }
+                SubscribeReplayOutcome outcome = deliverReplayLocked(listener, maxReplayBytes);
+                subscribers.add(listener);
+                return outcome;
+            }
+        }
+
+        SubscribeReplayOutcome replayOnlyOutcome(SessionOutputListener listener, int maxReplayBytes) {
+            awaitTmuxBootstrapQuietly();
+            synchronized (outputLock) {
+                return deliverReplayLocked(listener, maxReplayBytes);
+            }
+        }
+
+        SubscribeReplayOutcome subscribeFromWatermark(
+                SessionOutputListener listener,
+                long watermark,
+                int maxDeltaBytes) {
+            awaitTmuxBootstrapQuietly();
+            synchronized (outputLock) {
+                if (!subscribers.contains(listener)) {
+                    subscribers.add(listener);
+                }
+                long currentTotal = scrollback.totalBytesWritten();
+                int retainedSize = scrollback.size();
+                long earliestRetained = currentTotal - retainedSize;
+                int safeCap = maxDeltaBytes > 0 ? maxDeltaBytes : initialTailReplayBytes;
+
+                if (watermark == currentTotal) {
+                    return new SubscribeReplayOutcome(true, false, currentTotal);
+                }
+                if (watermark >= 0L
+                        && watermark >= earliestRetained
+                        && watermark < currentTotal
+                        && (currentTotal - watermark) <= safeCap) {
+                    int deltaLen = (int) (currentTotal - watermark);
+                    byte[] delta = scrollback.sliceFromTotalOffset(watermark, deltaLen);
+                    for (int off = 0; off < delta.length; off += REPLAY_CHUNK_BYTES) {
+                        int end = Math.min(delta.length, off + REPLAY_CHUNK_BYTES);
+                        listener.onOutputWatermarked(
+                                sessionId,
+                                Arrays.copyOfRange(delta, off, end),
+                                false,
+                                false,
+                                watermark + off,
+                                watermark + end);
+                    }
+                    return new SubscribeReplayOutcome(true, false, currentTotal);
+                }
+                return deliverReplayLocked(listener, safeCap);
             }
         }
 
         private byte[] buildTerminalModeHealPrefixLocked() {
-            StringBuilder sb = new StringBuilder(48);
+            StringBuilder sb = new StringBuilder(80);
             sb.append("\u001B\\\u001B[0m");
             if (shadowBuffer.isInAltScreen()) {
                 sb.append("\u001B[?1049h");
@@ -3099,50 +2578,75 @@ public final class PtySessionManager implements AutoCloseable {
             if (!shadowBuffer.cursorVisible()) {
                 sb.append("\u001B[?25l");
             }
+            int kittyFlags = shadowBuffer.kittyKeyboardFlags();
+            if (kittyFlags > 0) {
+                sb.append("\u001B[>").append(kittyFlags).append('u');
+            }
+            int mouseMode = shadowBuffer.mouseTrackingMode();
+            if (mouseMode == 1000 || mouseMode == 1002 || mouseMode == 1003) {
+                sb.append("\u001B[?").append(mouseMode).append('h');
+            }
+            if (shadowBuffer.sgrMouseEncoding()) {
+                sb.append("\u001B[?1006h");
+            }
+            if (shadowBuffer.focusReportingEnabled()) {
+                sb.append("\u001B[?1004h");
+            }
             return sb.toString().getBytes(StandardCharsets.US_ASCII);
         }
 
-        private boolean deliverReplayLocked(SessionOutputListener listener, int maxReplayBytes) {
-            byte[] history = scrollback.snapshot();
+        private SubscribeReplayOutcome deliverReplayLocked(SessionOutputListener listener, int maxReplayBytes) {
+            int retainedSize = scrollback.size();
             long totalWritten = scrollback.totalBytesWritten();
-            if (history.length == 0 || maxReplayBytes <= 0) {
-                return false;
+            if (retainedSize == 0 || maxReplayBytes <= 0) {
+                return new SubscribeReplayOutcome(true, false, totalWritten);
             }
-            int startOffset = 0;
-            boolean truncated = history.length > maxReplayBytes;
-            boolean ringWrapped = totalWritten > history.length;
-            boolean needModeHeal = truncated || ringWrapped;
-            byte[] healPrefix = needModeHeal ? buildTerminalModeHealPrefixLocked() : new byte[0];
+            long earliestRetained = totalWritten - retainedSize;
+            boolean truncated = retainedSize > maxReplayBytes;
+            boolean ringWrapped = totalWritten > retainedSize;
+            boolean partialFlag = truncated || ringWrapped;
+            byte[] healPrefix = partialFlag ? buildTerminalModeHealPrefixLocked() : new byte[0];
+
+            long rawStart = earliestRetained;
             if (truncated) {
                 int tailBudget = Math.max(1, maxReplayBytes - healPrefix.length);
-                startOffset = Math.max(0, history.length - tailBudget);
-                while (startOffset < history.length && (history[startOffset] & 0xC0) == 0x80) {
-                    startOffset++;
-                }
-            } else if (ringWrapped) {
-                while (startOffset < history.length && (history[startOffset] & 0xC0) == 0x80) {
-                    startOffset++;
-                }
+                rawStart = Math.max(earliestRetained, totalWritten - tailBudget);
+                rawStart = advanceRawStartPastSplitEscape(scrollback, earliestRetained, rawStart, totalWritten);
             }
-            boolean partialFlag = truncated || ringWrapped;
+            byte[] slice = scrollback.sliceFromTotalOffset(rawStart, (int) (totalWritten - rawStart));
+            int startOffset = partialFlag
+                    ? trimBrokenSliceStart(slice, 0, ringWrapped && rawStart == earliestRetained)
+                    : 0;
+
+            long logicalBaseOffset = rawStart + startOffset;
             if (healPrefix.length > 0) {
                 int firstPayloadEnd = Math.min(
-                        history.length,
+                        slice.length,
                         startOffset + Math.max(1, REPLAY_CHUNK_BYTES - healPrefix.length));
                 int firstPayloadLen = Math.max(0, firstPayloadEnd - startOffset);
                 byte[] firstChunk = new byte[healPrefix.length + firstPayloadLen];
                 System.arraycopy(healPrefix, 0, firstChunk, 0, healPrefix.length);
                 if (firstPayloadLen > 0) {
-                    System.arraycopy(history, startOffset, firstChunk, healPrefix.length, firstPayloadLen);
+                    System.arraycopy(slice, startOffset, firstChunk, healPrefix.length, firstPayloadLen);
                 }
-                listener.onOutput(sessionId, firstChunk, true, partialFlag);
+                long firstEndOff = logicalBaseOffset + firstPayloadLen;
+                listener.onOutputWatermarked(
+                        sessionId, firstChunk, true, partialFlag, logicalBaseOffset, firstEndOff);
                 startOffset = firstPayloadEnd;
             }
-            for (int offset = startOffset; offset < history.length; offset += REPLAY_CHUNK_BYTES) {
-                int end = Math.min(history.length, offset + REPLAY_CHUNK_BYTES);
-                listener.onOutput(sessionId, Arrays.copyOfRange(history, offset, end), true, partialFlag);
+            for (int offset = startOffset; offset < slice.length; offset += REPLAY_CHUNK_BYTES) {
+                int end = Math.min(slice.length, offset + REPLAY_CHUNK_BYTES);
+                long chunkStart = rawStart + offset;
+                long chunkEnd = rawStart + end;
+                listener.onOutputWatermarked(
+                        sessionId,
+                        Arrays.copyOfRange(slice, offset, end),
+                        true,
+                        partialFlag,
+                        chunkStart,
+                        chunkEnd);
             }
-            return partialFlag;
+            return new SubscribeReplayOutcome(true, partialFlag, totalWritten);
         }
 
         void subscribeWithoutReplay(SessionOutputListener listener) {
@@ -3177,42 +2681,53 @@ public final class PtySessionManager implements AutoCloseable {
                 long currentTotal = scrollback.totalBytesWritten();
                 int retainedSize = scrollback.size();
                 long earliestRetained = currentTotal - retainedSize;
-                int safeCap = maxTailBytes > 0 ? maxTailBytes : INITIAL_TAIL_REPLAY_BYTES;
+                int safeCap = maxTailBytes > 0 ? maxTailBytes : initialTailReplayBytes;
 
                 if (watermark >= 0L && currentTotal == watermark) {
-                    consumer.onCatchup(new byte[0], false, false, true);
+                    consumer.onCatchupWatermarked(new byte[0], false, false, true, currentTotal, currentTotal);
                     return;
                 }
 
-                if (watermark >= 0L && watermark >= earliestRetained && (currentTotal - watermark) <= safeCap) {
+                if (watermark >= 0L
+                        && watermark >= earliestRetained
+                        && watermark < currentTotal
+                        && (currentTotal - watermark) <= safeCap) {
                     int deltaLen = (int) (currentTotal - watermark);
                     byte[] delta = scrollback.sliceFromTotalOffset(watermark, deltaLen);
                     for (int off = 0; off < delta.length; off += REPLAY_CHUNK_BYTES) {
                         int end = Math.min(delta.length, off + REPLAY_CHUNK_BYTES);
-                        consumer.onCatchup(Arrays.copyOfRange(delta, off, end), false, false, false);
+                        consumer.onCatchupWatermarked(
+                                Arrays.copyOfRange(delta, off, end),
+                                false,
+                                false,
+                                false,
+                                watermark + off,
+                                watermark + end);
                     }
-                    consumer.onCatchup(new byte[0], false, false, true);
+                    consumer.onCatchupWatermarked(new byte[0], false, false, true, currentTotal, currentTotal);
                     return;
                 }
 
                 if (retainedSize == 0) {
-                    consumer.onCatchup(new byte[0], false, false, true);
+                    consumer.onCatchupWatermarked(new byte[0], false, false, true, currentTotal, currentTotal);
                     return;
                 }
+                boolean ringWrapped = currentTotal > retainedSize;
                 boolean truncated = (watermark >= 0L)
-                        ? ((currentTotal - watermark) > safeCap || watermark < earliestRetained)
-                        : (retainedSize > safeCap);
+                        ? ((currentTotal - watermark) > safeCap || watermark < earliestRetained || watermark > currentTotal)
+                        : (retainedSize > safeCap || ringWrapped);
                 byte[] healPrefix = truncated ? buildTerminalModeHealPrefixLocked() : new byte[0];
                 int tailBudget = truncated ? Math.max(1, safeCap - healPrefix.length) : safeCap;
                 long rawStart = (retainedSize > tailBudget) ? (currentTotal - tailBudget) : earliestRetained;
-                byte[] tail = scrollback.sliceFromTotalOffset(rawStart, (int) (currentTotal - rawStart));
-                int startIdx = 0;
-                if (truncated) {
-                    while (startIdx < tail.length && (tail[startIdx] & 0xC0) == 0x80) {
-                        startIdx++;
-                    }
+                if (truncated && rawStart > earliestRetained) {
+                    rawStart = advanceRawStartPastSplitEscape(scrollback, earliestRetained, rawStart, currentTotal);
                 }
+                byte[] tail = scrollback.sliceFromTotalOffset(rawStart, (int) (currentTotal - rawStart));
+                int startIdx = truncated
+                        ? trimBrokenSliceStart(tail, 0, ringWrapped && rawStart == earliestRetained)
+                        : 0;
                 int payloadLen = Math.max(0, tail.length - startIdx);
+                long logicalStartOffset = currentTotal - payloadLen;
                 byte[] replayBuf = new byte[healPrefix.length + payloadLen];
                 if (healPrefix.length > 0) {
                     System.arraycopy(healPrefix, 0, replayBuf, 0, healPrefix.length);
@@ -3222,9 +2737,21 @@ public final class PtySessionManager implements AutoCloseable {
                 }
                 for (int off = 0; off < replayBuf.length; off += REPLAY_CHUNK_BYTES) {
                     int end = Math.min(replayBuf.length, off + REPLAY_CHUNK_BYTES);
-                    consumer.onCatchup(Arrays.copyOfRange(replayBuf, off, end), true, truncated, false);
+                    long chunkEnd = (end >= replayBuf.length)
+                            ? currentTotal
+                            : Math.min(currentTotal, logicalStartOffset + Math.max(0, end - healPrefix.length));
+                    long chunkStart = (off == 0)
+                            ? logicalStartOffset
+                            : Math.min(chunkEnd, logicalStartOffset + Math.max(0, off - healPrefix.length));
+                    consumer.onCatchupWatermarked(
+                            Arrays.copyOfRange(replayBuf, off, end),
+                            true,
+                            truncated,
+                            false,
+                            chunkStart,
+                            chunkEnd);
                 }
-                consumer.onCatchup(new byte[0], false, truncated, true);
+                consumer.onCatchupWatermarked(new byte[0], false, truncated, true, currentTotal, currentTotal);
             }
         }
 
@@ -3320,23 +2847,19 @@ public final class PtySessionManager implements AutoCloseable {
                         bridgeOut.flush();
                         bridgeOut.close();
                     } catch (IOException ignored) {
-                        // Process stdin already closed.
                     }
                 }
             }
-            boolean forciblyDestroyed = false;
             try {
                 if (!process.waitFor(force ? 500 : 1200, TimeUnit.MILLISECONDS)) {
                     process.destroy();
                     if (!process.waitFor(300, TimeUnit.MILLISECONDS)) {
                         process.destroyForcibly();
-                        forciblyDestroyed = true;
                     }
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 process.destroyForcibly();
-                forciblyDestroyed = true;
             }
             if (tmuxSessionName != null) {
                 detachTmuxPipePaneQuietly(tmuxSessionName);
@@ -3360,7 +2883,10 @@ public final class PtySessionManager implements AutoCloseable {
                     shadowBuffer.lastNonEmptyPreviewLine(),
                     createdEpochMillis,
                     activityState,
-                    activeCommand);
+                    activeCommand,
+                    currentOutputWatermark(),
+                    0L,
+                    customTitleLocked);
         }
     }
 
@@ -3378,14 +2904,15 @@ public final class PtySessionManager implements AutoCloseable {
         }
         if (hdr.length < 12) {
             if (hdr[0] == 0x00) {
-                // Guard partial/truncated \0ROGHTM\0 header at EOF from leaking NUL/ROGHTM into terminal
                 return false;
             }
             long now = System.currentTimeMillis();
             synchronized (outputLock) {
+                long startOff = scrollback.totalBytesWritten();
                 scrollback.append(hdr);
+                long endOff = scrollback.totalBytesWritten();
                 for (SessionOutputListener sub : subscribers) {
-                    sub.onOutput(sessionId, hdr, false);
+                    sub.onOutputWatermarked(sessionId, hdr, false, false, startOff, endOff);
                 }
             }
             if (fallbackLiveConsumer != null) {
@@ -3403,7 +2930,8 @@ public final class PtySessionManager implements AutoCloseable {
             if (bootLen == 0L) {
                 return true;
             }
-            ByteRingBuffer bootTail = new ByteRingBuffer(SCROLLBACK_BUFFER_BYTES);
+            int ringCap = scrollback.capacity();
+            ByteRingBuffer bootTail = new ByteRingBuffer(ringCap);
             byte[] drainBuf = new byte[BOOTSTRAP_DRAIN_CHUNK_BYTES];
             byte[] leadingModes = new byte[0];
             boolean capturedLeading = false;
@@ -3426,16 +2954,14 @@ public final class PtySessionManager implements AutoCloseable {
             }
             byte[] retained = bootTail.snapshot();
             if (retained.length > 0) {
-                boolean bootTruncated = bootLen > SCROLLBACK_BUFFER_BYTES;
+                boolean bootTruncated = bootLen > ringCap;
                 byte[] cleanBoot;
                 if (bootTruncated) {
                     byte[] syncReset = "\u001B\\\u001B[0m".getBytes(StandardCharsets.US_ASCII);
                     int prefixLen = leadingModes.length + syncReset.length;
-                    int tailBudget = Math.max(1, SCROLLBACK_BUFFER_BYTES - prefixLen);
+                    int tailBudget = Math.max(1, ringCap - prefixLen);
                     int startIdx = Math.max(0, retained.length - tailBudget);
-                    while (startIdx < retained.length && (retained[startIdx] & 0xC0) == 0x80) {
-                        startIdx++;
-                    }
+                    startIdx = trimBrokenSliceStart(retained, startIdx, true);
                     int payloadLen = Math.max(0, retained.length - startIdx);
                     cleanBoot = new byte[prefixLen + payloadLen];
                     if (leadingModes.length > 0) {
@@ -3453,12 +2979,19 @@ public final class PtySessionManager implements AutoCloseable {
                         stateDetector.seedHistoricalBootstrapBytes(cleanBoot, System.currentTimeMillis());
                     }
                     synchronized (outputLock) {
+                        long baseOff = scrollback.totalBytesWritten();
                         scrollback.append(cleanBoot);
                         for (int off = 0; off < cleanBoot.length; off += BOOTSTRAP_DRAIN_CHUNK_BYTES) {
                             int end = Math.min(cleanBoot.length, off + BOOTSTRAP_DRAIN_CHUNK_BYTES);
                             byte[] subChunk = Arrays.copyOfRange(cleanBoot, off, end);
                             for (SessionOutputListener sub : subscribers) {
-                                sub.onOutput(sessionId, subChunk, true);
+                                sub.onOutputWatermarked(
+                                        sessionId,
+                                        subChunk,
+                                        true,
+                                        bootTruncated,
+                                        baseOff + off,
+                                        baseOff + end);
                             }
                         }
                     }
@@ -3471,9 +3004,11 @@ public final class PtySessionManager implements AutoCloseable {
         }
         long now = System.currentTimeMillis();
         synchronized (outputLock) {
+            long startOff = scrollback.totalBytesWritten();
             scrollback.append(hdr);
+            long endOff = scrollback.totalBytesWritten();
             for (SessionOutputListener sub : subscribers) {
-                sub.onOutput(sessionId, hdr, false);
+                sub.onOutputWatermarked(sessionId, hdr, false, false, startOff, endOff);
             }
         }
         if (fallbackLiveConsumer != null) {
@@ -3499,9 +3034,6 @@ public final class PtySessionManager implements AutoCloseable {
         return i > 0 ? Arrays.copyOf(buf, i) : new byte[0];
     }
 
-    /**
-     * Fixed-capacity circular byte buffer retaining the trailing {@code capacity} raw PTY bytes.
-     */
     static final class ByteRingBuffer {
         private final byte[] ring;
         private int writePos = 0;
@@ -3513,6 +3045,10 @@ public final class PtySessionManager implements AutoCloseable {
                 throw new IllegalArgumentException("capacity must be > 0");
             }
             this.ring = new byte[capacity];
+        }
+
+        int capacity() {
+            return ring.length;
         }
 
         int size() {

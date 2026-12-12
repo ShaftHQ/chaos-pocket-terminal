@@ -496,7 +496,8 @@ class Swimlane4BProvisioningAndAutostartTests(unittest.TestCase):
             tmp = Path(tmpdir)
             secrets_dir = tmp / ".rogterm-secrets"
             pal.ensure_private_dir(secrets_dir)
-            self.assertEqual(stat.S_IMODE(secrets_dir.stat().st_mode), 0o700)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(secrets_dir.stat().st_mode), 0o700)
 
             orphan_p12 = secrets_dir / "android-release-signing.p12"
             pal.write_private_bytes(orphan_p12, b"PRECIOUS_25_YEAR_SIGNING_KEY")
@@ -522,7 +523,8 @@ class Swimlane4BProvisioningAndAutostartTests(unittest.TestCase):
             self.assertEqual(bundle_600k["PBKDF2_ITERATIONS"], 600_000)
             bundle_path = tmp / "bundle-600k.json"
             rpf.write_private_file(bundle_path, json.dumps(bundle_600k))
-            self.assertEqual(stat.S_IMODE(bundle_path.stat().st_mode), 0o600)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(bundle_path.stat().st_mode), 0o600)
 
             reused = rpf.load_reused_identity_seed(bundle_path)
             self.assertEqual(reused.pbkdf2_iterations, 600_000)
@@ -558,7 +560,8 @@ class Swimlane4BProvisioningAndAutostartTests(unittest.TestCase):
             self.assertEqual(rc_linux, 0)
             unit_file = tmp / ".config" / "systemd" / "user" / ia.SYSTEMD_SERVICE_NAME
             self.assertTrue(unit_file.is_file())
-            self.assertEqual(stat.S_IMODE(unit_file.stat().st_mode), 0o600)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(unit_file.stat().st_mode), 0o600)
             unit_txt = unit_file.read_text(encoding="utf-8")
             self.assertIn("UMask=0077", unit_txt)
             self.assertIn("--doctor --quiet --offline", unit_txt)
@@ -582,7 +585,8 @@ class Swimlane4BProvisioningAndAutostartTests(unittest.TestCase):
             )
             self.assertEqual(rc_mac, 0)
             plist_file = tmp / "Library" / "LaunchAgents" / f"{ia.LAUNCHD_LABEL}.plist"
-            self.assertEqual(stat.S_IMODE(plist_file.stat().st_mode), 0o600)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(plist_file.stat().st_mode), 0o600)
             plist_data = plistlib.loads(plist_file.read_bytes())
             self.assertEqual(plist_data["Umask"], 0o077)
 

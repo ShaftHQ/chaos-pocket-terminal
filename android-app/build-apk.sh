@@ -27,10 +27,46 @@ BUILD_TOOLS_VERSION="${BUILD_TOOLS_VERSION:-35.0.0}"
 PLATFORM_VERSION="${PLATFORM_VERSION:-android-35}"
 M2_REPO="${MAVEN_REPO_LOCAL:-$HOME/.m2/repository}"
 
-AAPT2="$ANDROID_SDK_ROOT/build-tools/$BUILD_TOOLS_VERSION/aapt2"
-D8="$ANDROID_SDK_ROOT/build-tools/$BUILD_TOOLS_VERSION/d8"
-ZIPALIGN="${ZIPALIGN_BIN:-$(command -v zipalign 2>/dev/null || echo "$ANDROID_SDK_ROOT/build-tools/$BUILD_TOOLS_VERSION/zipalign")}"
-APKSIGNER="${APKSIGNER_BIN:-$(command -v apksigner 2>/dev/null || echo "$ANDROID_SDK_ROOT/build-tools/$BUILD_TOOLS_VERSION/apksigner")}"
+IS_WINDOWS=0
+case "$(uname -s 2>/dev/null || echo unknown)" in
+  MINGW*|MSYS*|CYGWIN*)
+    IS_WINDOWS=1
+    ;;
+esac
+
+resolve_sdk_bin() {
+  local base="$1"
+  if [ "$IS_WINDOWS" -eq 1 ]; then
+    if [ -f "${base}.bat" ]; then
+      printf '%s\n' "${base}.bat"
+      return 0
+    fi
+    if [ -f "${base}.exe" ]; then
+      printf '%s\n' "${base}.exe"
+      return 0
+    fi
+  fi
+  printf '%s\n' "$base"
+}
+
+to_host_path() {
+  local p="$1"
+  if [ "$IS_WINDOWS" -eq 1 ] && command -v cygpath >/dev/null 2>&1; then
+    cygpath -w "$p"
+  else
+    printf '%s\n' "$p"
+  fi
+}
+
+CP_SEP=":"
+if [ "$IS_WINDOWS" -eq 1 ]; then
+  CP_SEP=";"
+fi
+
+AAPT2="$(resolve_sdk_bin "$ANDROID_SDK_ROOT/build-tools/$BUILD_TOOLS_VERSION/aapt2")"
+D8="$(resolve_sdk_bin "$ANDROID_SDK_ROOT/build-tools/$BUILD_TOOLS_VERSION/d8")"
+ZIPALIGN="${ZIPALIGN_BIN:-$(command -v zipalign 2>/dev/null || resolve_sdk_bin "$ANDROID_SDK_ROOT/build-tools/$BUILD_TOOLS_VERSION/zipalign")}"
+APKSIGNER="${APKSIGNER_BIN:-$(command -v apksigner 2>/dev/null || resolve_sdk_bin "$ANDROID_SDK_ROOT/build-tools/$BUILD_TOOLS_VERSION/apksigner")}"
 ANDROID_JAR="$ANDROID_SDK_ROOT/platforms/$PLATFORM_VERSION/android.jar"
 
 # Preflight all required Android SDK & JDK binaries up front.
@@ -39,12 +75,16 @@ if [ ! -f "$ANDROID_JAR" ]; then
   exit 1
 fi
 for sdk_tool in "$AAPT2" "$D8" "$ZIPALIGN" "$APKSIGNER"; do
-  if [ ! -x "$sdk_tool" ]; then
-    echo "ERROR: Missing or non-executable Android Build-Tools binary: $sdk_tool" >&2
+  if [ ! -e "$sdk_tool" ] && ! command -v "$sdk_tool" >/dev/null 2>&1; then
+    echo "ERROR: Missing Android Build-Tools binary: $sdk_tool" >&2
+    exit 1
+  fi
+  if [ "$IS_WINDOWS" -eq 0 ] && [ ! -x "$sdk_tool" ]; then
+    echo "ERROR: Non-executable Android Build-Tools binary: $sdk_tool" >&2
     exit 1
   fi
 done
-for host_tool in javac java keytool zip python3; do
+for host_tool in javac java keytool python3; do
   if ! command -v "$host_tool" >/dev/null 2>&1; then
     echo "ERROR: Required build tool '$host_tool' is not installed on PATH." >&2
     exit 1
@@ -177,7 +217,7 @@ while IFS= read -r -d '' file; do
   JAVA_SOURCES+=("$file")
 done < <(find "$GEN_SRC_DIR" "$SCRIPT_DIR/src/main/java" -name "*.java" -print0 | sort -z)
 
-CLASSPATH="$ANDROID_JAR:$ROGTERM_CORE_CLASSES"
+CLASSPATH="$(to_host_path "$ANDROID_JAR")${CP_SEP}$(to_host_path "$ROGTERM_CORE_CLASSES")"
 
 javac \
   --release 17 \
@@ -215,10 +255,10 @@ if [ "$RUN_JVM_TESTS" -eq 1 ]; then
     SLF4J_SIMPLE_JAR="$(find "$M2_REPO/org/slf4j/slf4j-simple" -name "slf4j-simple-*.jar" ! -name "*-sources.jar" 2>/dev/null | sort -V | tail -n 1 || true)"
     JQUERY_JAR="$(find "$M2_REPO/org/webjars/jquery" -name "jquery-*.jar" ! -name "*-sources.jar" 2>/dev/null | sort -V | tail -n 1 || true)"
 
-    TEST_CP="$CLASSES_DIR:$ROGTERM_CORE_CLASSES:$ANDROID_JAR:$TESTNG_JAR"
+    TEST_CP="$(to_host_path "$CLASSES_DIR")${CP_SEP}$(to_host_path "$ROGTERM_CORE_CLASSES")${CP_SEP}$(to_host_path "$ANDROID_JAR")${CP_SEP}$(to_host_path "$TESTNG_JAR")"
     for extra_jar in "$JCOMMANDER_JAR" "$SLF4J_API_JAR" "$SLF4J_SIMPLE_JAR" "$JQUERY_JAR"; do
       if [ -n "$extra_jar" ] && [ -f "$extra_jar" ]; then
-        TEST_CP="$TEST_CP:$extra_jar"
+        TEST_CP="${TEST_CP}${CP_SEP}$(to_host_path "$extra_jar")"
       fi
     done
 
@@ -251,7 +291,7 @@ PY
     fi
 
     java -ea \
-      -cp "$TEST_CLASSES_DIR:$TEST_CP" \
+      -cp "$(to_host_path "$TEST_CLASSES_DIR")${CP_SEP}${TEST_CP}" \
       org.testng.TestNG \
       -d "$BUILD_DIR/testng-reports" \
       -testclass "$(IFS=,; echo "${TEST_CLASSES[*]}")"
@@ -279,8 +319,21 @@ fi
   --output "$DEX_DIR" \
   "${D8_INPUTS[@]}"
 
-echo "[5/7] Packaging classes.dex into APK (reproducible zip -X)..."
-(cd "$DEX_DIR" && TZ=UTC zip -q -X -0 -u "$UNALIGNED_APK" classes*.dex)
+echo "[5/7] Packaging classes.dex into APK (reproducible zip -X / python zipfile)..."
+if command -v zip >/dev/null 2>&1; then
+  (cd "$DEX_DIR" && TZ=UTC zip -q -X -0 -u "$UNALIGNED_APK" classes*.dex)
+else
+  python3 - "$DEX_DIR" "$UNALIGNED_APK" << 'PY'
+import pathlib, sys, zipfile
+dex_dir = pathlib.Path(sys.argv[1])
+apk_path = pathlib.Path(sys.argv[2])
+with zipfile.ZipFile(apk_path, "a", compression=zipfile.ZIP_STORED) as zf:
+    for dex in sorted(dex_dir.glob("classes*.dex")):
+        info = zipfile.ZipInfo(dex.name, date_time=(1980, 1, 1, 0, 0, 0))
+        info.compress_type = zipfile.ZIP_STORED
+        zf.writestr(info, dex.read_bytes())
+PY
+fi
 
 echo "[6/7] Page-aligning APK (4-byte / page alignment) with zipalign..."
 "$ZIPALIGN" -f -p 4 "$UNALIGNED_APK" "$ALIGNED_APK"

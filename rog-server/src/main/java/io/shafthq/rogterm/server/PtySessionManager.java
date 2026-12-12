@@ -33,6 +33,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -54,6 +55,8 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.LongConsumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Real POSIX PTY terminal session multiplexer with extracted {@code 0500} SHA-256-verified Python 3
@@ -625,7 +628,7 @@ public final class PtySessionManager implements AutoCloseable {
         int safeCols = Math.max(AnsiTerminalBuffer.MIN_TERMINAL_COLS, clampDimension(cols, 80, 1000));
         int safeRows = Math.max(AnsiTerminalBuffer.MIN_TERMINAL_ROWS, clampDimension(rows, 24, 500));
         String resolvedCwd = resolveWorkingDirectory(cwd);
-        List<String> commandArgv = resolveShellCommand(shell);
+        List<String> commandArgv = resolveShellCommand(shell, windowsFallbackMode);
         String effectiveTitle = (title == null || title.isBlank())
                 ? Path.of(commandArgv.get(0)).getFileName().toString()
                 : title.trim();
@@ -1602,6 +1605,9 @@ public final class PtySessionManager implements AutoCloseable {
         env.put("COLORTERM", "truecolor");
         env.put("CHAOS_TERM_SESSION_ID", sessionId);
         env.put(HookSignalReader.ENV_SIGNALS_DIR, hookSignalReader.signalsDirectory().toString());
+        if (windowsFallbackMode) {
+            refreshWindowsRegistryPathInto(env);
+        }
         if (mergeStderr) {
             pb.redirectErrorStream(true);
         } else if (discardBridgeStderr) {
@@ -2050,21 +2056,167 @@ public final class PtySessionManager implements AutoCloseable {
         }
     }
 
-    private List<String> resolveShellCommand(String requestedShell) {
-        if (requestedShell != null && !requestedShell.isBlank()) {
+    static List<String> resolveShellCommand(String requestedShell, boolean windowsMode) {
+        if (windowsMode) {
+            if (requestedShell == null || requestedShell.isBlank()) {
+                return List.of("cmd.exe");
+            }
             String trimmed = requestedShell.trim();
-            if (!windowsFallbackMode && (trimmed.endsWith("/bash") || "bash".equals(trimmed))) {
-                return List.of(trimmed, "--login", "-i");
+            if (trimmed.startsWith("/")) {
+                return List.of("cmd.exe");
+            }
+            if ("bash".equals(trimmed) && !isWindowsBinaryOnPath("bash.exe")) {
+                return List.of("cmd.exe");
             }
             return List.of(trimmed);
         }
-        if (windowsFallbackMode) {
-            return List.of("cmd.exe");
+        if (requestedShell != null && !requestedShell.isBlank()) {
+            String trimmed = requestedShell.trim();
+            if (trimmed.endsWith("/bash") || "bash".equals(trimmed)) {
+                return List.of(trimmed, "--login", "-i");
+            }
+            return List.of(trimmed);
         }
         if (Files.isExecutable(Path.of("/bin/bash"))) {
             return List.of("/bin/bash", "--login", "-i");
         }
         return List.of("bash", "--login", "-i");
+    }
+
+    private static boolean isWindowsBinaryOnPath(String exeName) {
+        String pathEnv = System.getenv("PATH");
+        if (pathEnv == null || pathEnv.isBlank()) {
+            return false;
+        }
+        for (String dir : pathEnv.split(";")) {
+            if (!dir.isEmpty() && Files.isRegularFile(Path.of(dir.trim(), exeName))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static final byte[] BRACKETED_PASTE_START = "\u001B[200~".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] BRACKETED_PASTE_END = "\u001B[201~".getBytes(StandardCharsets.US_ASCII);
+    private static final Pattern WIN_ENV_VAR_PATTERN = Pattern.compile("%([A-Za-z0-9_(){}.-]+)%");
+
+    static byte[] normalizeWindowsPipeInput(byte[] data) {
+        if (data == null || data.length == 0) {
+            return new byte[0];
+        }
+        byte[] stripped = stripSequence(stripSequence(data, BRACKETED_PASTE_START), BRACKETED_PASTE_END);
+        byte[] out = new byte[stripped.length * 2];
+        int pos = 0;
+        for (int i = 0; i < stripped.length; i++) {
+            byte b = stripped[i];
+            if (b == '\r') {
+                out[pos++] = '\r';
+                if (i + 1 >= stripped.length || stripped[i + 1] != '\n') {
+                    out[pos++] = '\n';
+                }
+            } else {
+                out[pos++] = b;
+            }
+        }
+        return Arrays.copyOf(out, pos);
+    }
+
+    private static byte[] stripSequence(byte[] data, byte[] seq) {
+        if (data.length < seq.length) {
+            return data;
+        }
+        byte[] out = new byte[data.length];
+        int outLen = 0;
+        int i = 0;
+        while (i < data.length) {
+            if (i + seq.length <= data.length && matchesAt(data, i, seq)) {
+                i += seq.length;
+            } else {
+                out[outLen++] = data[i++];
+            }
+        }
+        return (outLen == data.length) ? data : Arrays.copyOf(out, outLen);
+    }
+
+    private static boolean matchesAt(byte[] data, int offset, byte[] seq) {
+        for (int j = 0; j < seq.length; j++) {
+            if (data[offset + j] != seq[j]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static String mergeWindowsPathEntries(
+            String machinePath, String userPath, String currentPath, Map<String, String> envVars) {
+        Map<String, String> envLower = new LinkedHashMap<>();
+        if (envVars != null) {
+            for (Map.Entry<String, String> e : envVars.entrySet()) {
+                if (e.getKey() != null && e.getValue() != null) {
+                    envLower.put(e.getKey().toLowerCase(Locale.ROOT), e.getValue());
+                }
+            }
+        }
+        Map<String, String> orderedByLower = new LinkedHashMap<>();
+        for (String source : new String[]{machinePath, userPath, currentPath}) {
+            if (source == null || source.isBlank()) {
+                continue;
+            }
+            for (String rawEntry : source.split(";")) {
+                String trimmed = rawEntry.trim();
+                if (trimmed.isEmpty()) {
+                    continue;
+                }
+                String expanded = expandWindowsEnvVars(trimmed, envLower).trim();
+                if (expanded.isEmpty()) {
+                    continue;
+                }
+                String normKey = expanded.toLowerCase(Locale.ROOT);
+                orderedByLower.putIfAbsent(normKey, expanded);
+            }
+        }
+        return String.join(";", orderedByLower.values());
+    }
+
+    private static String expandWindowsEnvVars(String input, Map<String, String> envLower) {
+        Matcher m = WIN_ENV_VAR_PATTERN.matcher(input);
+        StringBuilder sb = new StringBuilder(input.length());
+        while (m.find()) {
+            String key = m.group(1).toLowerCase(Locale.ROOT);
+            String val = envLower.get(key);
+            m.appendReplacement(sb, Matcher.quoteReplacement(val != null ? val : m.group(0)));
+        }
+        m.appendTail(sb);
+        return sb.toString();
+    }
+
+    private static void refreshWindowsRegistryPathInto(Map<String, String> env) {
+        String machinePath = queryRegistryPathValue(
+                "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment", "Path");
+        String userPath = queryRegistryPathValue("HKCU\\Environment", "Path");
+        if (machinePath.isEmpty() && userPath.isEmpty()) {
+            return;
+        }
+        String currentKey = "Path";
+        String currentPath = "";
+        for (String k : env.keySet()) {
+            if ("path".equalsIgnoreCase(k)) {
+                currentKey = k;
+                currentPath = env.get(k);
+                break;
+            }
+        }
+        String merged = mergeWindowsPathEntries(machinePath, userPath, currentPath, env);
+        if (!merged.isEmpty()) {
+            env.put(currentKey, merged);
+        }
+    }
+
+    private static String queryRegistryPathValue(String keyPath, String valueName) {
+        String out = BoundedProcessRunner
+                .runForSuccessStdout(List.of("reg", "query", keyPath, "/v", valueName), 1_200L, 16_384)
+                .orElse("");
+        return RogHardwareGuard.parseWindowsRegQueryValue(out, valueName);
     }
 
     private static String resolveWorkingDirectory(String requestedCwd) {
@@ -3025,9 +3177,10 @@ public final class PtySessionManager implements AutoCloseable {
                         offset += chunkLen;
                     }
                 } else {
+                    byte[] wireData = windowsFallbackMode ? normalizeWindowsPipeInput(data) : data;
                     synchronized (writeLock) {
                         OutputStream rawOut = process.getOutputStream();
-                        rawOut.write(data);
+                        rawOut.write(wireData);
                         rawOut.flush();
                     }
                 }

@@ -579,12 +579,14 @@ public final class TerminalSessionModel {
         }
         int safeCols = ViewportMetricsCalculator.clampCols(targetCols);
         int safeRows = ViewportMetricsCalculator.clampRows(targetRows);
-        if (this.buffer.cols() != safeCols || this.buffer.rows() != safeRows) {
-            this.buffer.resize(safeCols, safeRows);
-            this.cacheInvalidationPending.set(true);
-            return true;
+        synchronized (this.buffer) {
+            if (this.buffer.cols() != safeCols || this.buffer.rows() != safeRows) {
+                this.buffer.resize(safeCols, safeRows);
+                this.cacheInvalidationPending.set(true);
+                return true;
+            }
+            return false;
         }
-        return false;
     }
 
     public boolean resizeBufferImmediateAndScheduleCold(
@@ -599,16 +601,18 @@ public final class TerminalSessionModel {
             }
             int safeCols = ViewportMetricsCalculator.clampCols(targetCols);
             int safeRows = ViewportMetricsCalculator.clampRows(targetRows);
-            if (this.buffer.cols() == safeCols && this.buffer.rows() == safeRows) {
-                return false;
-            }
-            if (coldReflowScheduler == null) {
-                this.buffer.resize(safeCols, safeRows);
+            synchronized (this.buffer) {
+                if (this.buffer.cols() == safeCols && this.buffer.rows() == safeRows) {
+                    return false;
+                }
+                if (coldReflowScheduler == null) {
+                    this.buffer.resize(safeCols, safeRows);
+                    this.cacheInvalidationPending.set(true);
+                    return true;
+                }
+                job = this.buffer.resizeImmediateHotTail(safeCols, safeRows);
                 this.cacheInvalidationPending.set(true);
-                return true;
             }
-            job = this.buffer.resizeImmediateHotTail(safeCols, safeRows);
-            this.cacheInvalidationPending.set(true);
         }
         if (job != null) {
             final int oldColdCount = job.coldPrefix().size();

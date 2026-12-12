@@ -99,7 +99,8 @@ All personal identifiers, hardware anchors, and private keystores stay strictly 
 
 1. Open [Google Auth Platform — Personal Mode](https://console.cloud.google.com/auth/overview/personal) or configure **Audience -> Test users** at [Google Auth Platform Overview](https://console.cloud.google.com/auth/overview).
 2. Open [Create OAuth Client ID](https://console.cloud.google.com/auth/clients/create) and select **Application type:** `Android`, **Package name:** `io.shafthq.rogterm.android`, and **SHA-1 certificate fingerprint:** the SHA-1 printed by `scripts/provision_and_lock.py`.
-3. Copy the generated Client ID ending in `.apps.googleusercontent.com`.
+3. Under **Advanced settings**, check **Enable custom URI scheme** (required so `com.googleusercontent.apps.<id>:/oauth2redirect` does not fail with `Error 400: invalid_request`).
+4. Copy the generated Client ID ending in `.apps.googleusercontent.com`.
 
 ### 2. Generate a Zero-PII Hardware & Device Lock Bundle
 

@@ -593,6 +593,23 @@ final class AuthAndLockScreensController {
                 unauthInternetWssInput);
         try {
             Intent browserIntent = authManager.prepareAuthorizationIntent(activity);
+            if (browserIntent.getComponent() == null && browserIntent.getData() != null) {
+                android.content.ComponentName resolved =
+                        GooglePkceAuthManager.resolveBrowserComponent(
+                                activity, browserIntent.getData());
+                if (resolved != null) {
+                    browserIntent.setPackage(resolved.getPackageName());
+                    browserIntent.setComponent(resolved);
+                }
+            }
+            if (browserIntent.getComponent() == null) {
+                Toast.makeText(
+                                activity,
+                                "No web browser available for Google OAuth PKCE",
+                                Toast.LENGTH_LONG)
+                        .show();
+                return;
+            }
             activity.startActivity(browserIntent);
         } catch (RuntimeException e) {
             Toast.makeText(

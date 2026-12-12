@@ -1078,6 +1078,7 @@ public final class MainActivity extends Activity
 
     @Override
     public void onSelectSession(String sessionId) {
+        final boolean wsAuthed = wsClient != null && wsClient.isAuthenticated();
         if (sessionId != null && watchController != null) {
             watchController.dismissAlertForSession(sessionId);
         }
@@ -1105,7 +1106,7 @@ public final class MainActivity extends Activity
             lastSeenRevisionBySession.put(sessionId, selected.buffer().outputRevision());
             if (selected.partialReplay()
                     && !selected.hasRequestedFullHistory()
-                    && wsClient.isAuthenticated()) {
+                    && wsAuthed) {
                 wsClient.requestFullSessionAttach(sessionId);
             }
         }
@@ -1317,6 +1318,7 @@ public final class MainActivity extends Activity
     // -------------------------------------------------------------------------
 
     private void applyPendingDeepLinkIfAvailable() {
+        final boolean wsAuthed = wsClient != null && wsClient.isAuthenticated();
         String targetSid = pendingDeepLinkSessionId;
         if (targetSid == null
                 || targetSid.isEmpty()
@@ -1326,16 +1328,17 @@ public final class MainActivity extends Activity
             return;
         }
         if (wsClient.getSession(targetSid) != null) {
-            if (wsClient.isAuthenticated()) {
+            if (wsAuthed) {
                 pendingDeepLinkSessionId = null;
             }
             selectOrRefocusSessionFromDeepLink(targetSid);
-        } else if (wsClient.isAuthenticated() && !wsClient.snapshotSessions().isEmpty()) {
+        } else if (wsAuthed && !wsClient.snapshotSessions().isEmpty()) {
             pendingDeepLinkSessionId = null;
         }
     }
 
     private void selectOrRefocusSessionFromDeepLink(String sessionId) {
+        final boolean wsAuthed = wsClient != null && wsClient.isAuthenticated();
         if (sessionId == null
                 || sessionId.isEmpty()
                 || wsClient == null
@@ -1363,7 +1366,7 @@ public final class MainActivity extends Activity
                 lastSeenRevisionBySession.put(sessionId, selected.buffer().outputRevision());
                 if (selected.partialReplay()
                         && !selected.hasRequestedFullHistory()
-                        && wsClient.isAuthenticated()) {
+                        && wsAuthed) {
                     wsClient.requestFullSessionAttach(sessionId);
                 }
             }

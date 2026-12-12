@@ -340,11 +340,15 @@ def generate_ecdsa_p256_leaf_p12(
     ext_key_usage: str,
     san_spec: str | None = None,
     validity_days: int = 825,
+    legacy_android_pkcs12: bool = False,
 ) -> LeafKeystoreArtifact:
     """
     Generate an ephemeral-CA-free, self-signed leaf ECDSA P-256 (`secp256r1`) PKCS#12 keystore
     with `BasicConstraints:critical=ca:false` and a 256-bit CSPRNG password passed strictly via env,
     staged in a 0700 temp directory under `umask 077` and atomically replaced into `output_p12`.
+
+    When `legacy_android_pkcs12=True`, forces classic PKCS#12 PBE algorithms so Android 10/11
+    (API 29-30) BouncyCastle can unwrap the keystore without PBES2 (1.2.840.113549.1.5.13).
     """
     safe_cn = validate_x509_common_name(common_name)
     safe_alias = validate_x509_common_name(alias)
@@ -394,6 +398,14 @@ def generate_ecdsa_p256_leaf_p12(
                 "-ext",
                 f"ExtendedKeyUsage={ext_key_usage}",
             ]
+            if legacy_android_pkcs12:
+                cmd.extend(
+                    [
+                        "-J-Dkeystore.pkcs12.certProtectionAlgorithm=PBEWithSHA1AndRC2_40",
+                        "-J-Dkeystore.pkcs12.keyProtectionAlgorithm=PBEWithSHA1AndDESede",
+                        "-J-Dkeystore.pkcs12.macAlgorithm=HmacPBESHA1",
+                    ]
+                )
             if normalized_san:
                 cmd.extend(["-ext", f"SAN={normalized_san}"])
 
@@ -473,22 +485,32 @@ def generate_ecdsa_p256_leaf_p12(
                 capture_output=True,
             )
             env = {**os.environ, "ROGTERM_OSSL_PASS": password}
+            ossl_p12_cmd = [
+                openssl_bin,
+                "pkcs12",
+                "-export",
+                "-inkey",
+                str(key_pem),
+                "-in",
+                str(cert_pem),
+                "-name",
+                safe_alias,
+                "-passout",
+                "env:ROGTERM_OSSL_PASS",
+                "-out",
+                str(staged_p12),
+            ]
+            if legacy_android_pkcs12:
+                help_proc = subprocess.run(
+                    [openssl_bin, "pkcs12", "-help"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if "-legacy" in (help_proc.stdout + help_proc.stderr):
+                    ossl_p12_cmd.append("-legacy")
             subprocess.run(
-                [
-                    openssl_bin,
-                    "pkcs12",
-                    "-export",
-                    "-inkey",
-                    str(key_pem),
-                    "-in",
-                    str(cert_pem),
-                    "-name",
-                    safe_alias,
-                    "-passout",
-                    "env:ROGTERM_OSSL_PASS",
-                    "-out",
-                    str(staged_p12),
-                ],
+                ossl_p12_cmd,
                 env=env,
                 check=True,
                 capture_output=True,
@@ -1002,6 +1024,7 @@ def main(argv: list[str] | None = None) -> int:
                 common_name="pocket-terminal-client",
                 ext_key_usage="clientAuth",
                 san_spec=None,
+                legacy_android_pkcs12=True,
             )
 
             # 2. Ensure persistent Android APK Release Signing Keystore & compute SHA-1 / SHA-256 fingerprints
@@ -1100,6 +1123,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  3. Package name         : {args.package_name}")
             print(f"  4. SHA-1 fingerprint    : {apk_signing.sha1_colon}")
             print(f"  5. SHA-256 fingerprint  : {apk_signing.sha256_colon}")
+            print("  6. Advanced settings    : Check 'Enable custom URI scheme' (REQUIRED for OAuth redirect!)")
             print(
                 f"  (Signing keystore {'created' if apk_signing.created_new else 'reused'}: {apk_signing.keystore_path})"
             )
